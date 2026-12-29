@@ -1,0 +1,169 @@
+use std::future::Future;
+use std::time::Duration;
+
+use tokio::task::AbortHandle;
+use tokio_postgres::config::SslMode as PgSslMode;
+use tokio_postgres::tls::NoTls;
+use tokio_postgres::{CancelToken, Client, Config as PgConfig};
+
+use crate::db::postgres::tls::build_tls_connector;
+use crate::error::{AppError, ErrorCode};
+use crate::models::{ConnectionConfig, SslMode};
+
+/// An open PostgreSQL connection and the task driving its socket.
+pub struct OpenedPostgres {
+    pub client: Client,
+    pub cancel_token: CancelToken,
+    pub connection_task: AbortHandle,
+    pub server_version: String,
+}
+
+/// Connects to PostgreSQL, starts the connection driver task, and reads the
+/// server version. Any failure aborts the connection task before returning.
+pub async fn open_postgres(
+    config: &ConnectionConfig,
+    password: Option<&str>,
+) -> Result<OpenedPostgres, AppError> {
+    config.validate().map_err(AppError::invalid_request)?;
+
+    let ConnectionConfig::Postgres {
+        host,
+        port,
+        ssl_mode,
+        ssl_root_cert_path,
+        ..
+    } = config
+    else {
+        return Err(AppError::invalid_request(
+            "open_postgres requires a PostgreSQL connection configuration.",
+        ));
+    };
+
+    let pg_config = build_pg_config(config, password)?;
+    let context = format!("PostgreSQL server at {host}:{port}");
+    let tls_mode = *ssl_mode;
+    let root_cert_path = ssl_root_cert_path.as_deref();
+
+    let tls_connector = build_tls_connector(tls_mode, root_cert_path)?;
+
+    let (client, connection_task) = match tls_connector {
+        None => {
+            let (client, connection) = pg_config.connect(NoTls).await.map_err(|error| {
+                map_pg_error(&error, &format!("Could not connect to {context}"))
+            })?;
+            (client, spawn_connection_task(connection))
+        }
+        Some(tls) => {
+            let (client, connection) = pg_config.connect(tls).await.map_err(|error| {
+                map_pg_error(&error, &format!("Could not connect to {context}"))
+            })?;
+            (client, spawn_connection_task(connection))
+        }
+    };
+
+    let server_version = match read_server_version(&client).await {
+        Ok(version) => version,
+        Err(error) => {
+            connection_task.abort();
+            drop(client);
+            return Err(map_pg_error(
+                &error,
+                &format!("Connected to {context}, but could not read the server version"),
+            ));
+        }
+    };
+    let cancel_token = client.cancel_token();
+
+    Ok(OpenedPostgres {
+        client,
+        cancel_token,
+        connection_task,
+        server_version,
+    })
+}
+
+/// Connects, reads the server version, and immediately closes the connection.
+/// Used by `test_connection`; never persists or registers a session.
+pub async fn probe_postgres(
+    config: &ConnectionConfig,
+    password: Option<&str>,
+) -> Result<String, AppError> {
+    let opened = open_postgres(config, password).await?;
+    opened.connection_task.abort();
+    drop(opened.client);
+    Ok(opened.server_version)
+}
+
+fn build_pg_config(
+    config: &ConnectionConfig,
+    password: Option<&str>,
+) -> Result<PgConfig, AppError> {
+    let ConnectionConfig::Postgres {
+        host,
+        port,
+        database,
+        username,
+        ssl_mode,
+        connect_timeout_ms,
+        ..
+    } = config
+    else {
+        return Err(AppError::invalid_request(
+            "Expected a PostgreSQL connection configuration.",
+        ));
+    };
+
+    let mut pg_config = PgConfig::new();
+    pg_config
+        .host(host)
+        .port(*port)
+        .dbname(database)
+        .user(username)
+        .application_name("dbloon")
+        .connect_timeout(Duration::from_millis(*connect_timeout_ms));
+
+    if let Some(password) = password {
+        pg_config.password(password);
+    }
+
+    let pg_ssl_mode = match ssl_mode {
+        SslMode::Disable => PgSslMode::Disable,
+        SslMode::Prefer => PgSslMode::Prefer,
+        SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => PgSslMode::Require,
+    };
+    pg_config.ssl_mode(pg_ssl_mode);
+
+    Ok(pg_config)
+}
+
+async fn read_server_version(client: &Client) -> Result<String, tokio_postgres::Error> {
+    let row = client.query_one("SHOW server_version", &[]).await?;
+    row.try_get::<_, String>(0)
+}
+
+fn spawn_connection_task<F>(connection: F) -> AbortHandle
+where
+    F: Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
+{
+    let join_handle = tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            eprintln!("dbloon: PostgreSQL connection closed with an error: {error}");
+        }
+    });
+    join_handle.abort_handle()
+}
+
+fn map_pg_error(error: &tokio_postgres::Error, context: &str) -> AppError {
+    if let Some(db_error) = error.as_db_error() {
+        let mut app_error = AppError::new(
+            ErrorCode::ConnectionFailed,
+            format!("{context}: {}", db_error.message()),
+        );
+        app_error.sql_state = Some(db_error.code().code().to_owned());
+        app_error.detail = db_error.detail().map(ToOwned::to_owned);
+        app_error.hint = db_error.hint().map(ToOwned::to_owned);
+        app_error
+    } else {
+        AppError::connection_failed(format!("{context}: {error}"))
+    }
+}

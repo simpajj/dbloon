@@ -1,0 +1,829 @@
+# dbloon — Architecture Specification (Proposed)
+
+Status: **Approved — Phase 1 implementation in progress.**
+
+dbloon is a lightweight, macOS-only native SQL client for **PostgreSQL** and **SQLite**, built with Tauri v2 (Rust backend, React + TypeScript + Vite frontend).
+
+## 1. Non-negotiable constraints
+
+- **No `tauri-plugin-sql`.** All database access uses custom Tauri commands and our own Rust driver layer.
+- **PostgreSQL:** `tokio-postgres`, with TLS configured through `tokio-postgres-rustls` behind a pluggable TLS factory.
+- **SQLite:** `rusqlite` with the `bundled` feature. Connections are owned by a blocking worker executed via `tokio::task::spawn_blocking`.
+- **Safe numeric transport:** PostgreSQL `INT8`/`BIGINT`, `INT2`/`INT4`, `NUMERIC`, and all SQLite integers are **never** serialized as JSON numbers. Values cross IPC only through the tagged `CellValue` enum; 64-bit integers and exact decimals are strings.
+- **Streaming:** Result rows are delivered incrementally with `tauri::ipc::Channel<QueryEvent>` in bounded batches.
+- **Row limits:** Every query has an effective row cap. The backend applies a default and a hard maximum; the frontend cannot raise it above the hard maximum.
+- **Cancellation:** Every in-flight query can be cancelled explicitly — `CancelToken` for PostgreSQL, `InterruptHandle` (plus a progress handler guard) for SQLite.
+- **One in-flight query per connection.** This keeps cancellation unambiguous (`CancelToken` is per-connection) and avoids interleaved results/transactions on a single session.
+
+## 2. Directory layout
+
+### 2.1 `src-tauri/src/`
+
+```text
+src-tauri/src/
+├── main.rs                      # Binary entry point; calls dbloon_lib::run()
+├── lib.rs                       # Tauri builder, state management, command registration
+├── state.rs                     # ConnectionManager: saved metadata JSON + live sessions
+├── credentials.rs               # CredentialStore trait + macOS Keychain (keyring) store
+├── error.rs                     # AppError, ErrorCode, driver-error -> IPC error mapping
+│
+├── models/                      # Shared IPC models (single source of truth; ts-rs exported)
+│   ├── mod.rs
+│   ├── connection.rs            # ConnectionConfig, DbDriver, SslMode, ConnectionInfo, ...
+│   ├── schema.rs                # SchemaNode, SchemaNodeKind, ColumnMeta
+│   ├── value.rs                 # CellValue and constructors / decimal & base64 helpers
+│   └── query.rs                 # QueryRequest, QueryBatch, QueryEvent, QueryStats, limits
+│
+├── commands/                    # Thin Tauri command adapters only (no driver logic)
+│   ├── mod.rs
+│   ├── connection.rs            # list/save/delete/test/connect/disconnect (Phase 1)
+│   ├── schema.rs                # planned: schema_get_roots / children / columns
+│   └── query.rs                 # planned: query_execute / query_cancel
+│
+├── db/
+│   ├── mod.rs                   # SessionHandle, driver-agnostic session interface, constants
+│   ├── cancel.rs                # CancelHandle, query registry entries, RAII cleanup guard
+│   ├── postgres/
+│   │   ├── mod.rs
+│   │   ├── connect.rs           # Config building, connect, connection future supervision
+│   │   ├── tls.rs               # PgTlsFactory: SslMode -> MakeTlsConnect (rustls / NoTls)
+│   │   ├── session.rs           # Per-connection actor, mailbox, serialized operations
+│   │   ├── schema.rs            # pg_catalog introspection
+│   │   ├── query.rs             # prepare, stream, batching, row cap, cancel handling
+│   │   ├── catalog.rs           # pg_type metadata cache / type resolution
+│   │   └── value.rs             # OID-driven binary/text -> CellValue decoders
+│   └── sqlite/
+│       ├── mod.rs
+│       ├── connect.rs           # Open flags, busy timeout, spawn_blocking worker startup
+│       ├── session.rs           # Blocking actor, mailbox, InterruptHandle ownership
+│       ├── schema.rs            # sqlite_master / PRAGMA introspection
+│       ├── query.rs             # prepare, step loop, batching, row cap, interrupt handling
+│       └── value.rs             # rusqlite ValueRef -> CellValue
+│
+├── ipc/
+│   ├── mod.rs
+│   └── query_bridge.rs          # Internal mpsc<QueryEvent> -> tauri::ipc::Channel<QueryEvent>
+│
+└── util/
+    ├── mod.rs
+    ├── batching.rs              # Row-count / soft-byte-size batch policy
+    └── encoding.rs              # Base64, canonical decimal strings, finite-float guard
+```
+
+Notes:
+
+- `models/` contains no database or Tauri dependencies beyond serialization derives. Both the Tauri command layer and the driver layer use these types.
+- `db/` does not depend on `tauri::ipc::Channel`. Drivers emit `QueryEvent`s through an internal bounded `tokio::sync::mpsc` channel; `ipc/query_bridge.rs` forwards them to the Tauri `Channel`. This keeps the driver layer testable without a webview.
+- Driver-specific SQL and decoding live under `db/postgres/` and `db/sqlite/`; commands contain no SQL.
+- Rust is the source of truth for IPC types. They are exported to TypeScript with `ts-rs` into `src/bindings/`. Generated bindings are checked in, and a CI check fails if regeneration produces a diff.
+
+### 2.2 `src/`
+
+```text
+src/
+├── main.tsx                     # React bootstrap
+├── App.tsx                      # Top-level application shell
+├── styles.css                   # Global styles / theme tokens
+│
+├── bindings/                    # Generated from Rust models — do not edit by hand
+│   ├── index.ts
+│   └── ...
+│
+├── api/                         # Typed wrappers around Tauri invoke + Channel
+│   ├── invoke.ts                # invoke<T>() helper; normalizes thrown values to AppError
+│   ├── connections.ts           # connection_* wrappers
+│   ├── schema.ts                # schema_* wrappers
+│   └── query.ts                 # query_execute with Channel<QueryEvent> lifecycle, query_cancel
+│
+├── stores/
+│   ├── connections.ts           # Live sessions, connection form state
+│   ├── schemaTree.ts            # Lazy-loaded tree state (children, loading, errors)
+│   └── queries.ts               # Query tabs, in-flight status, result state
+│
+├── hooks/
+│   ├── useQueryExecution.ts     # Starts a query, consumes events, invokes cancel
+│   └── useSchemaTree.ts         # Lazy expansion via schema_get_children / schema_get_columns
+│
+├── components/
+│   ├── layout/                  # App shell, split panes, tabs
+│   ├── connections/             # Connection dialog/list (no password persistence)
+│   ├── schema/                  # Schema tree and object details
+│   ├── editor/                  # SQL editor, selection/cursor statement extraction
+│   ├── results/                 # Virtualized grid, value viewer, stats/error footer
+│   └── common/                  # Buttons, dialogs, spinners, error banner
+│
+├── utils/
+│   ├── cell.ts                  # Lossless CellValue display/formatting (never Number(I64))
+│   └── sql.ts                   # Quote identifiers, determine statement at cursor/selection
+│
+└── types/
+    └── ui.ts                    # UI-only types: SchemaTreeNode, QueryTab, ResultState, etc.
+```
+
+Frontend tree nodes extend the IPC `SchemaNode` with client-only state:
+
+```ts
+type SchemaTreeNode = SchemaNode & {
+  children?: SchemaNode[];      // undefined = not loaded; [] = loaded and empty
+  childrenState: "unloaded" | "loading" | "loaded" | "error";
+};
+```
+
+The backend never returns embedded children; the frontend merges results from `schema_get_children` into its local tree state.
+
+## 3. Wire conventions
+
+- JSON object fields are **camelCase**; command names remain **snake_case**.
+- Tauri command argument keys are **camelCase** in JavaScript (`connection_id` in Rust becomes `connectionId` in JS).
+- `Option<T>` fields serialize as `null` (we do not omit null keys), so TypeScript types use explicit `| null`.
+- Shared IDs (`ConnectionId`, `QueryId`, `NodeId`) are opaque strings to the frontend.
+- `QueryId` is a client-generated UUID v4, allowing cancellation even before the `started` event arrives.
+- No raw `serde_json::Value` is used for query cell data. Cells are always `CellValue`.
+- Non-finite floats (`NaN`, `±Infinity`) cannot be represented in JSON. They are serialized as `{ type: "text", value: "NaN" | "Infinity" | "-Infinity" }`. `F64` always contains a finite number.
+- `Bytes` values are standard base64 strings (RFC 4648, padded). Values are sent whole; the backend does not silently truncate a cell.
+- `I64` values are canonical signed decimal strings without leading zeros or `+` (e.g. `"-9223372036854775808"`).
+- `Json` values are raw JSON text, not parsed JS objects. The UI must not round-trip JSON through JS numbers when editing; it displays/copies the raw text and may parse a lossless copy only for formatting.
+
+## 4. Shared Rust ↔ TypeScript types
+
+The TypeScript definitions below are the canonical wire contract. Rust models use matching `serde` attributes and derive `ts_rs::TS`; serialization tests lock the wire format.
+
+### 4.1 Connections
+
+```rust
+pub type ConnectionId = String;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum DbDriver {
+    Postgres,
+    Sqlite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum SslMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "driver", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ConnectionConfig {
+    Postgres {
+        id: ConnectionId,
+        name: String,
+        host: String,
+        port: u16,
+        database: String,
+        username: String,
+        ssl_mode: SslMode,
+        ssl_root_cert_path: Option<String>, // PEM file; required for verify* with a private CA
+        connect_timeout_ms: u64,
+    },
+    Sqlite {
+        id: ConnectionId,
+        name: String,
+        path: String,                       // absolute path to the database file
+        read_only: bool,
+        create_if_missing: bool,            // ignored/rejected when read_only is true
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionInfo {
+    pub connection_id: ConnectionId,
+    pub name: String,
+    pub driver: DbDriver,
+    pub database: String,     // PostgreSQL database name; "main" for SQLite
+    pub server_version: String,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestResult {
+    pub server_version: String,
+    pub latency_ms: u64,
+}
+```
+
+```ts
+export type ConnectionId = string;
+
+export type DbDriver = "postgres" | "sqlite";
+export type SslMode = "disable" | "prefer" | "require" | "verifyCa" | "verifyFull";
+
+export type ConnectionConfig =
+  | {
+      driver: "postgres";
+      id: ConnectionId;
+      name: string;
+      host: string;
+      port: number;
+      database: string;
+      username: string;
+      sslMode: SslMode;
+      sslRootCertPath: string | null;
+      connectTimeoutMs: number;
+    }
+  | {
+      driver: "sqlite";
+      id: ConnectionId;
+      name: string;
+      path: string;
+      readOnly: boolean;
+      createIfMissing: boolean;
+    };
+
+export type ConnectionInfo = {
+  connectionId: ConnectionId;
+  name: string;
+  driver: DbDriver;
+  database: string;
+  serverVersion: string;
+  readOnly: boolean;
+};
+
+export type ConnectionTestResult = {
+  serverVersion: string;
+  latencyMs: number;
+};
+```
+
+**Passwords are not part of `ConnectionConfig`.** Saved connection metadata (non-secret fields) is persisted as JSON in the Tauri app config directory (`connections.json`). PostgreSQL passwords are stored in the macOS Keychain via the `keyring` crate, keyed by the connection UUID, and are supplied separately to `save_connection` / `test_connection`; they are never returned to the frontend, logged, or written to the metadata JSON. A missing password is allowed (e.g. trust auth); an unsaved test can supply `passwordOverride`.
+
+### 4.2 Schema
+
+```rust
+pub type NodeId = String;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum SchemaNodeKind {
+    Database,
+    Schema,
+    Folder,
+    Table,
+    View,
+    MaterializedView,
+    Column,
+    Index,
+    Constraint,
+    Trigger,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaNode {
+    pub id: NodeId,
+    pub parent_id: Option<NodeId>,
+    pub kind: SchemaNodeKind,
+    pub name: String,
+    pub detail: Option<String>, // e.g. column "bigint NOT NULL PK"; otherwise None
+    pub expandable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnMeta {
+    pub name: String,
+    pub type_name: String,       // display name, e.g. "int8", "numeric(10,2)", "TEXT"
+    pub type_oid: Option<u32>,   // PostgreSQL type OID; null for SQLite
+    pub nullable: Option<bool>,  // None when unknown (e.g. ad-hoc result columns)
+    pub primary_key: bool,       // false when not applicable/unknown
+}
+```
+
+```ts
+export type NodeId = string;
+
+export type SchemaNodeKind =
+  | "database"
+  | "schema"
+  | "folder"
+  | "table"
+  | "view"
+  | "materializedView"
+  | "column"
+  | "index"
+  | "constraint"
+  | "trigger";
+
+export type SchemaNode = {
+  id: NodeId;
+  parentId: NodeId | null;
+  kind: SchemaNodeKind;
+  name: string;
+  detail: string | null;
+  expandable: boolean;
+};
+
+export type ColumnMeta = {
+  name: string;
+  typeName: string;
+  typeOid: number | null;
+  nullable: boolean | null;
+  primaryKey: boolean;
+};
+```
+
+`SchemaNode.id` is opaque, issued by the backend and valid for the lifetime of the connection. A per-session node registry maps IDs to structured `NodeKey`s; the frontend never constructs or interpolates an ID. The backend resolves the `NodeKey` and uses catalog queries with bound parameters (or safely quoted identifiers) — never raw SQL string interpolation from IPC input.
+
+Tree shape:
+
+- **PostgreSQL roots:** user schemas from `pg_namespace` (excluding `pg_catalog`, `information_schema`, `pg_toast`, and `pg_temp_*` by default).
+  `schema` → folders (`Tables`, `Views`, `Materialized Views`) → relation → folders (`Columns`, `Indexes`, `Constraints`, `Triggers`) → leaf nodes.
+- **SQLite roots:** one `database` node named `main` → folders (`Tables`, `Views`) → relation → folders (`Columns`, `Indexes`, `Triggers`) → leaf nodes.
+- `expandable` is an upfront hint (`true` for schema/database/folder/table/view, `false` for leaves). `expandable = true` may still yield zero children.
+- Schema expansion is always read live from the catalog (no table/column cache); node IDs remain stable across expansions while the connection lives.
+
+### 4.3 Cell values
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", content = "value")]
+pub enum CellValue {
+    #[serde(rename = "null")]   Null,
+    #[serde(rename = "bool")]   Bool(bool),
+    #[serde(rename = "i64")]    I64(String),
+    #[serde(rename = "f64")]    F64(f64),
+    #[serde(rename = "text")]   Text(String),
+    #[serde(rename = "json")]   Json(String),
+    #[serde(rename = "bytes")]  Bytes(String),
+}
+```
+
+```ts
+export type CellValue =
+  | { type: "null" }
+  | { type: "bool"; value: boolean }
+  | { type: "i64"; value: string }    // signed 64-bit decimal string
+  | { type: "f64"; value: number }    // finite only
+  | { type: "text"; value: string }
+  | { type: "json"; value: string }   // raw JSON text
+  | { type: "bytes"; value: string }; // base64
+```
+
+Wire examples:
+
+```json
+{ "type": "null" }
+{ "type": "bool", "value": true }
+{ "type": "i64", "value": "9223372036854775807" }
+{ "type": "f64", "value": 3.5 }
+{ "type": "text", "value": "hello" }
+{ "type": "json", "value": "{\"id\":9223372036854775807}" }
+{ "type": "bytes", "value": "3q2+7w==" }
+```
+
+Value mapping rules:
+
+| Source value | `CellValue` |
+|---|---|
+| SQL `NULL` | `Null` |
+| PostgreSQL `bool` | `Bool` |
+| PostgreSQL `int2`, `int4`, `int8`, `oid` | `I64(decimal string)` — uniform for all integer widths |
+| PostgreSQL `float4`, `float8` | `F64` if finite; otherwise `Text("NaN" / "Infinity" / "-Infinity")` |
+| PostgreSQL `numeric` | `Text(exact decimal string)` — preserves precision and scale |
+| PostgreSQL `text`, `varchar`, `bpchar`, `name`, `uuid`, date/time/timestamp/interval, network types, enums | `Text(PostgreSQL text representation)` |
+| PostgreSQL `json`, `jsonb` | `Json(raw JSON text)` |
+| PostgreSQL `bytea` | `Bytes(base64)` |
+| SQLite `NULL` | `Null` |
+| SQLite `INTEGER` (`i64`) | `I64(decimal string)` — always, regardless of declared type |
+| SQLite `REAL` | `F64` if finite; otherwise `Text` |
+| SQLite `TEXT` | `Text` |
+| SQLite `BLOB` | `Bytes(base64)` |
+
+Driver decoder notes:
+
+- **PostgreSQL decoding is OID-driven.** Decoders are implemented for the scalar OIDs above, domains (resolved to base type), enums (decoded as text), and arrays whose element type is supported (decoded as PostgreSQL array text, not as a JSON array). `numeric` is decoded from PostgreSQL's binary format to an exact decimal string, never through `f64`.
+- **Unrecognized result OIDs use PostgreSQL's text output.** `prepare` never fails merely because an output column has an OID outside our strict decoder set. Ranges, composites, and extension types such as `citext`, `ltree`, and `vector` are requested/rendered in PostgreSQL text format and decoded to `CellValue::Text`, so `SELECT *` remains usable on real schemas. Strict OID-driven decoding still applies to every supported type (integers, booleans, floats, numeric, JSON/JSONB, bytea, etc.); the text fallback must never route numeric or 64-bit integer values through JS numbers.
+- Dates/timestamps are rendered as ISO-like text in the session's PostgreSQL format using fixed UTC offsets for `timestamptz`; the frontend never converts them through JS `Date` for display or comparison.
+- **Frontend numeric handling (`utils/cell.ts`):** `CellValue::I64` values are opaque decimal strings on the wire. Any UI sorting, range comparison, or arithmetic on `I64` must convert with `BigInt(value)` — never lexicographic string comparison and never `Number(value)`. The same rule applies to `rowsAffected` and numeric values in `Json`; use `BigInt` or a big-decimal string comparator, not JS numbers.
+- SQLite decoding uses the actual storage class of each cell (`ValueRef`), not the declared column type; mixed-type columns are handled cell by cell. SQLite booleans are integers (`I64`) because SQLite has no distinct boolean storage class.
+
+### 4.4 Queries and events
+
+```rust
+pub type QueryId = String;
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryRequest {
+    pub query_id: QueryId,
+    pub connection_id: ConnectionId,
+    pub sql: String,                 // exactly one SQL statement
+    #[serde(default)]
+    pub row_cap: Option<u32>,        // None = default; Some(0) = invalid; clamped to max
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryBatch {
+    pub query_id: QueryId,
+    pub batch_index: u64,            // contiguous from 0 within this query
+    pub rows: Vec<Vec<CellValue>>,   // each row has started.columns.len() cells
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryStats {
+    pub query_id: QueryId,
+    pub rows_returned: u64,           // rows delivered in batches (<= row_cap)
+    pub rows_affected: Option<String>, // decimal string, or null if unknown/not applicable
+    pub duration_ms: u64,
+    pub canceled: bool,               // client cancellation took effect
+    pub truncated: bool,              // stopped because a (row_cap + 1)-th row existed
+    pub row_cap: u32,                 // effective cap used by the backend
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "lowercase", rename_all_fields = "camelCase")]
+pub enum QueryEvent {
+    Started {
+        query_id: QueryId,
+        columns: Vec<ColumnMeta>,
+    },
+    Batch {
+        batch: QueryBatch,
+    },
+    Finished {
+        query_id: QueryId,
+        stats: QueryStats,
+    },
+    Failed {
+        query_id: QueryId,
+        error: AppError,
+    },
+}
+```
+
+```ts
+export type QueryId = string;
+
+export type QueryRequest = {
+  queryId: QueryId;
+  connectionId: ConnectionId;
+  sql: string;
+  rowCap?: number | null;
+};
+
+export type QueryBatch = {
+  queryId: QueryId;
+  batchIndex: number;
+  rows: CellValue[][];
+};
+
+export type QueryStats = {
+  queryId: QueryId;
+  rowsReturned: number;
+  rowsAffected: string | null;
+  durationMs: number;
+  canceled: boolean;
+  truncated: boolean;
+  rowCap: number;
+};
+
+export type QueryEvent =
+  | { type: "started"; queryId: QueryId; columns: ColumnMeta[] }
+  | { type: "batch"; batch: QueryBatch }
+  | { type: "finished"; queryId: QueryId; stats: QueryStats }
+  | { type: "failed"; queryId: QueryId; error: AppError };
+```
+
+Event contract:
+
+- A request accepted by `query_execute` emits **exactly one terminal event**: `finished` or `failed`.
+- `started` is emitted once, after statement preparation produces result metadata, and before any `batch`. If preparation fails or the query is cancelled/fails before preparation completes, `failed` or a cancelled `finished` may arrive **without** a preceding `started` (in that case there are no columns and no rows).
+- `batch` events only follow `started`; `batchIndex` is contiguous from `0`; no empty batches are sent. Rows are never split across batches.
+- `finished` covers success, user cancellation (`canceled: true`), and row-cap truncation (`truncated: true`). `failed` covers SQL, connection, and unsupported-type errors after acceptance. A SQL error occurring after some batches have been delivered is reported as `failed`; the UI keeps already-received rows and displays the error.
+- `rowsAffected` is a decimal string when the driver reports an affected-row count for a completed statement (including completed `UPDATE ... RETURNING`). It is `null` for ordinary row-returning queries (`SELECT`), for `DDL` where no count applies (SQLite reports `"0"` for many DDL statements; that is allowed), and whenever the statement is canceled or aborted by the row cap.
+- For non-row statements, `started` is emitted with `columns: []`.
+- `QueryBatch.queryId` matches the enclosing query; the channel carries events for one query only.
+
+Limits (backend constants; `models/query.rs`):
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `DEFAULT_ROW_CAP` | `10_000` | Used when `rowCap` is omitted/`null` |
+| `MAX_ROW_CAP` | `100_000` | Hard maximum; larger values are clamped, never rejected for being large |
+| `ROW_BATCH_ROWS` | `256` | Target maximum rows per `QueryBatch` |
+| `ROW_BATCH_TARGET_BYTES` | `1 MiB` (estimated) | Soft payload target; a single row larger than this is still sent whole |
+
+`rowCap = 0` is rejected as `invalidRequest`. The effective cap is reported in `QueryStats.rowCap`.
+
+### 4.5 Errors
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum ErrorCode {
+    InvalidRequest,
+    ConnectionExists,
+    ConnectionBusy,
+    ConnectionNotFound,
+    ConnectionFailed,
+    SchemaFailed,
+    QueryFailed,
+    Unsupported,
+    CredentialFailed,
+    StorageFailed,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AppError {
+    pub code: ErrorCode,
+    pub message: String,          // human-readable, sanitized (never contains passwords)
+    pub sql_state: Option<String>, // PostgreSQL SQLSTATE; null for SQLite
+    pub native_code: Option<i64>,  // SQLite result code; null for PostgreSQL
+    pub detail: Option<String>,    // PostgreSQL DETAIL
+    pub hint: Option<String>,      // PostgreSQL HINT
+    pub position: Option<u32>,     // PostgreSQL 1-based character position in SQL
+}
+```
+
+```ts
+export type ErrorCode =
+  | "invalidRequest"
+  | "connectionExists"
+  | "connectionBusy"
+  | "connectionNotFound"
+  | "connectionFailed"
+  | "schemaFailed"
+  | "queryFailed"
+  | "unsupported"
+  | "credentialFailed"
+  | "storageFailed"
+  | "internal";
+
+export type AppError = {
+  code: ErrorCode;
+  message: string;
+  sqlState: string | null;
+  nativeCode: number | null;
+  detail: string | null;
+  hint: string | null;
+  position: number | null;
+};
+```
+
+`AppError` implements `Serialize` and is used both as the command rejection type and as `QueryEvent::Failed.error`. PostgreSQL SQLSTATE is preserved verbatim; SQLite extended result codes go in `nativeCode`. Internal driver errors are mapped centrally in `error.rs`; panic payloads and secrets are never forwarded.
+
+## 5. Tauri commands
+
+All commands are registered in `lib.rs` with `tauri::generate_handler![...]`; no SQL plugin is registered. Command arguments are camelCase on the JS side.
+
+```rust
+use tauri::ipc::Channel;
+use tauri::State;
+
+// Connection lifecycle — Phase 1 (implemented) --------------------------------
+// State is Arc<ConnectionManager>, which owns internal Mutex-protected metadata,
+// live sessions, and in-progress connect tracking (never held across await).
+
+#[tauri::command]
+pub fn list_connections(
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<Vec<ConnectionConfig>, AppError>;
+
+#[tauri::command]
+pub async fn save_connection(
+    state: State<'_, Arc<ConnectionManager>>,
+    config: ConnectionConfig,
+    password: Option<String>,
+) -> Result<ConnectionConfig, AppError>;
+
+#[tauri::command]
+pub async fn delete_connection(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: ConnectionId,
+) -> Result<(), AppError>;
+
+#[tauri::command]
+pub async fn test_connection(
+    state: State<'_, Arc<ConnectionManager>>,
+    config: ConnectionConfig,
+    password_override: Option<String>,
+) -> Result<ConnectionTestResult, AppError>;
+
+#[tauri::command]
+pub async fn connect(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: ConnectionId,
+) -> Result<ConnectionInfo, AppError>;
+
+#[tauri::command]
+pub async fn disconnect(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: ConnectionId,
+) -> Result<(), AppError>;
+
+// Schema introspection — planned for Phase 2+ ---------------------------------
+
+#[tauri::command]
+pub async fn schema_get_roots(
+    state: State<'_, AppState>,
+    connection_id: ConnectionId,
+) -> Result<Vec<SchemaNode>, AppError>;
+
+#[tauri::command]
+pub async fn schema_get_children(
+    state: State<'_, AppState>,
+    connection_id: ConnectionId,
+    node_id: NodeId,
+) -> Result<Vec<SchemaNode>, AppError>;
+
+#[tauri::command]
+pub async fn schema_get_columns(
+    state: State<'_, AppState>,
+    connection_id: ConnectionId,
+    node_id: NodeId,
+) -> Result<Vec<ColumnMeta>, AppError>;
+
+// Query execution — planned for Phase 2+ --------------------------------------
+
+#[tauri::command]
+pub async fn query_execute(
+    state: State<'_, AppState>,
+    request: QueryRequest,
+    on_event: Channel<QueryEvent>,
+) -> Result<(), AppError>;
+
+#[tauri::command]
+pub async fn query_cancel(
+    state: State<'_, AppState>,
+    query_id: QueryId,
+) -> Result<bool, AppError>;
+```
+
+### 5.1 Command behavior
+
+| Command | Behavior |
+|---|---|
+| `list_connections` | Returns all saved non-secret `ConnectionConfig`s sorted by name (then id). No live-session or secret data. |
+| `save_connection` | Creates or updates saved metadata. Empty `id` → generated UUID v4; non-empty must parse as UUID. If `password` is supplied for PostgreSQL it is stored in the Keychain keyed by that UUID; `password: null` preserves an existing saved password; SQLite with a password is `invalidRequest`. Returns the saved config (with generated id if applicable). |
+| `delete_connection` | Idempotent. Closes an active session, removes saved metadata (persisting the JSON change), and deletes the Keychain credential. |
+| `test_connection` | Tests an unsaved/saved config without registering a session or mutating metadata. `passwordOverride` wins; otherwise a stored Keychain password for `config.id` is used. SQLite probing never creates a missing file. Returns server version and latency, or structured `connectionFailed`. |
+| `connect` | Connects a saved connection by id using saved metadata and its Keychain password (if any), then registers the live session. Already connected → returns existing `ConnectionInfo`. Concurrent connect for the same id → `connectionBusy`. SQLite honors `readOnly` / `createIfMissing`. |
+| `disconnect` | Idempotent: closes an active session by id if present; saved metadata and credentials remain. No-op for unknown IDs. |
+| `schema_get_roots` *(planned)* | Returns root `SchemaNode`s with `parentId: null`. |
+| `schema_get_children` *(planned)* | Lazily loads immediate children of a node. Node must belong to `connection_id`; wrong kind/unknown ID → `invalidRequest` (or `schemaFailed` if the catalog query fails). |
+| `schema_get_columns` *(planned)* | Returns ordered `ColumnMeta` for a table/view node. Other node kinds → `invalidRequest`. |
+| `query_execute` *(planned)* | Validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), connection has an in-flight query (`connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
+| `query_cancel` *(planned)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
+
+Tauri argument names on the JS side: `connectionId`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`. For optional passwords, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
+
+### 5.2 JavaScript wrapper shapes (`src/api/`)
+
+```ts
+import { Channel, invoke } from "@tauri-apps/api/core";
+
+// Phase 1 connection wrappers
+export const listConnections = () =>
+  invoke<ConnectionConfig[]>("list_connections");
+
+export const saveConnection = (config: ConnectionConfig, password: string | null) =>
+  invoke<ConnectionConfig>("save_connection", { config, password });
+
+export const deleteConnection = (connectionId: ConnectionId) =>
+  invoke<void>("delete_connection", { connectionId });
+
+export const testConnection = (config: ConnectionConfig, passwordOverride: string | null) =>
+  invoke<ConnectionTestResult>("test_connection", { config, passwordOverride });
+
+export const connect = (connectionId: ConnectionId) =>
+  invoke<ConnectionInfo>("connect", { connectionId });
+
+export const disconnect = (connectionId: ConnectionId) =>
+  invoke<void>("disconnect", { connectionId });
+
+// Planned Phase 2+ wrappers
+
+export const schemaGetChildren = (connectionId: ConnectionId, nodeId: NodeId) =>
+  invoke<SchemaNode[]>("schema_get_children", { connectionId, nodeId });
+
+export async function queryExecute(
+  request: QueryRequest,
+  onEvent: (event: QueryEvent) => void,
+): Promise<void> {
+  const channel = new Channel<QueryEvent>();
+  channel.onmessage = onEvent;
+  await invoke<void>("query_execute", { request, onEvent: channel });
+}
+
+export const queryCancel = (queryId: QueryId) =>
+  invoke<boolean>("query_cancel", { queryId });
+```
+
+`QueryBatch` is deliberately **not** sent as a JSON number array of rows; rows are `CellValue[][]`, so precision-safe encoding is enforced by construction on both sides.
+
+## 6. Runtime architecture
+
+### 6.1 Application state
+
+```rust
+pub struct AppState {
+    /// Live connections. Lock is held only for map lookup/insert/remove.
+    sessions: RwLock<HashMap<ConnectionId, Arc<SessionHandle>>>,
+    /// Active query registry used by query_cancel. Never held across awaits.
+    active_queries: Mutex<HashMap<QueryId, ActiveQuery>>,
+}
+```
+
+- Locks are never held while awaiting I/O or sending on an IPC channel.
+- A session's driver actor serializes schema operations and query execution; a separate per-session `busy_query: Mutex<Option<QueryId>>` / atomic enforces **one in-flight query per connection**.
+- `ActiveQuery` stores the connection ID and a driver cancellation handle plus a shared "cancel requested" flag. It is inserted before execution starts and removed by an RAII cleanup guard on every exit path (success, error, cancellation, panic unwinding, dropped channel).
+- Disconnect removes the session and triggers its cancellation/shutdown path. Application exit does the same for all sessions.
+
+### 6.2 Per-connection actors
+
+**PostgreSQL**
+
+- `connect.rs` builds `tokio_postgres::Config`, constructs the TLS connector via `tls.rs`, calls `config.connect(tls)`, and spawns the `Connection` future that drives the socket. A fatal connection-future error marks the session closed and fails any in-flight operation.
+- A per-connection async actor task owns the `tokio_postgres::Client` and processes mailbox messages serially: schema roots/children/columns, and query execution. Row results are streamed with `tokio_postgres`'s raw row stream (`prepare` + `query_raw`), not collected into a `Vec` first.
+- The session stores the client's `CancelToken` and the TLS factory used for the session. `query_cancel` causes a server-side cancel through `CancelToken::cancel_query` using the *same TLS mode/connector*; the query future then receives SQLSTATE `57014` and is mapped to `Finished { canceled: true }` when our cancel flag was set, otherwise to `Failed`.
+- Because only one query is in flight per connection, the connection-wide `CancelToken` always targets the right statement.
+
+**SQLite**
+
+- Opening `rusqlite::Connection` and all subsequent database work happen on a dedicated blocking worker task launched with `tokio::task::spawn_blocking`, receiving commands through a blocking mailbox. `connect` waits for the worker's startup acknowledgment (open flags, `busy_timeout`, version).
+- Before/while the connection is constructed, the session obtains `InterruptHandle = connection.get_interrupt_handle()`. The handle is cloneable, `Send + Sync`, and stored for cancellation without needing the connection lock.
+- Each execution installs a `progress_handler` (every ~1,000 VM instructions) that checks the query's `cancel_requested` atomic and returns `true` to abort when set. `query_cancel` sets the flag and calls `interrupt_handle.interrupt()`, covering both fast VM loops and long-running blocking operations. The race where cancellation arrives just before the first `step()` is closed because the progress handler checks the flag once stepping begins. `SQLITE_INTERRUPT` maps to `Finished { canceled: true }` only when our flag was set.
+- Statements are stepped row by row and batches are sent as they fill; rows are never all buffered in memory first.
+- SQLite read-only connections use `SQLITE_OPEN_READ_ONLY`; writable connections use `SQLITE_OPEN_READ_WRITE` plus `SQLITE_OPEN_CREATE` only when `createIfMissing` is true. No schema/data-changing PRAGMAs are issued implicitly.
+
+### 6.3 Execution and streaming flow
+
+1. `commands/query.rs` validates the request and resolves the session.
+2. The session claims its in-flight query slot (else `connectionBusy`), registers the `QueryId` in `active_queries` with driver cancel info, and starts the driver operation. The registry entry is guarded by RAII cleanup.
+3. The driver prepares exactly one SQL statement. Multiple statements, empty SQL, or parse errors fail the query (`invalidRequest` or `queryFailed` as appropriate) before execution.
+4. Before executing a row-returning PostgreSQL statement, the decoder classifies every output OID: supported OIDs use strict decoders, and unrecognized OIDs (ranges, composites, extension types such as `citext`, `ltree`, `vector`) are decoded from PostgreSQL text-format output into `CellValue::Text`. Preparation and execution are never failed just because an OID is unknown. Column metadata is emitted in `Started`.
+5. Execution begins. Decoded rows accumulate in `batching.rs`; when the batch reaches 256 rows or the soft 1 MiB estimated payload target (and at least one row is present), the batch is emitted via the internal bounded mpsc channel. The bridge task forwards it with `Channel::send`.
+6. The query completes normally, is cancelled, hits the row cap, or errors. After emitting the terminal event, the driver releases the statement/connection state and the RAII guard removes the query ID and clears the session's busy slot.
+7. On a `Channel::send` failure (webview gone/reloaded), the bridge drops the receiver and requests cancellation; the driver stops and cleans up. No terminal event can be delivered in that case, and the operation is still cleaned up.
+
+**Single-statement rule.** `QueryRequest.sql` must contain exactly one statement. PostgreSQL rejects extra statements through `prepare`. **SQLite must not rely on `prepare` alone:** after `rusqlite::Connection::prepare` succeeds, the backend explicitly checks the unconsumed SQL tail (using the remaining-statement check / `prepare` tail semantics) and rejects the request if any non-whitespace, non-comment SQL remains after the first statement. Trailing whitespace, semicolons, and SQL comments are allowed; a second statement is `invalidRequest`. The UI extracts the selected text or the statement at the cursor before calling the backend. Multi-statement scripts, `COPY`, and `LISTEN/NOTIFY` streaming are out of scope for this contract; transactions work by issuing individual `BEGIN` / statement / `COMMIT` requests on the same connection, which preserves session transaction state. A cancellation or error inside a transaction leaves transaction state to the database (e.g. PostgreSQL aborted transaction until `ROLLBACK`), and the UI surfaces that error without silently rolling back.
+
+### 6.4 Row cap semantics
+
+The cap limits **delivered rows**, but is detected correctly without under-reporting:
+
+1. Fetch/step at most `rowCap` rows, sending them in batches.
+2. Attempt to fetch/step one more row.
+   - If none exists: the statement completed normally; `truncated: false`.
+   - If an extra row exists: do not send it. Stop the statement by cancelling it upstream (PostgreSQL cancel / SQLite interrupt), drain/await the resulting abort, mark `truncated: true`, `rowsReturned = rowCap`, `rowsAffected: null`.
+
+**The row cap aborts the statement; it does not merely hide remaining rows.** For `SELECT` this is harmless. For a mutating statement with `RETURNING` (e.g. `UPDATE ... RETURNING`), aborting means the statement does **not** complete/commit its remaining changes; the UI must show a warning when `truncated` is true on a non-read-only statement. If the statement naturally ends with exactly `rowCap` rows, it is not truncated and its changes commit normally. `MAX_ROW_CAP` is enforced in the backend; a requested cap above it is clamped and reported in `stats.rowCap`.
+
+PostgreSQL cleanup: after row-cap cancellation, the driver waits for the row stream to terminate with the expected cancel error (or otherwise ensures the connection is idle). If the connection cannot be returned to a clean idle state, the session is closed and frontend receives the terminal event plus a connection-closed indication on the next operation — the driver never reuses a potentially desynchronized connection. SQLite similarly finalizes/reset the interrupted statement and only reports `truncated` once the statement has been aborted and the connection is usable.
+
+Batching is bounded and respectful of memory: target 256 rows / 1 MiB per IPC message; a single row larger than the soft target is sent alone, uncapped, and never silently truncated. Row cap bounds total rows, not the byte size of an individual cell. The bridge uses a bounded internal queue (8 batches) between driver and IPC; Tauri's `Channel` has no awaitable consumer acknowledgment, so the definitive bound on unconsumed result data is the row cap plus this queue.
+
+### 6.5 TLS (`tokio-postgres-rustls`)
+
+`db/postgres/tls.rs` exposes a `PgTlsFactory` built from `SslMode` + optional PEM root certificate path and implements/provides the `MakeTlsConnect<TcpStream>` used both for connecting and for `CancelToken::cancel_query`:
+
+| `SslMode` | Behavior |
+|---|---|
+| `disable` | Plaintext, no TLS connector (`NoTls`) |
+| `prefer` | Negotiate TLS when the server offers it, otherwise plaintext; no certificate/hostname verification (libpq-style opportunistic mode) |
+| `require` | TLS required, but certificate and hostname are not verified (explicitly documented as MITM-vulnerable; encryption only) |
+| `verifyCa` | TLS required, certificate chain verified against system roots plus optional root PEM; hostname not checked |
+| `verifyFull` | TLS required, certificate chain and hostname verified (rustls default verification) |
+
+TLS is pluggable behind this factory so verification policy, root store, and client-certificate support can evolve without touching query/schema code. Passwords and TLS private-key material are never logged; `ConnectionConfig` debug/log output contains no secret. SQLite uses only local files via `rusqlite` bundled; no network filesystem assumptions are made.
+
+## 7. Data-safety invariants to test
+
+- `CellValue` serialization tests: `INT8::MAX`/`MIN`, arbitrary-precision `NUMERIC`, SQLite `i64::MAX`/`MIN` must appear as JSON **strings** inside tagged cells, never JSON numbers.
+- `F64` serialization rejects/reroutes non-finite values to `Text`; `Json` is passed through as raw text; `Bytes` round-trips base64.
+- TypeScript wrappers compile against the checked-in generated bindings; `utils/cell.ts` never calls `Number()` on `I64`, `rowsAffected`, or `Json` numeric fields.
+- Unrecognized PostgreSQL OID test: a query selecting an extension type (e.g. `citext`, `ltree`, or `vector` when installed) returns `CellValue::Text` rather than failing at `prepare`; supported types still use strict decoders.
+- SQLite single-statement test: `SELECT 1; SELECT 2` is rejected as `invalidRequest` even though `prepare` would accept the first statement; `SELECT 1; -- trailing comment` and a trailing semicolon are accepted.
+- Frontend numeric test: sorting `I64` values uses `BigInt`, not string/`Number`, and values beyond `Number.MAX_SAFE_INTEGER` retain their order and exact display.
+- Cancellation tests: long `pg_sleep` query cancels via `CancelToken`; SQLite long recursive query cancels via `InterruptHandle`/progress handler; cancelled query yields `Finished { canceled: true }` and later queries on the same connection still work if the connection remained healthy.
+- Row-cap tests: result with exactly cap rows is not truncated; cap + 1 rows yields `truncated: true`, no extra row, and a clean connection for the next query; PostgreSQL mutating `RETURNING` statement aborted at cap does not leave partial changes.
+- Streaming tests: `started` precedes batches, batch indices are contiguous, no empty batches, exactly one terminal event; webview channel drop cancels and cleans up.
+- Concurrent execute on one connection returns `connectionBusy`; `query_cancel` is idempotent and returns `false` after completion; disconnect during a query cleans up both registry and session.
+
+## 8. Out of scope for this initial contract
+
+- Connection editing UI, Keychain migration/export, query history, and saved SQL files (the Phase 1 backend persists non-secret metadata as JSON and saves passwords in the macOS Keychain).
+- Multi-statement script execution, parser-based statement splitting, parameter binding from UI, result editing/DML builders, and execution plans.
+- Binary-format decoding of PostgreSQL types outside the strict decoder set (these use the text-format fallback to `CellValue::Text` in v1).
+- SQLite attached databases, WAL checkpoint management, and non-local filesystems; macOS-only packaging/signing.
+- Streaming `COPY`, notices/listeners, and server-side cursors.
+
+## 9. Approval and phase status
+
+- Architecture approved with amendments: unrecognized PostgreSQL result OIDs use text-format output to `CellValue::Text`; SQLite single-statement enforcement explicitly checks the prepared statement's trailing SQL; frontend `I64` comparisons/sorts use `BigInt`.
+- **Phase 1 implemented:** Tauri v2 Rust backend scaffold, `ConnectionManager` managed state, non-secret metadata persistence (`connections.json` under the app config directory), macOS Keychain password storage via `keyring` keyed by connection UUID, SQLite/PostgreSQL test and connect/disconnect, structured errors, shared models with checked-in `ts-rs` bindings, and serialization/connect unit tests.
+- Schema introspection, query streaming, cancellation, and the frontend connection/query UI are subsequent phases.
