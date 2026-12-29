@@ -3,17 +3,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::credentials::CredentialStore;
+use crate::db::cancel::{ActiveQuery, CancelFlag, CancelHandle};
 use crate::db::postgres::connect::{open_postgres, probe_postgres};
 use crate::db::sqlite::connect::{open_sqlite, probe_sqlite};
-use crate::db::{ActiveConnection, PostgresSession, SqliteSession};
+use crate::db::{ActiveConnection, DriverOutcome, PostgresSession, SqliteSession};
 use crate::error::AppError;
+use crate::models::query::{QueryEvent, QueryId, QueryRequest, QueryStats};
 use crate::models::{
     ConnectionConfig, ConnectionId, ConnectionInfo, ConnectionTestResult, DbDriver,
 };
@@ -30,6 +35,50 @@ struct ConnectionFile {
 struct ActiveSession {
     info: ConnectionInfo,
     connection: ActiveConnection,
+    busy_query: Mutex<Option<QueryId>>,
+    healthy: AtomicBool,
+}
+
+impl ActiveSession {
+    fn new(info: ConnectionInfo, connection: ActiveConnection) -> Self {
+        Self {
+            info,
+            connection,
+            busy_query: Mutex::new(None),
+            healthy: AtomicBool::new(true),
+        }
+    }
+}
+
+/// A query that has been accepted and started. Events arrive through
+/// `receiver`; `driver` owns the RAII cleanup guard and emits the terminal
+/// event before finishing.
+pub struct RunningQuery {
+    pub query_id: QueryId,
+    pub receiver: mpsc::Receiver<QueryEvent>,
+    pub driver: JoinHandle<()>,
+}
+
+/// Removes the active-query registry entry and clears the session's busy slot
+/// on every exit path, including errors, cancellation, panic unwinding, and a
+/// dropped event channel.
+struct ActiveQueryGuard {
+    registry: Arc<Mutex<HashMap<QueryId, ActiveQuery>>>,
+    session: Arc<ActiveSession>,
+    query_id: QueryId,
+}
+
+impl Drop for ActiveQueryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = self.registry.lock() {
+            registry.remove(&self.query_id);
+        }
+        if let Ok(mut busy) = self.session.busy_query.lock() {
+            if busy.as_deref() == Some(self.query_id.as_str()) {
+                *busy = None;
+            }
+        }
+    }
 }
 
 /// Owns persisted non-secret connection metadata and live database sessions.
@@ -40,8 +89,9 @@ pub struct ConnectionManager {
     config_path: PathBuf,
     credentials: Arc<dyn CredentialStore>,
     metadata: Mutex<BTreeMap<ConnectionId, ConnectionConfig>>,
-    active: Mutex<HashMap<ConnectionId, ActiveSession>>,
+    active: Mutex<HashMap<ConnectionId, Arc<ActiveSession>>>,
     connecting: Mutex<HashSet<ConnectionId>>,
+    active_queries: Arc<Mutex<HashMap<QueryId, ActiveQuery>>>,
 }
 
 impl ConnectionManager {
@@ -57,6 +107,7 @@ impl ConnectionManager {
             metadata: Mutex::new(metadata),
             active: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
+            active_queries: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -132,11 +183,12 @@ impl ConnectionManager {
     /// Removes saved metadata, deletes the Keychain password, and closes any
     /// active session. Idempotent for unknown IDs.
     pub fn delete_connection(&self, connection_id: &str) -> Result<(), AppError> {
+        self.cancel_queries_for_connection(connection_id)?;
         if let Some(session) = {
             let mut active = lock(&self.active, "active connections")?;
             active.remove(connection_id)
         } {
-            session.connection.close();
+            close_session(session);
         }
 
         let mut metadata = lock(&self.metadata, "connection metadata")?;
@@ -246,7 +298,7 @@ impl ConnectionManager {
             drop(guard);
             return Ok(existing_info);
         }
-        active.insert(connection_id.to_owned(), session);
+        active.insert(connection_id.to_owned(), Arc::new(session));
         drop(active);
         drop(guard);
 
@@ -255,12 +307,13 @@ impl ConnectionManager {
 
     /// Disconnects an active session. Idempotent for unknown/already-closed IDs.
     pub fn disconnect(&self, connection_id: &str) -> Result<(), AppError> {
+        self.cancel_queries_for_connection(connection_id)?;
         let session = {
             let mut active = lock(&self.active, "active connections")?;
             active.remove(connection_id)
         };
         if let Some(session) = session {
-            session.connection.close();
+            close_session(session);
         }
         Ok(())
     }
@@ -269,6 +322,256 @@ impl ConnectionManager {
     pub fn is_connected(&self, connection_id: &str) -> Result<bool, AppError> {
         let active = lock(&self.active, "active connections")?;
         Ok(active.contains_key(connection_id))
+    }
+
+    /// Returns whether a query ID is currently registered as active.
+    pub fn is_query_active(&self, query_id: &str) -> Result<bool, AppError> {
+        let registry = lock(&self.active_queries, "active queries")?;
+        Ok(registry.contains_key(query_id))
+    }
+
+    /// Validates and starts a query, claiming the connection's single in-flight
+    /// slot and registering its cancellation handle before spawning the driver.
+    pub fn start_query(self: &Arc<Self>, request: QueryRequest) -> Result<RunningQuery, AppError> {
+        let row_cap = request.effective_row_cap()?;
+        if request.query_id.trim().is_empty() {
+            return Err(AppError::invalid_request("queryId must not be empty."));
+        }
+
+        let session = {
+            let active = lock(&self.active, "active connections")?;
+            active
+                .get(&request.connection_id)
+                .cloned()
+                .ok_or_else(|| AppError::connection_not_found(&request.connection_id))?
+        };
+
+        if !session.healthy.load(Ordering::SeqCst) {
+            return Err(AppError::new(
+                crate::error::ErrorCode::ConnectionFailed,
+                format!(
+                    "Connection '{}' is in an unhealthy state; disconnect and reconnect before querying.",
+                    request.connection_id
+                ),
+            ));
+        }
+
+        let cancel_requested: CancelFlag = Arc::new(AtomicBool::new(false));
+        let cancel_handle = match &session.connection {
+            ActiveConnection::Postgres(postgres) => CancelHandle::Postgres {
+                cancel_token: postgres.cancel_token.clone(),
+                tls: postgres.tls.clone(),
+            },
+            ActiveConnection::Sqlite(sqlite) => CancelHandle::Sqlite {
+                interrupt_handle: Arc::clone(&sqlite.interrupt_handle),
+            },
+        };
+
+        {
+            let mut registry = lock(&self.active_queries, "active queries")?;
+            if registry.contains_key(&request.query_id) {
+                return Err(AppError::invalid_request(format!(
+                    "Query '{}' is already active.",
+                    request.query_id
+                )));
+            }
+            let mut busy = lock(&session.busy_query, "connection query slot")?;
+            if busy.is_some() {
+                return Err(AppError::connection_busy(format!(
+                    "Connection '{}' already has an in-flight query.",
+                    request.connection_id
+                )));
+            }
+            *busy = Some(request.query_id.clone());
+            registry.insert(
+                request.query_id.clone(),
+                ActiveQuery {
+                    connection_id: request.connection_id.clone(),
+                    cancel_requested: Arc::clone(&cancel_requested),
+                    cancel_handle,
+                },
+            );
+        }
+
+        let query_id = request.query_id.clone();
+        let connection_id = request.connection_id.clone();
+        let sql = request.sql.clone();
+        let guard = ActiveQueryGuard {
+            registry: Arc::clone(&self.active_queries),
+            session: Arc::clone(&session),
+            query_id: query_id.clone(),
+        };
+
+        let (sender, receiver) = mpsc::channel::<QueryEvent>(8);
+        let manager = Arc::clone(self);
+        let driver_session = Arc::clone(&session);
+        let driver_query_id = query_id.clone();
+        let driver = tokio::spawn(async move {
+            let started = Instant::now();
+            let outcome = match &driver_session.connection {
+                ActiveConnection::Postgres(postgres) => {
+                    crate::db::postgres::query::execute_query(
+                        postgres.client.clone(),
+                        postgres.cancel_token.clone(),
+                        postgres.tls.clone(),
+                        driver_query_id.clone(),
+                        sql,
+                        row_cap,
+                        cancel_requested,
+                        sender.clone(),
+                    )
+                    .await
+                }
+                ActiveConnection::Sqlite(sqlite) => {
+                    crate::db::sqlite::query::execute_query(
+                        Arc::clone(&sqlite.connection),
+                        Arc::clone(&sqlite.interrupt_handle),
+                        driver_query_id.clone(),
+                        sql,
+                        row_cap,
+                        cancel_requested,
+                        sender.clone(),
+                    )
+                    .await
+                }
+            };
+
+            let duration_ms = elapsed_ms(started);
+            match outcome {
+                DriverOutcome::Finished {
+                    canceled,
+                    truncated,
+                    rows_returned,
+                    rows_affected,
+                    connection_healthy,
+                } => {
+                    if !connection_healthy {
+                        driver_session.healthy.store(false, Ordering::SeqCst);
+                    }
+                    let stats = QueryStats {
+                        query_id: driver_query_id.clone(),
+                        rows_returned,
+                        rows_affected,
+                        duration_ms,
+                        canceled,
+                        truncated,
+                        row_cap,
+                    };
+                    let _ = sender
+                        .send(QueryEvent::Finished {
+                            query_id: driver_query_id.clone(),
+                            stats,
+                        })
+                        .await;
+                }
+                DriverOutcome::Failed(error) => {
+                    let _ = sender
+                        .send(QueryEvent::Failed {
+                            query_id: driver_query_id.clone(),
+                            error,
+                        })
+                        .await;
+                }
+                DriverOutcome::ChannelClosed => {}
+            }
+
+            drop(sender);
+            drop(guard);
+            if !driver_session.healthy.load(Ordering::SeqCst) {
+                manager.invalidate_session(&connection_id, &driver_session);
+            }
+        });
+
+        Ok(RunningQuery {
+            query_id,
+            receiver,
+            driver,
+        })
+    }
+
+    /// Requests cancellation of an active query. Returns `true` if the query
+    /// was found (including repeated cancellation requests), `false` if it is
+    /// unknown or already finished. Idempotent and safe to race completion.
+    pub async fn cancel_query(&self, query_id: &str) -> Result<bool, AppError> {
+        let active = {
+            let registry = lock(&self.active_queries, "active queries")?;
+            registry.get(query_id).map(|query| {
+                (
+                    Arc::clone(&query.cancel_requested),
+                    query.cancel_handle.clone(),
+                )
+            })
+        };
+        let Some((cancel_requested, cancel_handle)) = active else {
+            return Ok(false);
+        };
+        cancel_handle.request_cancel_async(&cancel_requested).await;
+        Ok(true)
+    }
+
+    /// Starts a query and collects all events through the terminal event.
+    /// Useful for tests and non-Tauri callers; the Tauri command uses
+    /// `ipc::query_bridge` to forward events to a `Channel`.
+    pub async fn execute_query_collect(
+        self: &Arc<Self>,
+        request: QueryRequest,
+    ) -> Result<Vec<QueryEvent>, AppError> {
+        let RunningQuery {
+            receiver: mut events,
+            driver,
+            ..
+        } = self.start_query(request)?;
+        let mut collected = Vec::new();
+        while let Some(event) = events.recv().await {
+            let terminal = matches!(
+                event,
+                QueryEvent::Finished { .. } | QueryEvent::Failed { .. }
+            );
+            collected.push(event);
+            if terminal {
+                break;
+            }
+        }
+        drop(events);
+        driver
+            .await
+            .map_err(|error| AppError::internal(format!("Query task failed: {error}")))?;
+        Ok(collected)
+    }
+
+    fn cancel_queries_for_connection(&self, connection_id: &str) -> Result<(), AppError> {
+        let queries: Vec<(CancelFlag, CancelHandle)> = {
+            let registry = lock(&self.active_queries, "active queries")?;
+            registry
+                .values()
+                .filter(|query| query.connection_id == connection_id)
+                .map(|query| {
+                    (
+                        Arc::clone(&query.cancel_requested),
+                        query.cancel_handle.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (cancel_requested, cancel_handle) in queries {
+            cancel_handle.request_cancel_sync(&cancel_requested);
+        }
+        Ok(())
+    }
+
+    fn invalidate_session(&self, connection_id: &str, session: &Arc<ActiveSession>) {
+        let removed = {
+            let Ok(mut active) = self.active.lock() else {
+                return;
+            };
+            match active.get(connection_id) {
+                Some(existing) if Arc::ptr_eq(existing, session) => active.remove(connection_id),
+                _ => None,
+            }
+        };
+        if let Some(removed) = removed {
+            removed.connection.shutdown();
+        }
     }
 
     async fn open_session(&self, config: &ConnectionConfig) -> Result<ActiveSession, AppError> {
@@ -301,15 +604,14 @@ impl ConnectionManager {
                     server_version: format!("SQLite {}", opened.version),
                     read_only: *read_only,
                 };
+                let interrupt_handle = Arc::new(opened.connection.get_interrupt_handle());
                 let session = ActiveConnection::Sqlite(SqliteSession {
                     connection: Arc::new(Mutex::new(opened.connection)),
+                    interrupt_handle,
                     path: path.clone(),
                     read_only: *read_only,
                 });
-                Ok(ActiveSession {
-                    info,
-                    connection: session,
-                })
+                Ok(ActiveSession::new(info, session))
             }
             ConnectionConfig::Postgres {
                 id, name, database, ..
@@ -325,16 +627,21 @@ impl ConnectionManager {
                     read_only: false,
                 };
                 let session = ActiveConnection::Postgres(Box::new(PostgresSession {
-                    client: opened.client,
+                    client: Arc::new(opened.client),
                     cancel_token: opened.cancel_token,
+                    tls: opened.tls,
                     connection_task: opened.connection_task,
                 }));
-                Ok(ActiveSession {
-                    info,
-                    connection: session,
-                })
+                Ok(ActiveSession::new(info, session))
             }
         }
+    }
+}
+
+fn close_session(session: Arc<ActiveSession>) {
+    match Arc::try_unwrap(session) {
+        Ok(session) => session.connection.close(),
+        Err(session) => session.connection.shutdown(),
     }
 }
 
@@ -541,6 +848,318 @@ mod tests {
             );
         }
         manager.disconnect(&id).expect("disconnect read-only");
+    }
+
+    async fn sqlite_query_manager() -> (tempfile::TempDir, Arc<ConnectionManager>, String) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config_path = ConnectionManager::config_path_in(temp.path());
+        let manager = Arc::new(
+            ConnectionManager::load(config_path, Arc::new(MemoryCredentialStore::default()))
+                .expect("load manager"),
+        );
+        let db_path = temp.path().join("query.sqlite");
+        let saved = manager
+            .save_connection(sqlite_config("", &db_path.to_string_lossy(), false), None)
+            .expect("save sqlite connection");
+        let id = saved.id().to_owned();
+        manager.connect(&id).await.expect("connect sqlite");
+        (temp, manager, id)
+    }
+
+    fn request(connection_id: &str, sql: &str, row_cap: Option<u32>) -> QueryRequest {
+        QueryRequest {
+            query_id: Uuid::new_v4().to_string(),
+            connection_id: connection_id.to_owned(),
+            sql: sql.to_owned(),
+            row_cap,
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_streaming_batches_are_contiguous_and_terminal_once() {
+        let (_temp, manager, connection_id) = sqlite_query_manager().await;
+        let req = request(
+            &connection_id,
+            "WITH RECURSIVE cnt(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM cnt WHERE x < 999) SELECT x FROM cnt",
+            Some(1000),
+        );
+        let events = manager.execute_query_collect(req).await.expect("query");
+
+        assert!(matches!(
+            &events[0],
+            QueryEvent::Started { columns, .. }
+                if columns.len() == 1 && columns[0].name == "x" && columns[0].type_oid.is_none()
+        ));
+
+        let mut next_batch_index = 0u64;
+        let mut total_rows = 0u64;
+        let mut terminal_count = 0usize;
+        for event in &events[1..] {
+            match event {
+                QueryEvent::Batch { batch } => {
+                    assert!(!batch.rows.is_empty(), "no empty batches");
+                    assert_eq!(batch.batch_index, next_batch_index);
+                    next_batch_index += 1;
+                    total_rows += batch.rows.len() as u64;
+                    for row in &batch.rows {
+                        assert_eq!(row.len(), 1);
+                    }
+                }
+                QueryEvent::Finished { stats, .. } => {
+                    terminal_count += 1;
+                    assert!(events
+                        .last()
+                        .is_some_and(|event| matches!(event, QueryEvent::Finished { .. })));
+                    assert!(!stats.canceled);
+                    assert!(!stats.truncated);
+                    assert_eq!(stats.rows_returned, 1000);
+                    assert_eq!(total_rows, 1000);
+                    assert_eq!(stats.row_cap, 1000);
+                    assert_eq!(stats.rows_affected, None);
+                }
+                QueryEvent::Failed { error, .. } => panic!("unexpected failure: {error:?}"),
+                QueryEvent::Started { .. } => panic!("started must only appear once"),
+            }
+        }
+        assert_eq!(terminal_count, 1);
+        assert_eq!(next_batch_index, 4);
+        assert_eq!(events.len(), 1 + 4 + 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_non_row_query_reports_started_empty_columns_and_rows_affected() {
+        let (_temp, manager, connection_id) = sqlite_query_manager().await;
+
+        let create = manager
+            .execute_query_collect(request(
+                &connection_id,
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)",
+                None,
+            ))
+            .await
+            .expect("create");
+        assert!(matches!(
+            &create[0],
+            QueryEvent::Started { columns, .. } if columns.is_empty()
+        ));
+        assert!(matches!(
+            create.last(),
+            Some(QueryEvent::Finished { stats, .. }) if !stats.truncated && !stats.canceled
+        ));
+
+        let insert = manager
+            .execute_query_collect(request(
+                &connection_id,
+                "INSERT INTO items (name) VALUES ('a'), ('b')",
+                None,
+            ))
+            .await
+            .expect("insert");
+        assert!(matches!(
+            insert.last(),
+            Some(QueryEvent::Finished { stats, .. }) if stats.rows_affected.as_deref() == Some("2")
+        ));
+
+        let select = manager
+            .execute_query_collect(request(&connection_id, "SELECT name FROM items", None))
+            .await
+            .expect("select");
+        assert!(matches!(
+            select.last(),
+            Some(QueryEvent::Finished { stats, .. }) if stats.rows_affected.is_none()
+        ));
+
+        let update_returning = manager
+            .execute_query_collect(request(
+                &connection_id,
+                "UPDATE items SET name = upper(name) RETURNING id, name",
+                None,
+            ))
+            .await
+            .expect("update returning");
+        let returned_rows: usize = update_returning
+            .iter()
+            .filter_map(|event| match event {
+                QueryEvent::Batch { batch } => Some(batch.rows.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(returned_rows, 2);
+        assert!(matches!(
+            update_returning.last(),
+            Some(QueryEvent::Finished { stats, .. })
+                if stats.rows_affected.as_deref() == Some("2") && stats.rows_returned == 2
+        ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_row_cap_exact_and_cap_plus_one() {
+        let (_temp, manager, connection_id) = sqlite_query_manager().await;
+        let sql = "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 3) SELECT x FROM cnt";
+
+        let exact = manager
+            .execute_query_collect(request(&connection_id, sql, Some(3)))
+            .await
+            .expect("exact cap");
+        let exact_rows: usize = exact
+            .iter()
+            .filter_map(|event| match event {
+                QueryEvent::Batch { batch } => Some(batch.rows.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(exact_rows, 3);
+        assert!(matches!(
+            exact.last(),
+            Some(QueryEvent::Finished { stats, .. })
+                if !stats.truncated && !stats.canceled && stats.rows_returned == 3
+        ));
+
+        let truncated = manager
+            .execute_query_collect(request(&connection_id, sql, Some(2)))
+            .await
+            .expect("cap + 1");
+        let truncated_rows: Vec<Vec<crate::models::CellValue>> = truncated
+            .iter()
+            .filter_map(|event| match event {
+                QueryEvent::Batch { batch } => Some(batch.rows.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(truncated_rows.len(), 2);
+        assert!(matches!(
+            truncated.last(),
+            Some(QueryEvent::Finished { stats, .. })
+                if stats.truncated
+                    && !stats.canceled
+                    && stats.rows_returned == 2
+                    && stats.rows_affected.is_none()
+        ));
+
+        // The connection remains usable after the row-cap interrupt.
+        let next = manager
+            .execute_query_collect(request(&connection_id, "SELECT 42", None))
+            .await
+            .expect("query after truncation");
+        assert!(matches!(
+            next.last(),
+            Some(QueryEvent::Finished { stats, .. }) if !stats.truncated && !stats.canceled
+        ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_multi_statement_and_empty_sql_are_rejected() {
+        let (_temp, manager, connection_id) = sqlite_query_manager().await;
+
+        for sql in [
+            "SELECT 1; SELECT 2",
+            "SELECT 1; garbage",
+            "",
+            "   -- only comment",
+        ] {
+            let events = manager
+                .execute_query_collect(request(&connection_id, sql, None))
+                .await
+                .expect("accepted request");
+            assert_eq!(events.len(), 1, "only terminal event for {sql:?}");
+            match &events[0] {
+                QueryEvent::Failed { error, .. } => {
+                    assert_eq!(
+                        error.code,
+                        crate::error::ErrorCode::InvalidRequest,
+                        "{sql:?}"
+                    );
+                }
+                other => panic!("expected Failed for {sql:?}, got {other:?}"),
+            }
+        }
+
+        for sql in [
+            "SELECT 1; -- trailing comment",
+            "SELECT 1;",
+            "SELECT 1 /* trailing ; comment */;",
+        ] {
+            let events = manager
+                .execute_query_collect(request(&connection_id, sql, None))
+                .await
+                .expect("valid single statement");
+            assert!(matches!(
+                events.last(),
+                Some(QueryEvent::Finished { stats, .. }) if !stats.canceled && !stats.truncated
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_cancellation_and_connection_busy() {
+        let (_temp, manager, connection_id) = sqlite_query_manager().await;
+        let long_req = request(
+            &connection_id,
+            "WITH RECURSIVE cnt(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000000000) SELECT sum(x) FROM cnt",
+            None,
+        );
+        let query_id = long_req.query_id.clone();
+
+        let task = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.execute_query_collect(long_req).await })
+        };
+
+        // Wait for the query to be accepted and give the driver time to start stepping.
+        for _ in 0..1_000 {
+            if manager.is_query_active(&query_id).expect("registry") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(manager.is_query_active(&query_id).expect("registry"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // A second query on the same connection is rejected with connectionBusy.
+        let busy_error = manager
+            .start_query(request(&connection_id, "SELECT 1", None))
+            .err()
+            .expect("second query must be rejected");
+        assert_eq!(busy_error.code, crate::error::ErrorCode::ConnectionBusy);
+
+        assert!(manager.cancel_query(&query_id).await.expect("cancel"));
+        let events = task.await.expect("join").expect("query result");
+        assert!(matches!(
+            events.last(),
+            Some(QueryEvent::Finished { stats, .. })
+                if stats.canceled
+                    && !stats.truncated
+                    && stats.rows_affected.is_none()
+                    && stats.rows_returned == 0
+        ));
+
+        // Cancellation is idempotent and returns false after completion.
+        assert!(!manager
+            .cancel_query(&query_id)
+            .await
+            .expect("cancel after finish"));
+        assert!(!manager.is_query_active(&query_id).expect("registry"));
+
+        // The same connection remains usable after cancellation.
+        let follow_up = manager
+            .execute_query_collect(request(&connection_id, "SELECT 1 + 1", None))
+            .await
+            .expect("follow-up");
+        assert!(matches!(
+            follow_up.last(),
+            Some(QueryEvent::Finished { stats, .. }) if !stats.canceled && !stats.truncated
+        ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_row_cap_zero_is_rejected_before_acceptance() {
+        let (_temp, manager, connection_id) = sqlite_query_manager().await;
+        let error = manager
+            .start_query(request(&connection_id, "SELECT 1", Some(0)))
+            .err()
+            .expect("rowCap 0");
+        assert_eq!(error.code, crate::error::ErrorCode::InvalidRequest);
     }
 
     #[test]

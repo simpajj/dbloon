@@ -6,7 +6,7 @@ use tokio_postgres::config::SslMode as PgSslMode;
 use tokio_postgres::tls::NoTls;
 use tokio_postgres::{CancelToken, Client, Config as PgConfig};
 
-use crate::db::postgres::tls::build_tls_connector;
+use crate::db::postgres::tls::PgTlsFactory;
 use crate::error::{AppError, ErrorCode};
 use crate::models::{ConnectionConfig, SslMode};
 
@@ -14,6 +14,7 @@ use crate::models::{ConnectionConfig, SslMode};
 pub struct OpenedPostgres {
     pub client: Client,
     pub cancel_token: CancelToken,
+    pub tls: PgTlsFactory,
     pub connection_task: AbortHandle,
     pub server_version: String,
 }
@@ -44,17 +45,17 @@ pub async fn open_postgres(
     let tls_mode = *ssl_mode;
     let root_cert_path = ssl_root_cert_path.as_deref();
 
-    let tls_connector = build_tls_connector(tls_mode, root_cert_path)?;
+    let tls_factory = PgTlsFactory::from_config(tls_mode, root_cert_path)?;
 
-    let (client, connection_task) = match tls_connector {
-        None => {
+    let (client, connection_task) = match &tls_factory {
+        PgTlsFactory::Plain => {
             let (client, connection) = pg_config.connect(NoTls).await.map_err(|error| {
                 map_pg_error(&error, &format!("Could not connect to {context}"))
             })?;
             (client, spawn_connection_task(connection))
         }
-        Some(tls) => {
-            let (client, connection) = pg_config.connect(tls).await.map_err(|error| {
+        PgTlsFactory::Rustls(tls) => {
+            let (client, connection) = pg_config.connect(tls.clone()).await.map_err(|error| {
                 map_pg_error(&error, &format!("Could not connect to {context}"))
             })?;
             (client, spawn_connection_task(connection))
@@ -77,6 +78,7 @@ pub async fn open_postgres(
     Ok(OpenedPostgres {
         client,
         cancel_token,
+        tls: tls_factory,
         connection_task,
         server_version,
     })

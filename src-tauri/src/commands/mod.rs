@@ -2,3 +2,4 @@
 //! `ConnectionManager`, and return structured errors.
 
 pub mod connection;
+pub mod query;

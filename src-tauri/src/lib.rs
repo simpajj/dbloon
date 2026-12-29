@@ -6,8 +6,10 @@ mod commands;
 pub mod credentials;
 pub mod db;
 pub mod error;
+pub mod ipc;
 pub mod models;
 pub mod state;
+pub mod util;
 
 use std::sync::Arc;
 
@@ -32,6 +34,8 @@ pub fn run() {
             commands::connection::test_connection,
             commands::connection::connect,
             commands::connection::disconnect,
+            commands::query::query_execute,
+            commands::query::query_cancel,
         ]);
 
     if let Err(error) = builder.run(tauri::generate_context!()) {

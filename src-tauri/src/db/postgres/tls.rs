@@ -17,10 +17,41 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
 };
+use tokio_postgres::tls::NoTls;
+use tokio_postgres::CancelToken;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::AppError;
 use crate::models::SslMode;
+
+/// Retained TLS configuration for a PostgreSQL session.
+///
+/// The same connector is used for connecting and for out-of-band cancellation
+/// requests (`CancelToken::cancel_query`).
+#[derive(Clone)]
+pub enum PgTlsFactory {
+    Plain,
+    Rustls(MakeRustlsConnect),
+}
+
+impl PgTlsFactory {
+    pub fn from_config(
+        ssl_mode: SslMode,
+        ssl_root_cert_path: Option<&str>,
+    ) -> Result<Self, AppError> {
+        Ok(match build_tls_connector(ssl_mode, ssl_root_cert_path)? {
+            None => Self::Plain,
+            Some(connector) => Self::Rustls(connector),
+        })
+    }
+
+    pub async fn cancel_query(&self, token: &CancelToken) -> Result<(), tokio_postgres::Error> {
+        match self {
+            Self::Plain => token.cancel_query(NoTls).await,
+            Self::Rustls(tls) => token.cancel_query(tls.clone()).await,
+        }
+    }
+}
 
 /// Builds the TLS connector for a PostgreSQL session.
 ///

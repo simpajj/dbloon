@@ -23,13 +23,14 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-postgres = { version = "0.7.19", features = ["runtime"] }
+futures-util = "0.3"
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 rustls-pemfile = "2.2.0"
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
 
-rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks", "column_decltype"] }
 keyring = { version = "3.6.3", features = ["apple-native"] }
 
 [dev-dependencies]
