@@ -21,8 +21,8 @@ use crate::db::{ActiveConnection, DriverOutcome, PostgresSession, SqliteSession}
 use crate::error::AppError;
 use crate::models::query::{QueryEvent, QueryId, QueryRequest, QueryStats};
 use crate::models::{
-    ColumnMeta, ConnectionConfig, ConnectionId, ConnectionInfo, ConnectionTestResult, DbDriver,
-    SchemaNode,
+    BatchUpdateRequest, BatchUpdateResult, ColumnMeta, ConnectionConfig, ConnectionId,
+    ConnectionInfo, ConnectionTestResult, DbDriver, RelationInfo, SchemaNode,
 };
 
 const CONNECTIONS_FILE_VERSION: u32 = 1;
@@ -96,6 +96,51 @@ impl Drop for SchemaOpGuard {
     fn drop(&mut self) {
         self.session.schema_in_flight.store(false, Ordering::SeqCst);
     }
+}
+
+/// Claims the connection's single in-flight execution slot for a batch update
+/// and clears it on every exit path.
+struct BusySlotGuard {
+    session: Arc<ActiveSession>,
+    slot_id: String,
+}
+
+impl Drop for BusySlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.session.busy_query.lock() {
+            if busy.as_deref() == Some(self.slot_id.as_str()) {
+                *busy = None;
+            }
+        }
+    }
+}
+
+fn acquire_busy_slot(
+    session: &Arc<ActiveSession>,
+    slot_id: &str,
+) -> Result<BusySlotGuard, AppError> {
+    if !session.healthy.load(Ordering::SeqCst) {
+        return Err(AppError::connection_failed(
+            "Connection is in an unhealthy state; disconnect and reconnect before updating.",
+        ));
+    }
+    let mut busy = lock(&session.busy_query, "connection query slot")?;
+    if busy.is_some() {
+        return Err(AppError::connection_busy(
+            "Connection already has an in-flight query or update.",
+        ));
+    }
+    if session.schema_in_flight.load(Ordering::SeqCst) {
+        return Err(AppError::connection_busy(
+            "Connection already has an in-flight schema operation.",
+        ));
+    }
+    *busy = Some(slot_id.to_owned());
+    drop(busy);
+    Ok(BusySlotGuard {
+        session: Arc::clone(session),
+        slot_id: slot_id.to_owned(),
+    })
 }
 
 fn acquire_schema_op(session: &Arc<ActiveSession>) -> Result<SchemaOpGuard, AppError> {
@@ -468,6 +513,70 @@ impl ConnectionManager {
             ActiveConnection::Sqlite(sqlite) => {
                 crate::db::sqlite::schema::get_columns(Arc::clone(&sqlite.connection), relation)
                     .await
+            }
+        }
+    }
+
+    /// Resolves a table/view by name and returns its catalog column metadata.
+    pub async fn schema_get_relation_info(
+        &self,
+        connection_id: &str,
+        schema: Option<String>,
+        name: String,
+    ) -> Result<RelationInfo, AppError> {
+        if name.trim().is_empty() {
+            return Err(AppError::invalid_request(
+                "Relation name must not be empty.",
+            ));
+        }
+        let session = self.active_session(connection_id)?;
+        let _guard = acquire_schema_op(&session)?;
+        match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::schema::get_relation_info(
+                    &postgres.client,
+                    schema.as_deref(),
+                    &name,
+                )
+                .await
+            }
+            ActiveConnection::Sqlite(sqlite) => {
+                crate::db::sqlite::schema::get_relation_info(
+                    Arc::clone(&sqlite.connection),
+                    schema,
+                    name,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Executes a validated batch of parameterized `UPDATE` statements inside
+    /// one transaction. Each statement must affect exactly one row; otherwise
+    /// the entire transaction is rolled back.
+    pub async fn execute_batch_update(
+        &self,
+        request: BatchUpdateRequest,
+    ) -> Result<BatchUpdateResult, AppError> {
+        crate::db::update::validate_request(&request)?;
+        let session = self.active_session(&request.connection_id)?;
+        if session.info.read_only {
+            return Err(AppError::invalid_request(
+                "Connection is read-only; updates are not allowed.",
+            ));
+        }
+        let slot_id = format!("__batch_update__{}", Uuid::new_v4());
+        let _guard = acquire_busy_slot(&session, &slot_id)?;
+        match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::update::execute_batch_update(&postgres.client, &request).await
+            }
+            ActiveConnection::Sqlite(sqlite) => {
+                crate::db::sqlite::update::execute_batch_update(
+                    Arc::clone(&sqlite.connection),
+                    request.clone(),
+                )
+                .await
             }
         }
     }
@@ -1810,6 +1919,268 @@ mod tests {
             .await
             .expect("roots after busy");
         assert_eq!(roots_after.len(), 1);
+    }
+
+    fn collected_rows(events: &[QueryEvent]) -> Vec<Vec<crate::models::CellValue>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueryEvent::Batch { batch } => Some(batch.rows.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sqlite_relation_info_resolves_kind_columns_and_missing_names() {
+        let (_temp, manager, id) = sqlite_query_manager().await;
+        for sql in [
+            "CREATE TABLE items (id INTEGER NOT NULL PRIMARY KEY, name TEXT NOT NULL, amount INTEGER)",
+            "CREATE VIEW items_view AS SELECT id, name FROM items",
+        ] {
+            let events = manager
+                .execute_query_collect(request(&id, sql, None))
+                .await
+                .expect("ddl");
+            assert!(matches!(
+                events.last(),
+                Some(QueryEvent::Finished { .. })
+            ));
+        }
+
+        let table = manager
+            .schema_get_relation_info(&id, None, "ITEMS".to_owned())
+            .await
+            .expect("relation info");
+        assert_eq!(table.name, "items");
+        assert_eq!(table.schema, None);
+        assert_eq!(table.kind, SchemaNodeKind::Table);
+        assert_eq!(
+            table
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["id", "name", "amount"]
+        );
+        assert!(table.columns[0].primary_key);
+        assert!(!table.columns[1].primary_key);
+
+        let view = manager
+            .schema_get_relation_info(&id, Some("main".to_owned()), "items_view".to_owned())
+            .await
+            .expect("view info");
+        assert_eq!(view.kind, SchemaNodeKind::View);
+        assert_eq!(
+            view.columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["id", "name"]
+        );
+
+        let missing = manager
+            .schema_get_relation_info(&id, None, "missing".to_owned())
+            .await
+            .expect_err("missing relation");
+        assert_eq!(missing.code, ErrorCode::SchemaFailed);
+        let bad_schema = manager
+            .schema_get_relation_info(&id, Some("other".to_owned()), "items".to_owned())
+            .await
+            .expect_err("attached schema unsupported");
+        assert_eq!(bad_schema.code, ErrorCode::SchemaFailed);
+        let _ = manager.disconnect(&id);
+    }
+
+    #[tokio::test]
+    async fn sqlite_batch_update_is_atomic_and_preserves_i64_precision() {
+        use crate::models::{
+            BatchUpdateRequest, CellValue, RowUpdate, UpdateAssignment,
+        };
+
+        let (_temp, manager, id) = sqlite_query_manager().await;
+        for sql in [
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT, balance INTEGER, note TEXT)",
+            "INSERT INTO accounts (id, name, balance, note) VALUES (1, 'one', 1, NULL), (2, 'two', 2, 'keep')",
+        ] {
+            let events = manager
+                .execute_query_collect(request(&id, sql, None))
+                .await
+                .expect("setup");
+            assert!(matches!(events.last(), Some(QueryEvent::Finished { .. })));
+        }
+
+        let update = BatchUpdateRequest {
+            connection_id: id.clone(),
+            schema: None,
+            table: "accounts".to_owned(),
+            pk_columns: vec!["id".to_owned()],
+            rows: vec![
+                RowUpdate {
+                    pk_values: vec![CellValue::I64("1".to_owned())],
+                    assignments: vec![
+                        UpdateAssignment {
+                            column: "name".to_owned(),
+                            value: CellValue::Text("one-updated".to_owned()),
+                        },
+                        UpdateAssignment {
+                            column: "balance".to_owned(),
+                            value: CellValue::I64("9223372036854775807".to_owned()),
+                        },
+                        UpdateAssignment {
+                            column: "note".to_owned(),
+                            value: CellValue::Text("changed".to_owned()),
+                        },
+                    ],
+                },
+                RowUpdate {
+                    pk_values: vec![CellValue::I64("2".to_owned())],
+                    assignments: vec![
+                        UpdateAssignment {
+                            column: "balance".to_owned(),
+                            value: CellValue::I64("-9223372036854775808".to_owned()),
+                        },
+                        UpdateAssignment {
+                            column: "name".to_owned(),
+                            value: CellValue::Null,
+                        },
+                    ],
+                },
+            ],
+        };
+        let result = manager
+            .execute_batch_update(update)
+            .await
+            .expect("batch update");
+        assert_eq!(result.rows_updated, "2");
+
+        let rows = collected_rows(
+            &manager
+                .execute_query_collect(request(
+                    &id,
+                    "SELECT id, name, balance, note FROM accounts ORDER BY id",
+                    None,
+                ))
+                .await
+                .expect("select after update"),
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][1], CellValue::Text("one-updated".to_owned()));
+        assert_eq!(
+            rows[0][2],
+            CellValue::I64("9223372036854775807".to_owned())
+        );
+        assert_eq!(rows[0][3], CellValue::Text("changed".to_owned()));
+        assert_eq!(rows[1][1], CellValue::Null);
+        assert_eq!(
+            rows[1][2],
+            CellValue::I64("-9223372036854775808".to_owned())
+        );
+        assert_eq!(rows[1][3], CellValue::Text("keep".to_owned()));
+
+        // A stale/missing PK in the second statement rolls back the first.
+        let stale = BatchUpdateRequest {
+            connection_id: id.clone(),
+            schema: None,
+            table: "accounts".to_owned(),
+            pk_columns: vec!["id".to_owned()],
+            rows: vec![
+                RowUpdate {
+                    pk_values: vec![CellValue::I64("1".to_owned())],
+                    assignments: vec![UpdateAssignment {
+                        column: "name".to_owned(),
+                        value: CellValue::Text("should-roll-back".to_owned()),
+                    }],
+                },
+                RowUpdate {
+                    pk_values: vec![CellValue::I64("999".to_owned())],
+                    assignments: vec![UpdateAssignment {
+                        column: "name".to_owned(),
+                        value: CellValue::Text("missing".to_owned()),
+                    }],
+                },
+            ],
+        };
+        let error = manager
+            .execute_batch_update(stale)
+            .await
+            .expect_err("stale pk must fail");
+        assert_eq!(error.code, ErrorCode::QueryFailed);
+        assert!(error.message.contains("0 rows"));
+        let rows = collected_rows(
+            &manager
+                .execute_query_collect(request(
+                    &id,
+                    "SELECT name FROM accounts WHERE id = 1",
+                    None,
+                ))
+                .await
+                .expect("select after rollback"),
+        );
+        assert_eq!(rows, vec![vec![CellValue::Text("one-updated".to_owned())]]);
+
+        // A WHERE predicate matching more than one row also rolls back atomically.
+        let setup = manager
+            .execute_query_collect(request(
+                &id,
+                "CREATE TABLE dups (id INTEGER PRIMARY KEY, grp TEXT, value TEXT)",
+                None,
+            ))
+            .await
+            .expect("create dups");
+        assert!(matches!(setup.last(), Some(QueryEvent::Finished { .. })));
+        manager
+            .execute_query_collect(request(
+                &id,
+                "INSERT INTO dups (id, grp, value) VALUES (1, 'same', 'a'), (2, 'same', 'b')",
+                None,
+            ))
+            .await
+            .expect("insert dups");
+
+        let multi_match = BatchUpdateRequest {
+            connection_id: id.clone(),
+            schema: None,
+            table: "dups".to_owned(),
+            pk_columns: vec!["grp".to_owned()],
+            rows: vec![RowUpdate {
+                pk_values: vec![CellValue::Text("same".to_owned())],
+                assignments: vec![UpdateAssignment {
+                    column: "value".to_owned(),
+                    value: CellValue::Text("z".to_owned()),
+                }],
+            }],
+        };
+        let error = manager
+            .execute_batch_update(multi_match)
+            .await
+            .expect_err("multi-match must fail");
+        assert_eq!(error.code, ErrorCode::QueryFailed);
+        assert!(error.message.contains("2 rows"));
+        let rows = collected_rows(
+            &manager
+                .execute_query_collect(request(&id, "SELECT value FROM dups ORDER BY id", None))
+                .await
+                .expect("select dups after rollback"),
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![CellValue::Text("a".to_owned())],
+                vec![CellValue::Text("b".to_owned())],
+            ]
+        );
+
+        // The session slot was released and the connection remains usable.
+        let follow_up = manager
+            .execute_query_collect(request(&id, "SELECT 1", None))
+            .await
+            .expect("follow up");
+        assert!(matches!(
+            follow_up.last(),
+            Some(QueryEvent::Finished { stats, .. }) if !stats.canceled && !stats.truncated
+        ));
     }
 
     #[test]

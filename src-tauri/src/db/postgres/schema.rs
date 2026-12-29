@@ -7,7 +7,7 @@ use crate::db::schema::{
     SchemaFolderKind,
 };
 use crate::error::{AppError, ErrorCode};
-use crate::models::ColumnMeta;
+use crate::models::{ColumnMeta, RelationInfo, SchemaNodeKind};
 
 pub async fn get_roots(client: &Client) -> Result<Vec<SchemaChild>, AppError> {
     let rows = client
@@ -70,6 +70,88 @@ pub async fn get_columns(
 ) -> Result<Vec<ColumnMeta>, AppError> {
     ensure_relation(client, relation).await?;
     fetch_columns(client, relation).await
+}
+
+
+/// Resolves a table or view by name and returns its catalog column metadata.
+pub async fn get_relation_info(
+    client: &Client,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<RelationInfo, AppError> {
+    let (nspname, relname, relkind): (String, String, String) = if let Some(schema) = schema {
+        let row = client
+            .query_opt(
+                "SELECT n.nspname, c.relname, c.relkind::text
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = $1
+                   AND c.relname = $2
+                   AND c.relkind IN ('r', 'p', 'v', 'm')
+                 LIMIT 1",
+                &[&schema, &name],
+            )
+            .await
+            .map_err(map_schema_error)?;
+        match row {
+            Some(row) => (row.get(0), row.get(1), row.get(2)),
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::SchemaFailed,
+                    format!("Relation '{schema}.{name}' was not found."),
+                ));
+            }
+        }
+    } else {
+        let row = client
+            .query_opt(
+                "SELECT n.nspname, c.relname, c.relkind::text
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.relname = $1
+                   AND c.relkind IN ('r', 'p', 'v', 'm')
+                   AND pg_catalog.pg_table_is_visible(c.oid)
+                 ORDER BY n.nspname
+                 LIMIT 1",
+                &[&name],
+            )
+            .await
+            .map_err(map_schema_error)?;
+        match row {
+            Some(row) => (row.get(0), row.get(1), row.get(2)),
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::SchemaFailed,
+                    format!("Relation '{name}' was not found."),
+                ));
+            }
+        }
+    };
+
+    let relation_kind = match relkind.as_str() {
+        "r" | "p" => RelationKind::Table,
+        "v" => RelationKind::View,
+        "m" => RelationKind::MaterializedView,
+        _ => {
+            return Err(AppError::new(
+                ErrorCode::SchemaFailed,
+                format!("Relation '{nspname}.{relname}' is not a table or view."),
+            ));
+        }
+    };
+    let relation = RelationKey {
+        schema: Some(nspname.clone()),
+        name: relname.clone(),
+        kind: relation_kind,
+    };
+    let columns = fetch_columns(client, &relation).await?;
+    let kind: SchemaNodeKind = relation_kind.schema_node_kind();
+    Ok(RelationInfo {
+        schema: Some(nspname),
+        name: relname,
+        kind,
+        columns,
+    })
 }
 
 fn relation_folders(relation: &RelationKey, include_constraints: bool) -> Vec<SchemaChild> {

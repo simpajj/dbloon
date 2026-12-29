@@ -543,6 +543,7 @@ dependencies = [
 name = "dbloon"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "futures-util",
  "keyring",
  "rusqlite",

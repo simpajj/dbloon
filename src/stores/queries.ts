@@ -1,12 +1,19 @@
 import { create } from "zustand";
 import type {
   AppError,
+  CellValue,
   ConnectionId,
   QueryEvent,
   QueryRequest,
 } from "../bindings";
 import type { QueryTab } from "../types/ui";
 import { generateUuidV4 } from "../utils/uuid";
+import {
+  applyEditsToBatches,
+  revertEditInMap,
+  revertRowInMap,
+  stageEditInMap,
+} from "../utils/edits";
 
 let tabSequence = 0;
 let titleSequence = 0;
@@ -28,6 +35,8 @@ function createTabData(connectionId: ConnectionId | null, sql = ""): QueryTab {
     stats: null,
     error: null,
     lastExecutedSql: null,
+    edits: {},
+    reviewOpen: false,
   };
 }
 
@@ -53,6 +62,19 @@ export type QueriesState = {
   applyEvent: (tabId: string, event: QueryEvent) => void;
   failQueryStart: (tabId: string, queryId: string, error: AppError) => void;
   setCanceling: (tabId: string, canceling: boolean) => void;
+
+  stageEdit: (
+    tabId: string,
+    rowIndex: number,
+    columnIndex: number,
+    original: CellValue,
+    value: CellValue,
+  ) => void;
+  revertEdit: (tabId: string, rowIndex: number, columnIndex: number) => void;
+  revertRowEdits: (tabId: string, rowIndex: number) => void;
+  discardEdits: (tabId: string) => void;
+  setReviewOpen: (tabId: string, open: boolean) => void;
+  applyCommittedEdits: (tabId: string) => void;
 };
 
 const initialTab = createTabData(null);
@@ -174,6 +196,8 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         stats: null,
         error: null,
         lastExecutedSql: sql,
+        edits: {},
+        reviewOpen: false,
       })),
     }));
     return { queryId, request };
@@ -228,6 +252,80 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
       tabs: mapTab(state.tabs, tabId, (tab) =>
         tab.canceling === canceling ? tab : { ...tab, canceling },
       ),
+    }));
+  },
+
+  stageEdit: (tabId, rowIndex, columnIndex, original, value) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        const edits = stageEditInMap(tab.edits, rowIndex, columnIndex, original, value);
+        if (edits === tab.edits) return tab;
+        return {
+          ...tab,
+          edits,
+          reviewOpen: Object.keys(edits).length === 0 ? false : tab.reviewOpen,
+        };
+      }),
+    }));
+  },
+
+  revertEdit: (tabId, rowIndex, columnIndex) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        const edits = revertEditInMap(tab.edits, rowIndex, columnIndex);
+        if (edits === tab.edits) return tab;
+        return {
+          ...tab,
+          edits,
+          reviewOpen: Object.keys(edits).length === 0 ? false : tab.reviewOpen,
+        };
+      }),
+    }));
+  },
+
+  revertRowEdits: (tabId, rowIndex) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        const edits = revertRowInMap(tab.edits, rowIndex);
+        if (edits === tab.edits) return tab;
+        return {
+          ...tab,
+          edits,
+          reviewOpen: Object.keys(edits).length === 0 ? false : tab.reviewOpen,
+        };
+      }),
+    }));
+  },
+
+  discardEdits: (tabId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        Object.keys(tab.edits).length === 0 && !tab.reviewOpen
+          ? tab
+          : { ...tab, edits: {}, reviewOpen: false },
+      ),
+    }));
+  },
+
+  setReviewOpen: (tabId, open) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.reviewOpen === open ? tab : { ...tab, reviewOpen: open },
+      ),
+    }));
+  },
+
+  applyCommittedEdits: (tabId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (Object.keys(tab.edits).length === 0 && !tab.reviewOpen) return tab;
+        return {
+          ...tab,
+          batches: applyEditsToBatches(tab.batches, tab.edits),
+          edits: {},
+          reviewOpen: false,
+        };
+      }),
     }));
   },
 }));

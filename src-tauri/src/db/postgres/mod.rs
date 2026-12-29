@@ -4,4 +4,5 @@ pub mod connect;
 pub mod query;
 pub mod schema;
 pub mod tls;
+pub mod update;
 pub mod value;

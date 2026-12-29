@@ -1,6 +1,6 @@
 # dbloon — Architecture Specification (Proposed)
 
-Status: **Approved — Phases 1–4 implemented (connection management, query engine, schema introspection, frontend UI).**
+Status: **Approved — Phases 1–5A implemented (connection management, query engine, schema introspection, frontend UI, safe inline cell editing).**
 
 dbloon is a lightweight, macOS-only native SQL client for **PostgreSQL** and **SQLite**, built with Tauri v2 (Rust backend, React + TypeScript + Vite frontend).
 
@@ -30,19 +30,22 @@ src-tauri/src/
 ├── models/                      # Shared IPC models (single source of truth; ts-rs exported)
 │   ├── mod.rs
 │   ├── connection.rs            # ConnectionConfig, DbDriver, SslMode, ConnectionInfo, ...
-│   ├── schema.rs                # SchemaNode, SchemaNodeKind, ColumnMeta
+│   ├── schema.rs                # SchemaNode, SchemaNodeKind, ColumnMeta, RelationInfo
 │   ├── value.rs                 # CellValue and constructors / decimal & base64 helpers
-│   └── query.rs                 # QueryRequest, QueryBatch, QueryEvent, QueryStats, limits
+│   ├── query.rs                 # QueryRequest, QueryBatch, QueryEvent, QueryStats, limits
+│   └── update.rs                # BatchUpdateRequest/RowUpdate/UpdateAssignment/Result (Phase 5A)
 │
 ├── commands/                    # Thin Tauri command adapters only (no driver logic)
 │   ├── mod.rs
 │   ├── connection.rs            # list/save/delete/test/connect/disconnect (Phase 1)
-│   ├── schema.rs                # schema_get_roots / children / columns (Phase 3)
+│   ├── schema.rs                # schema_get_roots / children / columns / relation_info (Phase 3/5A)
+│   ├── update.rs                # execute_batch_update (Phase 5A)
 │   └── query.rs                 # query_execute / query_cancel (Phase 2)
 │
 ├── db/
 │   ├── mod.rs                   # SessionHandle, driver-agnostic session interface, constants
 │   ├── cancel.rs                # CancelHandle, query registry entries, RAII cleanup guard
+│   ├── update.rs                # Request validation + parameterized UPDATE SQL builder (Phase 5A)
 │   ├── postgres/
 │   │   ├── mod.rs
 │   │   ├── connect.rs           # Config building, connect, connection future supervision
@@ -51,14 +54,16 @@ src-tauri/src/
 │   │   ├── schema.rs            # pg_catalog introspection
 │   │   ├── query.rs             # prepare, stream, batching, row cap, cancel handling
 │   │   ├── catalog.rs           # pg_type metadata cache / type resolution
-│   │   └── value.rs             # OID-driven binary/text -> CellValue decoders
+│   │   ├── value.rs             # OID-driven binary/text -> CellValue decoders
+│   │   └── update.rs            # BEGIN/UPDATE/COMMIT batch with text-format bind params (Phase 5A)
 │   └── sqlite/
 │       ├── mod.rs
 │       ├── connect.rs           # Open flags, busy timeout, spawn_blocking worker startup
 │       ├── session.rs           # Blocking actor, mailbox, InterruptHandle ownership
 │       ├── schema.rs            # sqlite_master / PRAGMA introspection
 │       ├── query.rs             # prepare, step loop, batching, row cap, interrupt handling
-│       └── value.rs             # rusqlite ValueRef -> CellValue
+│       ├── value.rs             # rusqlite ValueRef -> CellValue
+│       └── update.rs            # rusqlite transaction batch with bound params (Phase 5A)
 │
 ├── ipc/
 │   ├── mod.rs
@@ -92,16 +97,18 @@ src/
 ├── api/                         # Typed wrappers around Tauri invoke + Channel
 │   ├── invoke.ts                # invoke<T>() helper; normalizes thrown values to AppError
 │   ├── connections.ts           # connection_* wrappers
-│   ├── schema.ts                # schema_* wrappers
-│   └── query.ts                 # query_execute with Channel<QueryEvent> lifecycle, query_cancel
+│   ├── schema.ts                # schema_* wrappers (including relation metadata)
+│   ├── query.ts                 # query_execute with Channel<QueryEvent> lifecycle, query_cancel
+│   └── update.ts                # execute_batch_update wrapper (Phase 5A)
 │
 ├── stores/
 │   ├── connections.ts           # Live sessions, connection form state
-│   ├── schemaTree.ts            # Lazy-loaded tree state (children, loading, errors)
-│   └── queries.ts               # Query tabs, in-flight status, result state
+│   ├── schemaTree.ts            # Lazy-loaded tree state + relation-info lookup cache
+│   └── queries.ts               # Query tabs, in-flight status, result state, staged edits
 │
 ├── hooks/
 │   ├── useQueryExecution.ts     # Starts a query, consumes events, invokes cancel
+│   ├── useEditability.ts        # Single-table SELECT + PK editability resolution
 │   └── useSchemaTree.ts         # Lazy expansion via schema_get_children / schema_get_columns
 │
 ├── components/
@@ -109,12 +116,14 @@ src/
 │   ├── connections/             # Connection dialog/list (no password persistence)
 │   ├── schema/                  # Schema tree and object details
 │   ├── editor/                  # SQL editor, selection/cursor statement extraction
-│   ├── results/                 # Virtualized grid, value viewer, stats/error footer
+│   ├── results/                 # Virtualized grid, inline editor, commit modal, inspector
 │   └── common/                  # Buttons, dialogs, spinners, error banner
 │
 ├── utils/
 │   ├── cell.ts                  # Lossless CellValue display/formatting (never Number(I64))
-│   └── sql.ts                   # Quote identifiers, determine statement at cursor/selection
+│   ├── sql.ts                   # Quote identifiers, determine statement at cursor/selection
+│   ├── editability.ts           # Conservative single-table SELECT + PK mapping analysis
+│   └── edits.ts                 # Staged edit helpers, cell validation, SQL diff preview
 │
 └── types/
     └── ui.ts                    # UI-only types: SchemaTreeNode, QueryTab, ResultState, etc.
@@ -576,6 +585,56 @@ export type AppError = {
 
 `AppError` implements `Serialize` and is used both as the command rejection type and as `QueryEvent::Failed.error`. PostgreSQL SQLSTATE is preserved verbatim; SQLite extended result codes go in `nativeCode`. Internal driver errors are mapped centrally in `error.rs`; panic payloads and secrets are never forwarded.
 
+### 4.6 Inline editing and batch updates (Phase 5A)
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationInfo {
+    pub schema: Option<String>,       // canonical PostgreSQL schema; None for SQLite
+    pub name: String,
+    pub kind: SchemaNodeKind,         // table / view / materializedView
+    pub columns: Vec<ColumnMeta>,     // ordered catalog metadata incl. primary_key
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAssignment {
+    pub column: String,
+    pub value: CellValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct RowUpdate {
+    pub pk_values: Vec<CellValue>,        // aligns with BatchUpdateRequest.pk_columns
+    pub assignments: Vec<UpdateAssignment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchUpdateRequest {
+    pub connection_id: ConnectionId,
+    pub schema: Option<String>,
+    pub table: String,
+    pub pk_columns: Vec<String>,
+    pub rows: Vec<RowUpdate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchUpdateResult {
+    pub rows_updated: String,             // decimal string
+}
+```
+
+`CellValue` values in `BatchUpdateRequest` are bound as driver parameters; they are never interpolated into SQL text. Each `RowUpdate` becomes one parameterized `UPDATE … SET … WHERE <pk> = …` statement with `assignments` parameters followed by `pk_values` parameters. The backend validates the request (non-empty table/rows/PK columns, unique columns per row, finite floats, parseable `i64`, valid base64 bytes) before starting a transaction.
+
 ## 5. Tauri commands
 
 All commands are registered in `lib.rs` with `tauri::generate_handler![...]`; no SQL plugin is registered. Command arguments are camelCase on the JS side.
@@ -647,7 +706,17 @@ pub async fn schema_get_columns(
     node_id: NodeId,
 ) -> Result<Vec<ColumnMeta>, AppError>;
 
-// Query execution — planned for Phase 2+ --------------------------------------
+// Inline-edit metadata lookup — Phase 5A (implemented) ------------------------
+
+#[tauri::command]
+pub async fn schema_get_relation_info(
+    state: State<'_, AppState>,
+    connection_id: ConnectionId,
+    schema: Option<String>,
+    name: String,
+) -> Result<RelationInfo, AppError>;
+
+// Query execution — Phase 2 (implemented) -------------------------------------
 
 #[tauri::command]
 pub async fn query_execute(
@@ -661,6 +730,14 @@ pub async fn query_cancel(
     state: State<'_, AppState>,
     query_id: QueryId,
 ) -> Result<bool, AppError>;
+
+// Safe inline cell editing — Phase 5A (implemented) ---------------------------
+
+#[tauri::command]
+pub async fn execute_batch_update(
+    state: State<'_, AppState>,
+    request: BatchUpdateRequest,
+) -> Result<BatchUpdateResult, AppError>;
 ```
 
 ### 5.1 Command behavior
@@ -676,8 +753,10 @@ pub async fn query_cancel(
 | `schema_get_roots` *(implemented)* | Returns root `SchemaNode`s with `parentId: null`. |
 | `schema_get_children` *(implemented)* | Lazily loads immediate children of a node. Node must belong to `connection_id`; wrong kind/unknown ID → `invalidRequest` (or `schemaFailed` if the catalog query fails). Returns `connectionBusy` if the connection has an in-flight query or schema operation. |
 | `schema_get_columns` *(implemented)* | Returns ordered `ColumnMeta` for a table/view/materialized-view node. Other node kinds → `invalidRequest`. Returns `connectionBusy` if the connection has an in-flight query or schema operation. |
-| `query_execute` *(planned)* | Validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), connection has an in-flight query (`connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
-| `query_cancel` *(planned)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
+| `schema_get_relation_info` *(implemented Phase 5A)* | Resolves a catalog relation by `schema` (optional for PostgreSQL search-path visibility; ignored/`main` for SQLite) and `name` with bound catalog parameters. Returns canonical `RelationInfo` with ordered columns and `primaryKey` flags, or `schemaFailed` if the relation does not exist. Returns `connectionBusy` if the connection has an in-flight query or schema operation. |
+| `query_execute` *(implemented)* | Validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), connection has an in-flight query (`connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
+| `query_cancel` *(implemented)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
+| `execute_batch_update` *(implemented Phase 5A)* | Validates `BatchUpdateRequest`, claims the connection's single execution slot (busy with query/schema/another update → `connectionBusy`), rejects read-only connections, and executes one parameterized `UPDATE` per staged row inside one transaction (`BEGIN`/`COMMIT` on PostgreSQL; `rusqlite::Transaction` on SQLite). Each `UPDATE` must affect **exactly 1 row**; 0 or >1 rows, any SQL error, or a commit failure rolls the entire transaction back and returns `AppError` (`queryFailed`). Returns `BatchUpdateResult { rowsUpdated: <decimal string> }`. |
 
 Tauri argument names on the JS side: `connectionId`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`. For optional passwords, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
 
@@ -721,6 +800,17 @@ export async function queryExecute(
 
 export const queryCancel = (queryId: QueryId) =>
   invoke<boolean>("query_cancel", { queryId });
+
+// Phase 5A inline editing wrappers
+
+export const schemaGetRelationInfo = (
+  connectionId: ConnectionId,
+  schema: string | null,
+  name: string,
+) => invoke<RelationInfo>("schema_get_relation_info", { connectionId, schema, name });
+
+export const executeBatchUpdate = (request: BatchUpdateRequest) =>
+  invoke<BatchUpdateResult>("execute_batch_update", { request });
 ```
 
 `QueryBatch` is deliberately **not** sent as a JSON number array of rows; rows are `CellValue[][]`, so precision-safe encoding is enforced by construction on both sides.
@@ -801,6 +891,22 @@ Batching is bounded and respectful of memory: target 256 rows / 1 MiB per IPC me
 
 TLS is pluggable behind this factory so verification policy, root store, and client-certificate support can evolve without touching query/schema code. Passwords and TLS private-key material are never logged; `ConnectionConfig` debug/log output contains no secret. SQLite uses only local files via `rusqlite` bundled; no network filesystem assumptions are made.
 
+### 6.6 Safe inline cell editing (Phase 5A)
+
+**Editability gate (frontend + catalog metadata).** Inline editing is enabled only when all of the following hold; otherwise the grid renders a subtle `Read-only` indicator whose tooltip states the exact reason:
+
+1. The executed statement is a **simple single-table `SELECT`**. `utils/editability.ts` conservatively tokenizes SQL (skipping strings, quoted identifiers, comments, and dollar-quoted bodies) and rejects CTEs (`WITH`), `DISTINCT`, `JOIN`s, comma/multi-table `FROM`s, derived tables/table functions, `GROUP BY`/`HAVING`/window clauses, `UNION`/`INTERSECT`/`EXCEPT`, aggregates, target-list subqueries/expressions, and literals in the target list. Target items must be `*`, `qualifier.*`, or simple (optionally aliased/qualified) column references; `WHERE`/`ORDER BY`/`LIMIT`/`OFFSET` are allowed.
+2. The parsed relation resolves through `schema_get_relation_info` (cached per connection in the schema queue; schema refresh/disconnect invalidates it) to a **base table** (`kind = table`), not a view or materialized view.
+3. The relation has a non-empty catalog **primary key**, and the result column mapping (by ordinal, including star expansion and aliases) contains every PK column exactly once. Result columns are mapped back to source table columns; duplicate source columns or a mapping length mismatch keep the grid read-only.
+
+**Staged local edits.** Staged edits live in `QueryTab.edits` keyed by `originalRow:columnIndex` and are never sent to the database until commit. Each `StagedEdit` retains `{ original, value }` so staging the original value again or `Escape` / the cell or row revert button restores the committed value; `Discard` clears the tab's edits. Modified cells get an amber tint/border and rows show an amber row number with a revert action. Editing a cell with `bytes` is intentionally read-only in v1 (inspector still available). Double-click or `Enter` opens `InlineCellEditor` with a `NULL` toggle plus type-specific input: boolean toggle, signed 64-bit integer text input validated with `BigInt` (range `i64::MIN..=i64::MAX`, canonicalized), finite float input, exact decimal text input for `numeric`/`decimal`, raw JSON text input (validated without round-tripping through JS numbers), and plain text. `Cmd+S` (or `Review & Commit`) opens the preview modal only when staged edits exist.
+
+**Preview and atomic commit.** `utils/edits.ts::buildUpdatePlan` groups staged edits by result row (assignments ordered by result-column index), keeps the original committed PK values for `WHERE` even if the PK cell itself is staged, and generates the exact SQL plus ordered bound parameters using the same quoting and placeholder style as Rust (`$1…` PostgreSQL, `?1…` SQLite). The review modal displays every generated `UPDATE` statement and its bound parameter list (with type/role), blocks Commit behind an explicit "I have reviewed…" checkbox, and shows a warning until reviewed. `execute_batch_update` re-validates the structured request in Rust and never interpolates cell values:
+
+- **PostgreSQL:** `BEGIN` → one `client.execute` per row using a text-format `ToSql` parameter bound to the server-inferred column type (exact `int8`, `numeric`, `json`/`jsonb`, dates/enums/extensions via PostgreSQL text input; `NULL` as `IsNull::Yes`; `bytea` as `\x` hex) → verify affected rows == 1 → `COMMIT`; any error or 0/>1 rows triggers `ROLLBACK`.
+- **SQLite:** `rusqlite::Transaction` → one prepared parameterized `execute` per row (`Null` → NULL, `Bool` → 0/1, `I64` → `i64`, `F64` → `f64`, `Text`/`Json` → text, `Bytes` → blob) → verify affected rows == 1 → `commit()`; any error or 0/>1 rows rolls back the whole transaction.
+- On success the frontend applies the committed values to the local batch rows and clears staged edits/review state; errors keep staged edits intact for correction or discard. The connection slot is released on every exit path via an RAII guard.
+
 ## 7. Data-safety invariants to test
 
 - `CellValue` serialization tests: `INT8::MAX`/`MIN`, arbitrary-precision `NUMERIC`, SQLite `i64::MAX`/`MIN` must appear as JSON **strings** inside tagged cells, never JSON numbers.
@@ -813,11 +919,14 @@ TLS is pluggable behind this factory so verification policy, root store, and cli
 - Row-cap tests: result with exactly cap rows is not truncated; cap + 1 rows yields `truncated: true`, no extra row, and a clean connection for the next query; PostgreSQL mutating `RETURNING` statement aborted at cap does not leave partial changes.
 - Streaming tests: `started` precedes batches, batch indices are contiguous, no empty batches, exactly one terminal event; webview channel drop cancels and cleans up.
 - Concurrent execute on one connection returns `connectionBusy`; `query_cancel` is idempotent and returns `false` after completion; disconnect during a query cleans up both registry and session.
+- Batch-update tests: SQLite integration tests cover multi-row atomic commit, rollback when a stale/missing PK matches 0 rows or a non-unique WHERE matches >1 rows (leaving earlier statements unapplied and the connection usable), and exact `i64::MAX`/`i64::MIN` round-tripping; generated preview SQL matches backend quoting/placeholder/parameter ordering.
+- Editability tests: single-table SELECT + full PK detection, rejection of JOIN/GROUP BY/DISTINCT/UNION/CTE/aggregate/target-list subquery queries, composite PK coverage, view/no-PK read-only reasons, alias/star mapping, and SQLite case-insensitive catalog matching.
+- Staged-edit tests: edit add/overwrite/revert/discard/row-revert, BigInt integer validation, raw JSON/decimal preservation, and per-row diff/SQL preview parameter ordering.
 
 ## 8. Out of scope for this initial contract
 
 - Keychain migration/export, query history, and saved SQL files (connection create/edit/delete/test UI is implemented in Phase 4; the Phase 1 backend persists non-secret metadata as JSON and saves passwords in the macOS Keychain).
-- Multi-statement script execution, parser-based statement splitting, parameter binding from UI, result editing/DML builders, and execution plans.
+- Multi-statement script execution, parser-based statement splitting, arbitrary user-supplied parameter binding from the editor UI, and execution plans. Phase 5A implements only safe inline cell edits for simple single-table `SELECT`s (no row insert/delete, no binary-cell editing, and no free-form DML builder).
 - Binary-format decoding of PostgreSQL types outside the strict decoder set (these use the text-format fallback to `CellValue::Text` in v1).
 - SQLite attached databases, WAL checkpoint management, and non-local filesystems; macOS-only packaging/signing.
 - Streaming `COPY`, notices/listeners, and server-side cursors.
@@ -831,3 +940,4 @@ TLS is pluggable behind this factory so verification policy, root store, and cli
 - **Phase 3 deviations/notes:** schema operations are serialized against queries through the session's `busy_query` slot plus a `schema_in_flight` flag and return `connectionBusy` rather than waiting behind the SQLite connection lock; the node registry lives directly on `ActiveSession` in `state.rs` rather than in separate driver actor tasks. SQLite intentionally exposes Columns, Indexes, and Triggers folders (no Constraints folder), and the `PRAGMA foreign_key_list` helper is available for safe quoted-identifier FK metadata without adding a tree node kind.
 - **Phase 4 implemented:** React + TypeScript + Vite frontend (Tailwind v4 dark-by-default tokens honoring `prefers-color-scheme`, macOS-style compact layout); typed `api/` wrappers (`invoke.ts` AppError normalization, connection/schema/query wrappers, per-execution `Channel<QueryEvent>` lifecycle); lossless `utils/cell.ts` and `utils/sql.ts` with Vitest unit tests (BigInt `i64` sorting, NULL vs `""`, TSV/CSV/JSON escaping and raw JSON embedding, identifier quoting, cursor/selection statement extraction across strings/comments/`$$`/`$tag$` bodies, read-only classifier); Zustand stores for saved/live connections and dialog state (passwords only in ephemeral dialog/local call arguments), lazy schema tree with per-relation column cache, search filtering, and autocomplete schema; multi-tab query state with client-generated UUID v4 `queryId`, streamed batches, stats, and errors; resizable 3-pane shell; connection selector + New/Edit/Delete/Test/Connect/Disconnect UI; searchable schema tree with double-click/quick-action `SELECT * FROM … LIMIT 100`; CodeMirror 6 editor with `@codemirror/lang-sql` schema autocomplete and ⌘↵/⌘./⌘T/⌘W shortcuts; TanStack Virtual results grid with sticky typed headers, resizable/sortable columns, cell/row selection, TSV/CSV/JSON clipboard copy, NULL vs empty-string styling, raw-value inspector drawer, status bar (duration, rows, raw `rowsAffected` string, canceled/truncated warnings), and inline structured error banner.
 - **Phase 4 deviations/notes:** schema RPCs are serialized through a per-connection client queue because the backend allows only one schema operation at a time (`connectionBusy`); relation columns are fetched when a relation is expanded and cached for autocomplete; the results grid virtualizes rows only (all columns render, with drag-resizable widths); each query tab remounts its CodeMirror instance on tab switch (SQL persists in the store; undo history is per mounted tab); schema-tree loading/autocomplete helpers live in the Zustand store and `SchemaTree` component rather than a separate `useSchemaTree` hook; JSON clipboard serialization emits `i64` values as exact decimal JSON number tokens without `Number()` and embeds `json` cells as raw text; CSS defaults to dark tokens and switches to light tokens via `prefers-color-scheme`.
+- **Phase 5A implemented:** safe inline cell editing. Backend adds `RelationInfo` / `BatchUpdateRequest` models (ts-rs bindings regenerated), `schema_get_relation_info` with bound catalog lookups (PostgreSQL `pg_class`/`pg_attribute` via `pg_table_is_visible` or explicit schema; SQLite `sqlite_master` + `PRAGMA table_info` with `main` validation), shared `db/update.rs` validation/SQL builder, and `execute_batch_update` on `ConnectionManager` with a claimed single execution slot. PostgreSQL executes parameterized updates in one transaction using text-format bound parameters for server-inferred column types (exact `int8`/`numeric`/`json`/`null`/`bytea`); SQLite uses `rusqlite::Transaction` with bound `CellValue` parameters; both verify exactly 1 affected row per statement and roll back the entire batch on 0/>1 rows or any error. New SQLite integration tests cover multi-row atomic commit, rollback on stale PK/multi-match, relation metadata, and `i64` extremes; unit tests cover request validation and SQL generation (`cargo test`: 54 passing). Frontend adds `utils/editability.ts` (conservative single-table SELECT analyzer + PK/column mapping), `utils/edits.ts` (staged edit map operations, editor value validation, per-row update plan and exact SQL/parameter preview), `useTabEditability` with a shared per-connection relation-info cache, `QueryTab.edits`/`reviewOpen` Zustand actions, inline cell editor (`NULL` toggle, bool toggle, text/integer/float/decimal/raw JSON inputs; `bytes` read-only), amber modified-cell styling with cell/row revert and `Escape`/`Discard`, read-only toolbar tooltip reason, and `CommitReviewModal` with explicit review checkbox, warning banner, SQL+parameter diff, error display, and `Cmd+S` shortcut; on success committed values are applied to the grid and staged edits cleared (`vitest`: 48 passing). Phase 5A deviations/notes: editability parsing intentionally accepts only `*`/`qualifier.*`/simple column target items (expressions and aggregates are read-only); `numeric`/`decimal` cells are edited as exact raw decimal text rather than JS numbers; SQLite identifier matching is case-insensitive; the preview modal shows the exact parameterized SQL plus typed bound parameters rather than inlining literals; committed values are refreshed in the grid locally from the staged edits (the SELECT is not automatically re-executed); `schema_get_relation_info` is serialized through the existing per-connection schema queue/cache and invalidated on schema refresh/disconnect.

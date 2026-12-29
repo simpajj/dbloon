@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::error::AppError;
-use crate::models::{ColumnMeta, ConnectionId, NodeId, SchemaNode};
+use crate::models::{ColumnMeta, ConnectionId, NodeId, RelationInfo, SchemaNode};
 use crate::state::ConnectionManager;
 
 type ManagerState<'a> = State<'a, Arc<ConnectionManager>>;
@@ -40,4 +40,18 @@ pub async fn schema_get_columns(
 ) -> Result<Vec<ColumnMeta>, AppError> {
     let manager = Arc::clone(&state);
     manager.schema_get_columns(&connection_id, &node_id).await
+}
+
+/// Resolves a table/view by name and returns its column and primary-key metadata.
+#[tauri::command]
+pub async fn schema_get_relation_info(
+    state: ManagerState<'_>,
+    connection_id: ConnectionId,
+    schema: Option<String>,
+    name: String,
+) -> Result<RelationInfo, AppError> {
+    let manager = Arc::clone(&state);
+    manager
+        .schema_get_relation_info(&connection_id, schema, name)
+        .await
 }

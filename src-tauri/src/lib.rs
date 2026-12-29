@@ -39,6 +39,8 @@ pub fn run() {
             commands::schema::schema_get_roots,
             commands::schema::schema_get_children,
             commands::schema::schema_get_columns,
+            commands::schema::schema_get_relation_info,
+            commands::update::execute_batch_update,
         ]);
 
     if let Err(error) = builder.run(tauri::generate_context!()) {

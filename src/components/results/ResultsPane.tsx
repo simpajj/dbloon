@@ -1,13 +1,19 @@
 import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Icon } from "../common/Icons";
-import { Spinner } from "../common/Spinner";
-import { ErrorBanner } from "./ErrorBanner";
-import { ResultsGrid } from "./ResultsGrid";
-import { StatusBar } from "./StatusBar";
+import type { ColumnMeta, DbDriver } from "../../bindings";
+import { useTabEditability } from "../../hooks/useEditability";
+import { useConnectionsStore } from "../../stores/connections";
 import { useQueriesStore } from "../../stores/queries";
 import type { QueryTab } from "../../types/ui";
 import { isReadOnlySql } from "../../utils/sql";
+import { Icon } from "../common/Icons";
+import { Spinner } from "../common/Spinner";
+import { CommitReviewModal } from "./CommitReviewModal";
+import { ErrorBanner } from "./ErrorBanner";
+import { ResultsGrid } from "./ResultsGrid";
+import { StatusBar } from "./StatusBar";
+
+const NO_COLUMNS: ColumnMeta[] = [];
 
 function EmptyResults({
   tab,
@@ -73,6 +79,7 @@ export function ResultsPane() {
       if (!active) return null;
       return {
         id: active.id,
+        connectionId: active.connectionId,
         queryId: active.queryId,
         running: active.running,
         canceling: active.canceling,
@@ -82,14 +89,34 @@ export function ResultsPane() {
         stats: active.stats,
         error: active.error,
         lastExecutedSql: active.lastExecutedSql,
+        edits: active.edits,
+        reviewOpen: active.reviewOpen,
       };
     }),
   );
   const clearTabError = useQueriesStore((state) => state.clearTabError);
+  const setReviewOpen = useQueriesStore((state) => state.setReviewOpen);
+
+  const driver: DbDriver = useConnectionsStore((state) => {
+    if (!tab?.connectionId) return "postgres";
+    return state.configs.find((config) => config.id === tab.connectionId)?.driver ?? "postgres";
+  });
+
+  const editability = useTabEditability({
+    connectionId: tab?.connectionId ?? null,
+    sql: tab?.lastExecutedSql ?? null,
+    columns: tab?.columns ?? NO_COLUMNS,
+    running: tab?.running ?? false,
+  });
 
   const readOnly = useMemo(
     () => (tab?.lastExecutedSql ? isReadOnlySql(tab.lastExecutedSql) : true),
     [tab?.lastExecutedSql],
+  );
+  const batches = tab?.batches;
+  const baseRows = useMemo(
+    () => (batches ? batches.flatMap((batch) => batch.rows) : []),
+    [batches],
   );
 
   if (!tab) {
@@ -118,13 +145,34 @@ export function ResultsPane() {
 
       <div className="min-h-0 flex-1 overflow-hidden">
         {tab.columns.length > 0 ? (
-          <ResultsGrid key={tab.id} tab={tab} />
+          <ResultsGrid
+            key={tab.id}
+            tabId={tab.id}
+            tab={tab}
+            editability={editability}
+          />
         ) : (
           <EmptyResults tab={tab} />
         )}
       </div>
 
       <StatusBar tab={tab} />
+
+      {tab.reviewOpen &&
+      tab.connectionId &&
+      editability.editable &&
+      editability.target &&
+      Object.keys(tab.edits).length > 0 ? (
+        <CommitReviewModal
+          tabId={tab.id}
+          connectionId={tab.connectionId}
+          target={editability.target}
+          edits={tab.edits}
+          rows={baseRows}
+          driver={driver}
+          onClose={() => setReviewOpen(tab.id, false)}
+        />
+      ) : null}
     </div>
   );
 }

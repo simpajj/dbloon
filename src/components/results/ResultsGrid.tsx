@@ -8,8 +8,8 @@ import {
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { CellValue, ColumnMeta, QueryBatch } from "../../bindings";
-import { Icon } from "../common/Icons";
-import { CellInspector } from "./CellInspector";
+import type { EditabilityState } from "../../hooks/useEditability";
+import { useQueriesStore } from "../../stores/queries";
 import type { QueryTab } from "../../types/ui";
 import {
   compareCells,
@@ -18,6 +18,14 @@ import {
   type CopyFormat,
 } from "../../utils/cell";
 import { copyTextToClipboard } from "../../utils/clipboard";
+import {
+  cellEditorKind,
+  editKey,
+  type CellEditorKind,
+} from "../../utils/edits";
+import { Icon } from "../common/Icons";
+import { CellInspector } from "./CellInspector";
+import { InlineCellEditor } from "./InlineCellEditor";
 
 const ROW_HEIGHT = 24;
 const HEADER_HEIGHT = 26;
@@ -27,6 +35,13 @@ const NULL_CELL: CellValue = { type: "null" };
 type CellPoint = { row: number; col: number };
 type Selection = { anchor: CellPoint; focus: CellPoint };
 type SortState = { col: number; dir: "asc" | "desc" } | null;
+
+type InlineEditingState = {
+  rowIndex: number;
+  colIndex: number;
+  cell: CellValue;
+  kind: CellEditorKind;
+};
 
 function getCell(row: CellValue[] | undefined, col: number): CellValue {
   return row?.[col] ?? NULL_CELL;
@@ -93,13 +108,23 @@ function useFlatRows(batches: QueryBatch[]): {
 }
 
 export function ResultsGrid({
+  tabId,
   tab,
+  editability,
 }: {
-  tab: Pick<QueryTab, "queryId" | "columns" | "batches">;
+  tabId: string;
+  tab: Pick<QueryTab, "queryId" | "columns" | "batches" | "edits">;
+  editability: EditabilityState;
 }) {
   const columns = tab.columns;
   const flat = useFlatRows(tab.batches);
   const rows = flat.rows;
+
+  const stageEdit = useQueriesStore((state) => state.stageEdit);
+  const revertEdit = useQueriesStore((state) => state.revertEdit);
+  const revertRowEdits = useQueriesStore((state) => state.revertRowEdits);
+  const discardEdits = useQueriesStore((state) => state.discardEdits);
+  const setReviewOpen = useQueriesStore((state) => state.setReviewOpen);
 
   const parentRef = useRef<HTMLDivElement>(null);
   const feedbackTimer = useRef<number | null>(null);
@@ -115,6 +140,7 @@ export function ResultsGrid({
     column: ColumnMeta;
   } | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
+  const [editing, setEditing] = useState<InlineEditingState | null>(null);
 
   const columnsKey = useMemo(
     () => columns.map((column) => `${column.name}:${column.typeName}`).join("\u0001"),
@@ -127,13 +153,19 @@ export function ResultsGrid({
     setDragging(false);
     setInspector(null);
     setCopyFeedback(null);
+    setEditing(null);
   }, [tab.queryId]);
 
   useEffect(() => {
     setColWidths(columns.map(defaultColumnWidth));
     setSelection(null);
     setInspector(null);
+    setEditing(null);
   }, [columnsKey, columns]);
+
+  useEffect(() => {
+    if (!editability.editable) setEditing(null);
+  }, [editability.editable]);
 
   useEffect(() => {
     if (!dragging) return;
@@ -168,6 +200,7 @@ export function ResultsGrid({
   const selectedCount = bounds
     ? (bounds.r2 - bounds.r1 + 1) * (bounds.c2 - bounds.c1 + 1)
     : 0;
+  const editCount = Object.keys(tab.edits).length;
 
   const widthFor = (index: number): number => {
     const width = colWidths[index];
@@ -187,14 +220,42 @@ export function ResultsGrid({
     scrollMargin: HEADER_HEIGHT,
   });
 
+  const cellFor = (originalRow: number, col: number): CellValue => {
+    const edit = tab.edits[editKey(originalRow, col)];
+    return edit ? edit.value : getCell(rows[originalRow], col);
+  };
+
   const openInspector = (displayRow: number, col: number) => {
     const originalRow = sortedIndices[displayRow];
     const column = columns[col];
     if (originalRow === undefined || !column) return;
     setInspector({
-      cell: getCell(rows[originalRow], col),
+      cell: cellFor(originalRow, col),
       column,
     });
+  };
+
+  const openEditor = (displayRow: number, col: number) => {
+    if (!editability.editable || !editability.target) {
+      openInspector(displayRow, col);
+      return;
+    }
+    const originalRow = sortedIndices[displayRow];
+    const column = columns[col];
+    if (originalRow === undefined || !column) return;
+    const effective = cellFor(originalRow, col);
+    const tableColumn = editability.target.tableColumnsByIndex[col] ?? null;
+    const kind = cellEditorKind(effective, tableColumn);
+    if (kind === "bytes" || effective.type === "bytes") {
+      openInspector(displayRow, col);
+      return;
+    }
+    setSelection({
+      anchor: { row: displayRow, col },
+      focus: { row: displayRow, col },
+    });
+    setInspector(null);
+    setEditing({ rowIndex: originalRow, colIndex: col, cell: effective, kind });
   };
 
   const copySelection = async (format: CopyFormat) => {
@@ -203,10 +264,9 @@ export function ResultsGrid({
     for (let r = bounds.r1; r <= bounds.r2; r += 1) {
       const originalRow = sortedIndices[r];
       if (originalRow === undefined) continue;
-      const source = rows[originalRow];
       const slice: CellValue[] = [];
       for (let c = bounds.c1; c <= bounds.c2; c += 1) {
-        slice.push(getCell(source, c));
+        slice.push(cellFor(originalRow, c));
       }
       selected.push(slice);
     }
@@ -233,6 +293,7 @@ export function ResultsGrid({
     });
     setSelection(null);
     setInspector(null);
+    setEditing(null);
   };
 
   const beginResize = (event: ReactPointerEvent, colIndex: number) => {
@@ -281,6 +342,7 @@ export function ResultsGrid({
   ) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    if (editing) setEditing(null);
     parentRef.current?.focus({ preventScroll: true });
     if (event.shiftKey && selection) {
       setSelection({ anchor: selection.anchor, focus: { row: displayRow, col } });
@@ -305,6 +367,7 @@ export function ResultsGrid({
   ) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    if (editing) setEditing(null);
     parentRef.current?.focus({ preventScroll: true });
     if (event.shiftKey && selection) {
       const anchorRow = selection.anchor.row;
@@ -331,6 +394,18 @@ export function ResultsGrid({
       return;
     }
     if (event.key === "Escape") {
+      if (selection && bounds) {
+        const originalRow = sortedIndices[selection.focus.row];
+        const col = selection.focus.col;
+        if (
+          originalRow !== undefined &&
+          tab.edits[editKey(originalRow, col)] !== undefined
+        ) {
+          event.preventDefault();
+          revertEdit(tabId, originalRow, col);
+          return;
+        }
+      }
       setSelection(null);
       setInspector(null);
       return;
@@ -361,7 +436,7 @@ export function ResultsGrid({
         break;
       case "Enter":
         event.preventDefault();
-        openInspector(selection.focus.row, selection.focus.col);
+        openEditor(selection.focus.row, selection.focus.col);
         return;
       default:
         return;
@@ -406,6 +481,58 @@ export function ResultsGrid({
               {copyFeedback}
             </span>
           ) : null}
+          {editCount > 0 ? (
+            <>
+              <span
+                className="whitespace-nowrap px-1 text-[10px] font-medium text-warn"
+                title="Staged local edits not yet committed to the database"
+              >
+                {editCount} unsaved
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost h-[19px] px-1.5 text-[10px]"
+                title="Discard all staged edits on this tab"
+                onClick={() => {
+                  setEditing(null);
+                  discardEdits(tabId);
+                }}
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                className="btn h-[19px] border-warn/50 px-1.5 text-[10px] text-warn hover:bg-warn/10"
+                title="Preview generated SQL and commit changes (⌘S)"
+                onClick={() => {
+                  setEditing(null);
+                  setReviewOpen(tabId, true);
+                }}
+              >
+                Review &amp; Commit
+              </button>
+            </>
+          ) : null}
+          {editability.editable ? (
+            <span
+              className="hidden whitespace-nowrap px-1 text-[10px] text-faint xl:inline"
+              title={editability.reason}
+            >
+              Editable
+            </span>
+          ) : (
+            <span
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap px-1 text-[10px] text-faint"
+              title={
+                editability.loading
+                  ? editability.reason
+                  : `Read-only: ${editability.reason}`
+              }
+            >
+              <Icon name="lock" size={9} />
+              Read-only
+            </span>
+          )}
           {(["tsv", "csv", "json"] as const).map((format) => (
             <button
               key={format}
@@ -504,6 +631,10 @@ export function ResultsGrid({
                 const originalRow = sortedIndices[displayRow];
                 if (originalRow === undefined) return null;
                 const row = rows[originalRow];
+                const rowHasEdits = columns.some(
+                  (_column, colIndex) =>
+                    tab.edits[editKey(originalRow, colIndex)] !== undefined,
+                );
                 return (
                   <div
                     key={originalRow}
@@ -517,15 +648,41 @@ export function ResultsGrid({
                     role="row"
                   >
                     <div
-                      className="flex shrink-0 cursor-default select-none items-center justify-end border-r border-border/60 pr-1.5 font-mono text-[10px] text-faint"
+                      className={`flex shrink-0 cursor-default select-none items-center gap-1 border-r border-border/60 font-mono text-[10px] ${
+                        rowHasEdits
+                          ? "justify-between pl-1 text-warn"
+                          : "justify-end pr-1.5 text-faint"
+                      }`}
                       style={{ width: ROW_NUM_WIDTH, height: ROW_HEIGHT }}
                       onPointerDown={(event) => handleRowNumberPointerDown(event, displayRow)}
-                      title={`Row ${originalRow + 1}`}
+                      title={
+                        rowHasEdits
+                          ? `Row ${originalRow + 1} has staged edits`
+                          : `Row ${originalRow + 1}`
+                      }
                     >
-                      {originalRow + 1}
+                      <span>{originalRow + 1}</span>
+                      {rowHasEdits ? (
+                        <button
+                          type="button"
+                          className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[2px] text-warn/90 hover:bg-warn/20"
+                          title={`Revert all changes in row ${originalRow + 1}`}
+                          aria-label={`Revert row ${originalRow + 1}`}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setEditing(null);
+                            revertRowEdits(tabId, originalRow);
+                          }}
+                        >
+                          <Icon name="refresh" size={8} />
+                        </button>
+                      ) : null}
                     </div>
                     {columns.map((column, colIndex) => {
-                      const cell = getCell(row, colIndex);
+                      const edit = tab.edits[editKey(originalRow, colIndex)];
+                      const isEdited = edit !== undefined;
+                      const cell = edit ? edit.value : getCell(row, colIndex);
                       const width = widthFor(colIndex);
                       const selected =
                         bounds !== null &&
@@ -533,6 +690,10 @@ export function ResultsGrid({
                         displayRow <= bounds.r2 &&
                         colIndex >= bounds.c1 &&
                         colIndex <= bounds.c2;
+                      const isEditingCell =
+                        editing !== null &&
+                        editing.rowIndex === originalRow &&
+                        editing.colIndex === colIndex;
                       const isNull = cell.type === "null";
                       const isEmptyText = cell.type === "text" && cell.value === "";
                       const numeric = cell.type === "i64" || cell.type === "f64";
@@ -541,6 +702,9 @@ export function ResultsGrid({
                         cell.type === "json" ||
                         cell.type === "bytes";
                       const isLarge = canInspect && cell.value.length > 40;
+                      const tableColumn =
+                        editability.target?.tableColumnsByIndex[colIndex] ?? null;
+                      const editorKind = cellEditorKind(cell, tableColumn);
                       const fullDisplayText = isNull
                         ? "NULL"
                         : isEmptyText
@@ -550,28 +714,49 @@ export function ResultsGrid({
                         fullDisplayText.length > 400
                           ? `${fullDisplayText.slice(0, 400)}…`
                           : fullDisplayText;
+                      const valueTitle = isNull
+                        ? "NULL"
+                        : isEmptyText
+                          ? "Empty string"
+                          : fullDisplayText.length <= 200
+                            ? fullDisplayText
+                            : "Double-click to inspect";
+                      const cellTitle = isEditingCell
+                        ? undefined
+                        : [
+                            valueTitle,
+                            editability.editable
+                              ? editorKind === "bytes"
+                                ? "Binary values are read-only in this version"
+                                : "Double-click or press Enter to edit"
+                              : `Read-only: ${editability.reason}`,
+                          ].join(" · ");
+                      const cellClassName = [
+                        "group/cell relative flex h-full shrink-0 cursor-default items-center border-r border-border/50 px-2 font-mono text-[11px]",
+                        numeric ? "justify-end" : "",
+                        isEditingCell
+                          ? "z-20 overflow-visible border-accent bg-panel shadow-[inset_0_0_0_1px_var(--accent)]"
+                          : "overflow-hidden",
+                        !isEditingCell && isEdited
+                          ? "bg-warn/10 shadow-[inset_0_0_0_1px_var(--warn)]"
+                          : "",
+                        !isEditingCell && selected && !isEdited
+                          ? "bg-[var(--selection)] shadow-[inset_0_0_0_1px_var(--selection-border)]"
+                          : "",
+                        !isEditingCell && selected && isEdited
+                          ? "ring-1 ring-inset ring-[var(--selection-border)]"
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ");
                       return (
                         <div
                           key={`${column.name}-${colIndex}`}
                           role="gridcell"
                           aria-selected={selected}
-                          className={`group/cell relative flex h-full shrink-0 cursor-default items-center overflow-hidden border-r border-border/50 px-2 font-mono text-[11px] ${
-                            numeric ? "justify-end" : ""
-                          } ${
-                            selected
-                              ? "bg-[var(--selection)] shadow-[inset_0_0_0_1px_var(--selection-border)]"
-                              : ""
-                          }`}
+                          className={cellClassName}
                           style={{ width, height: ROW_HEIGHT }}
-                          title={
-                            isNull
-                              ? "NULL"
-                              : isEmptyText
-                                ? "Empty string"
-                                : fullDisplayText.length <= 200
-                                  ? fullDisplayText
-                                  : "Double-click to inspect"
-                          }
+                          title={cellTitle}
                           onPointerDown={(event) =>
                             handleCellPointerDown(event, displayRow, colIndex)
                           }
@@ -580,39 +765,94 @@ export function ResultsGrid({
                           }
                           onDoubleClick={(event) => {
                             event.stopPropagation();
-                            openInspector(displayRow, colIndex);
+                            if (editability.editable && editorKind !== "bytes") {
+                              openEditor(displayRow, colIndex);
+                            } else {
+                              openInspector(displayRow, colIndex);
+                            }
                           }}
                         >
-                          <span
-                            className={`min-w-0 truncate ${
-                              isNull
-                                ? "italic text-faint"
-                                : isEmptyText
-                                  ? "text-faint"
-                                  : ""
-                            }`}
-                          >
-                            {displayText}
-                          </span>
-                          {canInspect && (isLarge || selected) ? (
-                            <button
-                              type="button"
-                              className={`ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-muted hover:bg-[var(--active)] hover:text-fg ${
-                                selected
-                                  ? "opacity-100"
-                                  : "opacity-0 group-hover/cell:opacity-100"
-                              }`}
-                              title="Inspect value"
-                              aria-label={`Inspect ${column.name} value`}
-                              onPointerDown={(event) => event.stopPropagation()}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                openInspector(displayRow, colIndex);
+                          {isEditingCell && editing ? (
+                            <div
+                              className="absolute left-0 top-0 z-30 border border-accent bg-panel px-1 shadow-[var(--shadow)]"
+                              style={{
+                                width: Math.max(width, 210),
+                                height: ROW_HEIGHT,
                               }}
+                              onPointerDown={(event) => event.stopPropagation()}
+                              onDoubleClick={(event) => event.stopPropagation()}
                             >
-                              <Icon name="expand" size={9} />
-                            </button>
-                          ) : null}
+                              <InlineCellEditor
+                                key={`${editing.rowIndex}:${editing.colIndex}`}
+                                kind={editing.kind}
+                                initialCell={editing.cell}
+                                columnName={column.name}
+                                onCommit={(value) => {
+                                  const originalCell = getCell(
+                                    rows[editing.rowIndex],
+                                    editing.colIndex,
+                                  );
+                                  stageEdit(
+                                    tabId,
+                                    editing.rowIndex,
+                                    editing.colIndex,
+                                    originalCell,
+                                    value,
+                                  );
+                                  setEditing(null);
+                                }}
+                                onCancel={() => setEditing(null)}
+                              />
+                            </div>
+                          ) : (
+                            <>
+                              <span
+                                className={`min-w-0 truncate ${
+                                  isNull
+                                    ? "italic text-faint"
+                                    : isEmptyText
+                                      ? "text-faint"
+                                      : ""
+                                }`}
+                              >
+                                {displayText}
+                              </span>
+                              {isEdited ? (
+                                <button
+                                  type="button"
+                                  className="ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-warn/90 hover:bg-warn/20 hover:text-warn"
+                                  title="Revert cell to original value (Escape)"
+                                  aria-label={`Revert ${column.name}`}
+                                  onPointerDown={(event) => event.stopPropagation()}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    revertEdit(tabId, originalRow, colIndex);
+                                  }}
+                                >
+                                  <Icon name="refresh" size={9} />
+                                </button>
+                              ) : null}
+                              {canInspect && (isLarge || selected) ? (
+                                <button
+                                  type="button"
+                                  className={`ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-muted hover:bg-[var(--active)] hover:text-fg ${
+                                    selected
+                                      ? "opacity-100"
+                                      : "opacity-0 group-hover/cell:opacity-100"
+                                  }`}
+                                  title="Inspect value"
+                                  aria-label={`Inspect ${column.name} value`}
+                                  onPointerDown={(event) => event.stopPropagation()}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    openInspector(displayRow, colIndex);
+                                  }}
+                                >
+                                  <Icon name="expand" size={9} />
+                                </button>
+                              ) : null}
+                            </>
+                          )}
                         </div>
                       );
                     })}

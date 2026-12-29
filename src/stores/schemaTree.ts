@@ -4,6 +4,7 @@ import type {
   ColumnMeta,
   ConnectionId,
   NodeId,
+  RelationInfo,
   SchemaNode,
   SchemaNodeKind,
 } from "../bindings";
@@ -253,6 +254,45 @@ function enqueueSchemaOperation<T>(
   return result;
 }
 
+// Relation lookup cache used by inline-edit safety checks. It shares the
+// per-connection schema queue because the backend allows one schema operation
+// per connection at a time.
+const relationInfoCache = new Map<string, RelationInfo>();
+
+function relationCacheKey(
+  connectionId: ConnectionId,
+  schema: string | null,
+  name: string,
+): string {
+  return `${connectionId}\u0000${schema ?? ""}\u0000${name}`;
+}
+
+export function invalidateRelationInfoCache(connectionId?: ConnectionId): void {
+  if (connectionId === undefined) {
+    relationInfoCache.clear();
+    return;
+  }
+  const prefix = `${connectionId}\u0000`;
+  for (const key of relationInfoCache.keys()) {
+    if (key.startsWith(prefix)) relationInfoCache.delete(key);
+  }
+}
+
+export async function getRelationInfo(
+  connectionId: ConnectionId,
+  schema: string | null,
+  name: string,
+): Promise<RelationInfo> {
+  const key = relationCacheKey(connectionId, schema, name);
+  const cached = relationInfoCache.get(key);
+  if (cached) return cached;
+  const info = await enqueueSchemaOperation(connectionId, () =>
+    api.schemaGetRelationInfo(connectionId, schema, name),
+  );
+  relationInfoCache.set(key, info);
+  return info;
+}
+
 export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
   trees: {},
 
@@ -301,6 +341,7 @@ export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
 
   refresh: async (connectionId) => {
     bumpEpoch(connectionId);
+    invalidateRelationInfoCache(connectionId);
     set((state) => ({
       trees: {
         ...state.trees,
@@ -320,6 +361,7 @@ export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
 
   clearConnection: (connectionId) => {
     bumpEpoch(connectionId);
+    invalidateRelationInfoCache(connectionId);
     set((state) => {
       if (!state.trees[connectionId]) return {};
       const trees = { ...state.trees };

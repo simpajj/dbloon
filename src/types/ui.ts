@@ -1,5 +1,6 @@
 import type {
   AppError,
+  CellValue,
   ColumnMeta,
   ConnectionConfig,
   ConnectionId,
@@ -16,6 +17,13 @@ export type SchemaTreeNode = SchemaNode & {
   error: AppError | null;
 };
 
+export type StagedEdit = {
+  rowIndex: number;
+  columnIndex: number;
+  original: CellValue;
+  value: CellValue;
+};
+
 export type QueryTab = {
   id: string;
   title: string;
@@ -30,6 +38,8 @@ export type QueryTab = {
   stats: QueryStats | null;
   error: AppError | null;
   lastExecutedSql: string | null;
+  edits: Record<string, StagedEdit>;
+  reviewOpen: boolean;
 };
 
 export type ConnectionDialogState = {

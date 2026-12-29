@@ -48,6 +48,16 @@ export function App() {
         if (active?.running) {
           void cancel(active.id);
         }
+      } else if (key === "s") {
+        if (useConnectionsStore.getState().dialog) return;
+        const queries = useQueriesStore.getState();
+        const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
+        if (!active) return;
+        if (Object.keys(active.edits).length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          queries.setReviewOpen(active.id, true);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);

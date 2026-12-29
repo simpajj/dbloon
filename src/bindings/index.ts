@@ -3,6 +3,8 @@
 // Re-run `cargo test` in `src-tauri` to regenerate after changing Rust models.
 
 export type { AppError } from "./AppError";
+export type { BatchUpdateRequest } from "./BatchUpdateRequest";
+export type { BatchUpdateResult } from "./BatchUpdateResult";
 export type { CellValue } from "./CellValue";
 export type { ColumnMeta } from "./ColumnMeta";
 export type { ConnectionConfig } from "./ConnectionConfig";
@@ -14,9 +16,12 @@ export type { QueryBatch } from "./QueryBatch";
 export type { QueryEvent } from "./QueryEvent";
 export type { QueryRequest } from "./QueryRequest";
 export type { QueryStats } from "./QueryStats";
+export type { RelationInfo } from "./RelationInfo";
+export type { RowUpdate } from "./RowUpdate";
 export type { SchemaNode } from "./SchemaNode";
 export type { SchemaNodeKind } from "./SchemaNodeKind";
 export type { SslMode } from "./SslMode";
+export type { UpdateAssignment } from "./UpdateAssignment";
 
 export type ConnectionId = string;
 export type QueryId = string;

@@ -41,3 +41,18 @@ pub struct ColumnMeta {
     pub nullable: Option<bool>,
     pub primary_key: bool,
 }
+
+/// Resolved relation metadata used by inline-edit safety checks.
+///
+/// `schema` is the canonical namespace (PostgreSQL schema name) or `None`
+/// for SQLite / unqualified resolution. `columns` is ordered by attnum/cid
+/// and carries primary-key membership from the catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationInfo {
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: SchemaNodeKind,
+    pub columns: Vec<ColumnMeta>,
+}

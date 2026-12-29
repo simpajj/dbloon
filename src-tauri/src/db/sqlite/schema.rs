@@ -12,7 +12,7 @@ use crate::db::schema::{
     SchemaChild,
 };
 use crate::error::{AppError, ErrorCode};
-use crate::models::ColumnMeta;
+use crate::models::{ColumnMeta, RelationInfo};
 
 pub async fn get_roots(connection: Arc<Mutex<Connection>>) -> Result<Vec<SchemaChild>, AppError> {
     run_blocking(connection, |_connection| {
@@ -39,6 +39,70 @@ pub async fn get_columns(
         fetch_columns_inner(connection, &relation)
     })
     .await
+}
+
+
+/// Resolves a table or view by name and returns its catalog column metadata.
+pub async fn get_relation_info(
+    connection: Arc<Mutex<Connection>>,
+    schema: Option<String>,
+    name: String,
+) -> Result<RelationInfo, AppError> {
+    run_blocking(connection, move |connection| {
+        relation_info_inner(connection, schema.as_deref(), &name)
+    })
+    .await
+}
+
+fn relation_info_inner(
+    connection: &Connection,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<RelationInfo, AppError> {
+    if let Some(schema) = schema {
+        if !schema.eq_ignore_ascii_case("main") {
+            return Err(AppError::new(
+                ErrorCode::SchemaFailed,
+                format!("SQLite relation '{schema}.{name}' is not in the main database."),
+            ));
+        }
+    }
+    let found = connection
+        .query_row(
+            "SELECT name, type
+             FROM sqlite_master
+             WHERE type IN ('table', 'view')
+               AND name = ?1 COLLATE NOCASE
+               AND name NOT LIKE 'sqlite_%'
+             LIMIT 1",
+            params![name],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(map_sqlite_schema_error)?;
+
+    let Some((actual_name, object_type)) = found else {
+        return Err(AppError::new(
+            ErrorCode::SchemaFailed,
+            format!("Relation '{name}' was not found."),
+        ));
+    };
+    let relation_kind = match object_type.as_str() {
+        "table" => RelationKind::Table,
+        _ => RelationKind::View,
+    };
+    let relation = RelationKey {
+        schema: None,
+        name: actual_name.clone(),
+        kind: relation_kind,
+    };
+    let columns = fetch_columns_inner(connection, &relation)?;
+    Ok(RelationInfo {
+        schema: None,
+        name: actual_name,
+        kind: relation_kind.schema_node_kind(),
+        columns,
+    })
 }
 
 async fn run_blocking<T, F>(connection: Arc<Mutex<Connection>>, operation: F) -> Result<T, AppError>
