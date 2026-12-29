@@ -171,16 +171,25 @@ export function buildAutocompleteSchema(tree: ConnectionTreeState | undefined): 
   return root;
 }
 
-function qualifyName(roots: SchemaTreeNode[], nodeId: NodeId): string | null {
-  const walk = (nodes: SchemaTreeNode[], ancestors: SchemaTreeNode[]): string | null => {
+export type QualifiedNodeParts = {
+  schema: string | null;
+  name: string;
+};
+
+export function resolveNodeQualifiedParts(
+  roots: SchemaTreeNode[],
+  nodeId: NodeId,
+): QualifiedNodeParts | null {
+  const walk = (
+    nodes: SchemaTreeNode[],
+    ancestors: SchemaTreeNode[],
+  ): QualifiedNodeParts | null => {
     for (const node of nodes) {
       if (node.id === nodeId) {
         const qualifier = [...ancestors]
           .reverse()
           .find((ancestor) => ancestor.kind === "schema" || ancestor.kind === "database");
-        return qualifier
-          ? `${quoteIdentifier(qualifier.name)}.${quoteIdentifier(node.name)}`
-          : quoteIdentifier(node.name);
+        return { schema: qualifier?.name ?? null, name: node.name };
       }
       if (node.children) {
         const found = walk(node.children, [...ancestors, node]);
@@ -190,6 +199,14 @@ function qualifyName(roots: SchemaTreeNode[], nodeId: NodeId): string | null {
     return null;
   };
   return walk(roots, []);
+}
+
+function qualifyName(roots: SchemaTreeNode[], nodeId: NodeId): string | null {
+  const parts = resolveNodeQualifiedParts(roots, nodeId);
+  if (!parts) return null;
+  return parts.schema
+    ? `${quoteIdentifier(parts.schema)}.${quoteIdentifier(parts.name)}`
+    : quoteIdentifier(parts.name);
 }
 
 export type SchemaTreeState = {

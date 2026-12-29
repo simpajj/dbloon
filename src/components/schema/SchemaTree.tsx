@@ -1,12 +1,14 @@
-import { useEffect, useMemo, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type { AppError, ConnectionId, SchemaNodeKind } from "../../bindings";
 import { Icon, type IconName } from "../common/Icons";
 import { Spinner } from "../common/Spinner";
 import {
   filterSchemaNodes,
+  resolveNodeQualifiedParts,
   useSchemaTreeStore,
 } from "../../stores/schemaTree";
 import type { SchemaTreeNode } from "../../types/ui";
+import { ExportTableModal } from "./ExportTableModal";
 
 function iconForKind(kind: SchemaNodeKind): IconName {
   switch (kind) {
@@ -52,6 +54,8 @@ type TreeRowProps = {
   onToggle: (nodeId: string) => void;
   onRetry: (nodeId: string) => void;
   onOpenRelation: (node: SchemaTreeNode) => void;
+  onExportRelation: (node: SchemaTreeNode) => void;
+  onContextMenu: (node: SchemaTreeNode, x: number, y: number) => void;
 };
 
 function TreeRow({
@@ -63,6 +67,8 @@ function TreeRow({
   onToggle,
   onRetry,
   onOpenRelation,
+  onExportRelation,
+  onContextMenu,
 }: TreeRowProps) {
   const hasChevron = node.expandable;
   const children = node.children ?? [];
@@ -85,6 +91,18 @@ function TreeRow({
     if (relation) onOpenRelation(node);
   };
 
+  const handleExport = (event: MouseEvent) => {
+    event.stopPropagation();
+    onExportRelation(node);
+  };
+
+  const handleContextMenu = (event: MouseEvent<HTMLDivElement>) => {
+    if (!relation) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onContextMenu(node, event.clientX, event.clientY);
+  };
+
   return (
     <div>
       <div
@@ -94,6 +112,7 @@ function TreeRow({
         style={{ paddingLeft: 4 + depth * 12 }}
         onClick={handleRowClick}
         onDoubleClick={handleDoubleClick}
+        onContextMenu={handleContextMenu}
         title={node.detail ? `${node.name} — ${node.detail}` : node.name}
       >
         <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-faint">
@@ -114,17 +133,29 @@ function TreeRow({
         {node.detail ? (
           <span className="min-w-0 truncate text-[10px] text-faint">{node.detail}</span>
         ) : null}
-        {node.childrenState === "loading" ? <Spinner className="ml-auto" /> : null}
-        {relation && node.childrenState !== "loading" ? (
-          <button
-            type="button"
-            className="ml-auto flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-muted opacity-0 hover:bg-[var(--active)] hover:text-accent group-hover:opacity-100"
-            title="Run SELECT * LIMIT 100 in a new query tab"
-            aria-label={`Query ${node.name}`}
-            onClick={handleQuickOpen}
-          >
-            <Icon name="play" size={9} />
-          </button>
+        {node.childrenState === "loading" ? (
+          <Spinner className="ml-auto" />
+        ) : relation ? (
+          <span className="ml-auto flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-muted opacity-0 hover:bg-[var(--active)] hover:text-accent group-hover:opacity-100"
+              title="Export Table Data…"
+              aria-label={`Export ${node.name} data`}
+              onClick={handleExport}
+            >
+              <Icon name="download" size={9} />
+            </button>
+            <button
+              type="button"
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-muted opacity-0 hover:bg-[var(--active)] hover:text-accent group-hover:opacity-100"
+              title="Run SELECT * LIMIT 100 in a new query tab"
+              aria-label={`Query ${node.name}`}
+              onClick={handleQuickOpen}
+            >
+              <Icon name="play" size={9} />
+            </button>
+          </span>
         ) : null}
       </div>
 
@@ -191,6 +222,8 @@ function TreeRow({
               onToggle={onToggle}
               onRetry={onRetry}
               onOpenRelation={onOpenRelation}
+              onExportRelation={onExportRelation}
+              onContextMenu={onContextMenu}
             />
           ))
         : null}
@@ -213,6 +246,60 @@ export function SchemaTree({
   const toggleNode = useSchemaTreeStore((state) => state.toggleNode);
   const retryNode = useSchemaTreeStore((state) => state.retryNode);
   const setSearch = useSchemaTreeStore((state) => state.setSearch);
+  const [contextMenu, setContextMenu] = useState<{
+    node: SchemaTreeNode;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [exportTarget, setExportTarget] = useState<{
+    node: SchemaTreeNode;
+    schema: string | null;
+  } | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onMouseDown = (event: globalThis.MouseEvent) => {
+      if (
+        contextMenuRef.current &&
+        !contextMenuRef.current.contains(event.target as Node)
+      ) {
+        setContextMenu(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setContextMenu(null);
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [contextMenu]);
+
+  const openContextMenu = (node: SchemaTreeNode, x: number, y: number) => {
+    const menuWidth = 210;
+    const menuHeight = 80;
+    setContextMenu({
+      node,
+      x: Math.max(4, Math.min(x, window.innerWidth - menuWidth - 4)),
+      y: Math.max(4, Math.min(y, window.innerHeight - menuHeight - 4)),
+    });
+  };
+
+  const openExport = (node: SchemaTreeNode) => {
+    const schema = tree
+      ? (resolveNodeQualifiedParts(tree.roots, node.id)?.schema ?? null)
+      : null;
+    setContextMenu(null);
+    setExportTarget({ node, schema });
+  };
 
   useEffect(() => {
     if (!connected) return;
@@ -299,6 +386,8 @@ export function SchemaTree({
                 onToggle={(nodeId) => void toggleNode(connectionId, nodeId)}
                 onRetry={(nodeId) => void retryNode(connectionId, nodeId)}
                 onOpenRelation={onOpenRelation}
+                onExportRelation={openExport}
+                onContextMenu={openContextMenu}
               />
             ))
           : null}
@@ -306,6 +395,49 @@ export function SchemaTree({
           <div className="px-2 py-2 text-[11px] text-faint">No matches for “{search}”.</div>
         ) : null}
       </div>
+
+      {contextMenu ? (
+        <div
+          ref={contextMenuRef}
+          role="menu"
+          aria-label="Schema node actions"
+          className="fixed z-[70] w-[200px] rounded-[6px] border border-border-strong bg-panel p-1 shadow-[var(--shadow)]"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+            onClick={() => openExport(contextMenu.node)}
+          >
+            <Icon name="download" size={10} />
+            <span>Export Table Data…</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+            onClick={() => {
+              const node = contextMenu.node;
+              setContextMenu(null);
+              onOpenRelation(node);
+            }}
+          >
+            <Icon name="play" size={9} />
+            <span>Query SELECT * LIMIT 100</span>
+          </button>
+        </div>
+      ) : null}
+
+      {exportTarget ? (
+        <ExportTableModal
+          key={exportTarget.node.id}
+          connectionId={connectionId}
+          node={exportTarget.node}
+          schemaHint={exportTarget.schema}
+          onClose={() => setExportTarget(null)}
+        />
+      ) : null}
     </div>
   );
 }

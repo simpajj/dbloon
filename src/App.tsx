@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ConnectionDialogHost } from "./components/connections/ConnectionDialog";
 import { AppShell } from "./components/layout/AppShell";
 import { QuickSwitcher } from "./components/common/QuickSwitcher";
+import { TableExportToasts } from "./components/schema/TableExportToasts";
 import { useQueryExecution } from "./hooks/useQueryExecution";
 import { useConnectionsStore } from "./stores/connections";
 import { useQueriesStore } from "./stores/queries";
@@ -132,6 +133,7 @@ export function App() {
       {quickSwitcherOpen ? (
         <QuickSwitcher onClose={() => setQuickSwitcherOpen(false)} />
       ) : null}
+      <TableExportToasts />
     </>
   );
 }

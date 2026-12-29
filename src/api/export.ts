@@ -20,10 +20,12 @@ export const EXPORT_FORMAT_FILTER_NAMES: Record<ExportFormat, string> = {
 
 export async function chooseExportDestination(
   format: ExportFormat,
+  defaultFileName?: string,
+  title = "Export Query Results",
 ): Promise<string | null> {
   return save({
-    title: "Export Query Results",
-    defaultPath: `dbloon-export.${format}`,
+    title,
+    defaultPath: defaultFileName ?? `dbloon-export.${format}`,
     filters: [
       {
         name: EXPORT_FORMAT_FILTER_NAMES[format],
