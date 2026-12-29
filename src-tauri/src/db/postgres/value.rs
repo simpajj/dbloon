@@ -661,6 +661,26 @@ mod tests {
     }
 
     #[test]
+    fn explain_json_oid_decodes_in_binary_and_text_modes() {
+        let plan = r#"[{"Plan":{"Node Type":"Seq Scan","Plan Rows":1}}]"#;
+        assert_eq!(Type::JSON.oid(), 114);
+        assert!(supports_binary(&Type::JSON));
+        assert_eq!(
+            decode_binary_value(&Type::JSON, Some(plan.as_bytes())).expect("json binary"),
+            CellValue::Json(plan.to_owned())
+        );
+        assert_eq!(
+            decode_text_value(&Type::JSON, Some(plan)),
+            CellValue::Json(plan.to_owned())
+        );
+        assert_eq!(
+            decode_binary_value(&Type::JSON, None).expect("json null binary"),
+            CellValue::Null
+        );
+        assert_eq!(decode_text_value(&Type::JSON, None), CellValue::Null);
+    }
+
+    #[test]
     fn text_fallback_decodes_known_and_unknown_types() {
         assert_eq!(
             decode_text_value(&Type::INT8, Some("9223372036854775807")),

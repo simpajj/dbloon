@@ -4,6 +4,7 @@ import { AppShell } from "./components/layout/AppShell";
 import { useQueryExecution } from "./hooks/useQueryExecution";
 import { useConnectionsStore } from "./stores/connections";
 import { useQueriesStore } from "./stores/queries";
+import { EXPLAIN_REQUEST_EVENT } from "./utils/explain";
 
 export function App() {
   const activeConnectionId = useConnectionsStore((state) => state.activeConnectionId);
@@ -20,8 +21,17 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey;
-      if (!mod || event.altKey || event.shiftKey) return;
+      if (!mod || event.altKey) return;
       const key = event.key.toLowerCase();
+
+      if (event.shiftKey) {
+        if (key !== "e") return;
+        if (useConnectionsStore.getState().dialog) return;
+        event.preventDefault();
+        event.stopPropagation();
+        window.dispatchEvent(new Event(EXPLAIN_REQUEST_EVENT));
+        return;
+      }
 
       if (key === "t") {
         if (useConnectionsStore.getState().dialog) return;

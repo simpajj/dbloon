@@ -10,6 +10,7 @@ import { Icon } from "../common/Icons";
 import { Spinner } from "../common/Spinner";
 import { CommitReviewModal } from "./CommitReviewModal";
 import { ErrorBanner } from "./ErrorBanner";
+import { ExplainView } from "./ExplainView";
 import { ResultsGrid } from "./ResultsGrid";
 import { StatusBar } from "./StatusBar";
 
@@ -91,11 +92,15 @@ export function ResultsPane() {
         lastExecutedSql: active.lastExecutedSql,
         edits: active.edits,
         reviewOpen: active.reviewOpen,
+        explain: active.explain,
+        resultView: active.resultView,
+        runKind: active.runKind,
       };
     }),
   );
   const clearTabError = useQueriesStore((state) => state.clearTabError);
   const setReviewOpen = useQueriesStore((state) => state.setReviewOpen);
+  const setResultView = useQueriesStore((state) => state.setResultView);
 
   const driver: DbDriver = useConnectionsStore((state) => {
     if (!tab?.connectionId) return "postgres";
@@ -125,6 +130,10 @@ export function ResultsPane() {
 
   const stats = tab.stats;
   const truncatedMutating = !!stats?.truncated && !readOnly;
+  const explainView = tab.resultView === "explain";
+  const explainRunning = tab.running && tab.runKind === "explain";
+  const showResultTabs =
+    tab.explain !== null || explainRunning || tab.resultView === "explain";
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
@@ -132,7 +141,59 @@ export function ResultsPane() {
         <ErrorBanner error={tab.error} onDismiss={() => clearTabError(tab.id)} />
       ) : null}
 
-      {truncatedMutating && stats ? (
+      {showResultTabs ? (
+        <div
+          role="tablist"
+          aria-label="Results views"
+          className="flex h-7 shrink-0 items-center gap-1 border-b border-border bg-panel2 px-2"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab.resultView === "results"}
+            className={`flex h-full items-center gap-1 border-b-2 px-2 text-[10.5px] ${
+              tab.resultView === "results"
+                ? "border-accent text-fg"
+                : "border-transparent text-muted hover:text-fg"
+            }`}
+            onClick={() => setResultView(tab.id, "results")}
+          >
+            <Icon name="table" size={10} />
+            Results
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab.resultView === "explain"}
+            className={`flex h-full items-center gap-1 border-b-2 px-2 text-[10.5px] ${
+              tab.resultView === "explain"
+                ? "border-accent text-fg"
+                : "border-transparent text-muted hover:text-fg"
+            }`}
+            onClick={() => setResultView(tab.id, "explain")}
+          >
+            <Icon name="explain" size={10} />
+            Explain
+          </button>
+          {explainRunning ? (
+            <span className="ml-1 flex items-center gap-1 text-[10px] text-muted">
+              <Spinner />
+              {tab.canceling ? "Canceling…" : "Building plan…"}
+            </span>
+          ) : null}
+          {tab.explain ? (
+            <span className="ml-auto truncate font-mono text-[9.5px] text-faint">
+              {tab.explain.driver === "sqlite"
+                ? "EXPLAIN QUERY PLAN"
+                : tab.explain.analyzed
+                  ? "EXPLAIN ANALYZE"
+                  : "EXPLAIN"}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {truncatedMutating && stats && !explainView ? (
         <div className="flex shrink-0 items-start gap-2 border-b border-warn/40 bg-warn/10 px-2.5 py-1.5 text-[11px] text-warn">
           <Icon name="alert" className="mt-0.5 shrink-0" />
           <div className="min-w-0">
@@ -144,7 +205,14 @@ export function ResultsPane() {
       ) : null}
 
       <div className="min-h-0 flex-1 overflow-hidden">
-        {tab.columns.length > 0 ? (
+        {explainView ? (
+          <ExplainView
+            plan={tab.explain}
+            running={explainRunning}
+            canceling={tab.canceling}
+            error={tab.error}
+          />
+        ) : tab.columns.length > 0 ? (
           <ResultsGrid
             key={tab.id}
             tabId={tab.id}
@@ -156,9 +224,15 @@ export function ResultsPane() {
         )}
       </div>
 
-      <StatusBar tab={tab} />
+      <StatusBar
+        tab={tab}
+        view={tab.resultView}
+        plan={tab.explain}
+        runKind={tab.runKind}
+      />
 
       {tab.reviewOpen &&
+      !explainView &&
       tab.connectionId &&
       editability.editable &&
       editability.target &&

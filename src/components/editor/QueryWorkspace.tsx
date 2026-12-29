@@ -12,8 +12,9 @@ export function QueryWorkspace() {
   const closeTab = useQueriesStore((state) => state.closeTab);
   const setActiveTab = useQueriesStore((state) => state.setActiveTab);
   const updateSql = useQueriesStore((state) => state.updateSql);
+  const setExplainAnalyze = useQueriesStore((state) => state.setExplainAnalyze);
 
-  const { execute, cancel } = useQueryExecution();
+  const { execute, explain, cancel } = useQueryExecution();
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
 
@@ -93,6 +94,8 @@ export function QueryWorkspace() {
             key={activeTab.id}
             tab={activeTab}
             onExecute={(statement) => void execute(activeTab.id, statement)}
+            onExplain={(statement) => void explain(activeTab.id, statement)}
+            onExplainAnalyzeChange={(analyze) => setExplainAnalyze(activeTab.id, analyze)}
             onCancel={() => void cancel(activeTab.id)}
             onSqlChange={(sql) => updateSql(activeTab.id, sql)}
           />

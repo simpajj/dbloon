@@ -15,6 +15,7 @@ import {
   type AutocompleteSchema,
 } from "../../stores/schemaTree";
 import type { QueryTab } from "../../types/ui";
+import { EXPLAIN_REQUEST_EVENT } from "../../utils/explain";
 import { extractStatement } from "../../utils/sql";
 
 const highlightStyle = HighlightStyle.define([
@@ -80,11 +81,15 @@ function buildLanguageExtension(driver: DbDriver, schema: AutocompleteSchema) {
 export function SqlEditor({
   tab,
   onExecute,
+  onExplain,
+  onExplainAnalyzeChange,
   onCancel,
   onSqlChange,
 }: {
   tab: QueryTab;
   onExecute: (sql: string) => void;
+  onExplain: (sql: string) => void;
+  onExplainAnalyzeChange: (analyze: boolean) => void;
   onCancel: () => void;
   onSqlChange: (sql: string) => void;
 }) {
@@ -92,9 +97,13 @@ export function SqlEditor({
   const viewRef = useRef<EditorView | null>(null);
   const languageCompartment = useRef(new Compartment()).current;
   const onExecuteRef = useRef(onExecute);
+  const onExplainRef = useRef(onExplain);
   const onSqlChangeRef = useRef(onSqlChange);
+  const runningRef = useRef(tab.running);
   onExecuteRef.current = onExecute;
+  onExplainRef.current = onExplain;
   onSqlChangeRef.current = onSqlChange;
+  runningRef.current = tab.running;
 
   const connectionId = tab.connectionId;
   const driver: DbDriver = useConnectionsStore((state) => {
@@ -119,15 +128,35 @@ export function SqlEditor({
   const languageExtensionRef = useRef(languageExtension);
   languageExtensionRef.current = languageExtension;
 
-  const runFromView = (view: EditorView) => {
+  const extractFromView = (view: EditorView): string => {
     const selection = view.state.selection.main;
     const statement = extractStatement(
       view.state.doc.toString(),
       selection.head,
       selection.empty ? null : { from: selection.from, to: selection.to },
     );
-    onExecuteRef.current(statement ?? "");
+    return statement ?? "";
   };
+
+  const runFromView = (view: EditorView) => {
+    onExecuteRef.current(extractFromView(view));
+  };
+
+  const runExplainFromView = (view: EditorView) => {
+    onExplainRef.current(extractFromView(view));
+  };
+
+  useEffect(() => {
+    const handleExplainRequest = () => {
+      if (runningRef.current) return;
+      const view = viewRef.current;
+      if (!view) return;
+      runExplainFromView(view);
+    };
+    window.addEventListener(EXPLAIN_REQUEST_EVENT, handleExplainRequest);
+    return () => window.removeEventListener(EXPLAIN_REQUEST_EVENT, handleExplainRequest);
+    // The editor instance is mounted once per tab; callbacks are read via refs.
+  }, []);
 
   useEffect(() => {
     const parent = parentRef.current;
@@ -204,6 +233,15 @@ export function SqlEditor({
     runFromView(view);
   };
 
+  const handleExplainClick = () => {
+    const view = viewRef.current;
+    if (!view) {
+      onExplain(tab.sql);
+      return;
+    }
+    runExplainFromView(view);
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-border bg-panel px-2">
@@ -229,8 +267,37 @@ export function SqlEditor({
             {tab.canceling ? "Canceling…" : "Cancel"}
           </button>
         ) : null}
+        <button
+          type="button"
+          className="btn"
+          title="Explain selected SQL or statement at cursor (⌘⇧E)"
+          onClick={handleExplainClick}
+          disabled={tab.running}
+        >
+          <Icon name="explain" size={11} />
+          Explain
+        </button>
+        {driver === "postgres" ? (
+          <label
+            className="flex h-[22px] cursor-pointer select-none items-center gap-1 rounded-[5px] px-1 text-[10px] text-muted hover:bg-[var(--hover)] hover:text-fg"
+            title={
+              tab.explainAnalyze
+                ? "ANALYZE executes the statement (including writes). Uncheck to inspect a plan without executing it."
+                : "Plan-only EXPLAIN (FORMAT JSON) — the statement is not executed."
+            }
+          >
+            <input
+              type="checkbox"
+              className="h-3 w-3 accent-[var(--accent)]"
+              checked={tab.explainAnalyze}
+              disabled={tab.running}
+              onChange={(event) => onExplainAnalyzeChange(event.target.checked)}
+            />
+            <span className={tab.explainAnalyze ? "text-fg/80" : undefined}>ANALYZE</span>
+          </label>
+        ) : null}
         <span className="ml-1 hidden truncate text-[10px] text-faint lg:inline">
-          ⌘↵ run · ⌘. cancel · ⌘T new tab · ⌘W close
+          ⌘↵ run · ⌘⇧E explain · ⌘. cancel · ⌘T new tab · ⌘W close
         </span>
         <span
           className="ml-auto flex min-w-0 items-center gap-1.5 text-[10px] text-muted"

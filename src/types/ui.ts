@@ -8,6 +8,11 @@ import type {
   QueryStats,
   SchemaNode,
 } from "../bindings";
+import type { ExplainPlan } from "../utils/explain";
+
+export type ResultView = "results" | "explain";
+
+export type QueryRunKind = "query" | "explain";
 
 export type SchemaTreeChildrenState = "unloaded" | "loading" | "loaded" | "error";
 
@@ -40,6 +45,10 @@ export type QueryTab = {
   lastExecutedSql: string | null;
   edits: Record<string, StagedEdit>;
   reviewOpen: boolean;
+  explain: ExplainPlan | null;
+  resultView: ResultView;
+  runKind: QueryRunKind | null;
+  explainAnalyze: boolean;
 };
 
 export type ConnectionDialogState = {

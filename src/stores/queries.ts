@@ -6,7 +6,8 @@ import type {
   QueryEvent,
   QueryRequest,
 } from "../bindings";
-import type { QueryTab } from "../types/ui";
+import type { QueryTab, ResultView } from "../types/ui";
+import type { ExplainPlan } from "../utils/explain";
 import { generateUuidV4 } from "../utils/uuid";
 import {
   applyEditsToBatches,
@@ -37,6 +38,10 @@ function createTabData(connectionId: ConnectionId | null, sql = ""): QueryTab {
     lastExecutedSql: null,
     edits: {},
     reviewOpen: false,
+    explain: null,
+    resultView: "results",
+    runKind: null,
+    explainAnalyze: true,
   };
 }
 
@@ -59,9 +64,13 @@ export type QueriesState = {
   setTabError: (tabId: string, error: AppError) => void;
 
   beginQuery: (tabId: string, sql: string) => QueryExecutionStart | null;
+  beginExplain: (tabId: string, explainSql: string) => QueryExecutionStart | null;
+  completeExplain: (tabId: string, queryId: string, plan: ExplainPlan) => void;
   applyEvent: (tabId: string, event: QueryEvent) => void;
   failQueryStart: (tabId: string, queryId: string, error: AppError) => void;
   setCanceling: (tabId: string, canceling: boolean) => void;
+  setResultView: (tabId: string, view: ResultView) => void;
+  setExplainAnalyze: (tabId: string, analyze: boolean) => void;
 
   stageEdit: (
     tabId: string,
@@ -190,6 +199,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         queryId,
         running: true,
         canceling: false,
+        runKind: "query",
         columns: [],
         batches: [],
         rowCount: 0,
@@ -198,9 +208,53 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         lastExecutedSql: sql,
         edits: {},
         reviewOpen: false,
+        explain: null,
+        resultView: "results",
       })),
     }));
     return { queryId, request };
+  },
+
+  beginExplain: (tabId, explainSql) => {
+    const state = get();
+    const tab = state.tabs.find((item) => item.id === tabId);
+    if (!tab || tab.running || tab.connectionId === null) return null;
+    const queryId = generateUuidV4();
+    const request: QueryRequest = {
+      queryId,
+      connectionId: tab.connectionId,
+      sql: explainSql,
+      rowCap: null,
+    };
+    set((current) => ({
+      tabs: mapTab(current.tabs, tabId, (item) => ({
+        ...item,
+        queryId,
+        running: true,
+        canceling: false,
+        runKind: "explain",
+        error: null,
+        explain: null,
+        resultView: "explain",
+      })),
+    }));
+    return { queryId, request };
+  },
+
+  completeExplain: (tabId, queryId, plan) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (tab.queryId !== queryId || tab.runKind !== "explain") return tab;
+        return {
+          ...tab,
+          running: false,
+          canceling: false,
+          runKind: null,
+          explain: plan,
+          error: null,
+        };
+      }),
+    }));
   },
 
   applyEvent: (tabId, event) => {
@@ -208,7 +262,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
       event.type === "batch" ? event.batch.queryId : event.queryId;
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) => {
-        if (!tab.running || tab.queryId !== eventQueryId) return tab;
+        if (!tab.running || tab.queryId !== eventQueryId || tab.runKind !== "query") return tab;
         switch (event.type) {
           case "started":
             return { ...tab, columns: event.columns };
@@ -223,6 +277,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
               ...tab,
               running: false,
               canceling: false,
+              runKind: null,
               stats: event.stats,
               rowCount: event.stats.rowsReturned,
             };
@@ -231,6 +286,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
               ...tab,
               running: false,
               canceling: false,
+              runKind: null,
               error: event.error,
             };
         }
@@ -242,7 +298,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) => {
         if (tab.queryId !== queryId) return tab;
-        return { ...tab, running: false, canceling: false, error };
+        return { ...tab, running: false, canceling: false, runKind: null, error };
       }),
     }));
   },
@@ -251,6 +307,22 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) =>
         tab.canceling === canceling ? tab : { ...tab, canceling },
+      ),
+    }));
+  },
+
+  setResultView: (tabId, view) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.resultView === view ? tab : { ...tab, resultView: view },
+      ),
+    }));
+  },
+
+  setExplainAnalyze: (tabId, analyze) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.explainAnalyze === analyze ? tab : { ...tab, explainAnalyze: analyze },
       ),
     }));
   },

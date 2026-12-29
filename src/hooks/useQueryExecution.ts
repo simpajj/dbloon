@@ -1,79 +1,201 @@
 import { useCallback } from "react";
-import type { AppError } from "../bindings";
+import type {
+  AppError,
+  CellValue,
+  ColumnMeta,
+  DbDriver,
+  QueryStats,
+} from "../bindings";
 import { createAppError, normalizeAppError } from "../api/invoke";
 import { queryCancel, queryExecute } from "../api/query";
 import { useConnectionsStore } from "../stores/connections";
 import { useQueriesStore } from "../stores/queries";
+import { buildExplainSql, parseExplainResult } from "../utils/explain";
+
+export async function runQueryExecute(tabId: string, sql: string): Promise<void> {
+  const trimmed = sql.trim();
+  const queries = useQueriesStore.getState();
+  const tab = queries.tabs.find((item) => item.id === tabId);
+  if (!tab) return;
+
+  if (!trimmed) {
+    queries.setTabError(tabId, createAppError("invalidRequest", "Nothing to execute."));
+    return;
+  }
+  if (tab.running) return;
+
+  const connections = useConnectionsStore.getState();
+  const connectionId = tab.connectionId ?? connections.activeConnectionId;
+  if (!connectionId) {
+    queries.setTabError(
+      tabId,
+      createAppError("invalidRequest", "No connection selected. Save and connect to a database first."),
+    );
+    return;
+  }
+  if (!connections.sessions[connectionId]) {
+    const config = connections.configs.find((item) => item.id === connectionId);
+    const name = config?.name ? `“${config.name}”` : "The selected connection";
+    queries.setTabError(
+      tabId,
+      createAppError("connectionNotFound", `${name} is not connected. Click Connect in the sidebar first.`),
+    );
+    return;
+  }
+  if (tab.connectionId !== connectionId) {
+    queries.setTabConnection(tabId, connectionId);
+  }
+
+  const started = useQueriesStore.getState().beginQuery(tabId, trimmed);
+  if (!started) return;
+
+  let terminalReceived = false;
+
+  try {
+    await queryExecute(started.request, (event) => {
+      if (event.type === "finished" || event.type === "failed") {
+        terminalReceived = true;
+      }
+      if (event.type === "failed") {
+        const normalized: AppError = normalizeAppError(event.error);
+        useQueriesStore.getState().applyEvent(tabId, { ...event, error: normalized });
+      } else {
+        useQueriesStore.getState().applyEvent(tabId, event);
+      }
+    });
+    if (!terminalReceived) {
+      useQueriesStore
+        .getState()
+        .failQueryStart(
+          tabId,
+          started.queryId,
+          createAppError("internal", "Query ended without a terminal event."),
+        );
+    }
+  } catch (error) {
+    const appError = normalizeAppError(error);
+    useQueriesStore.getState().failQueryStart(tabId, started.queryId, appError);
+  }
+}
+
+export async function runQueryExplain(tabId: string, sql: string): Promise<void> {
+  const trimmed = sql.trim();
+  const queries = useQueriesStore.getState();
+  const tab = queries.tabs.find((item) => item.id === tabId);
+  if (!tab) return;
+
+  if (!trimmed) {
+    queries.setTabError(tabId, createAppError("invalidRequest", "Nothing to explain."));
+    return;
+  }
+  if (tab.running) return;
+
+  const connections = useConnectionsStore.getState();
+  const connectionId = tab.connectionId ?? connections.activeConnectionId;
+  if (!connectionId) {
+    queries.setTabError(
+      tabId,
+      createAppError("invalidRequest", "No connection selected. Save and connect to a database first."),
+    );
+    return;
+  }
+  if (!connections.sessions[connectionId]) {
+    const config = connections.configs.find((item) => item.id === connectionId);
+    const name = config?.name ? `“${config.name}”` : "The selected connection";
+    queries.setTabError(
+      tabId,
+      createAppError("connectionNotFound", `${name} is not connected. Click Connect in the sidebar first.`),
+    );
+    return;
+  }
+  if (tab.connectionId !== connectionId) {
+    queries.setTabConnection(tabId, connectionId);
+  }
+
+  const config = connections.configs.find((item) => item.id === connectionId);
+  const driver: DbDriver = config?.driver ?? "postgres";
+  const analyze = driver === "postgres" ? tab.explainAnalyze : false;
+  const explainSql = buildExplainSql(driver, trimmed, analyze);
+  const started = useQueriesStore.getState().beginExplain(tabId, explainSql);
+  if (!started) return;
+
+  const collected: {
+    terminalReceived: boolean;
+    failed: AppError | null;
+    stats: QueryStats | null;
+    columns: ColumnMeta[];
+    rows: CellValue[][];
+  } = {
+    terminalReceived: false,
+    failed: null,
+    stats: null,
+    columns: [],
+    rows: [],
+  };
+
+  try {
+    await queryExecute(started.request, (event) => {
+      switch (event.type) {
+        case "started":
+          collected.columns = event.columns;
+          break;
+        case "batch":
+          for (const row of event.batch.rows) collected.rows.push(row);
+          break;
+        case "finished":
+          collected.terminalReceived = true;
+          collected.stats = event.stats;
+          break;
+        case "failed":
+          collected.terminalReceived = true;
+          collected.failed = normalizeAppError(event.error);
+          break;
+      }
+    });
+    if (collected.failed) {
+      useQueriesStore.getState().failQueryStart(tabId, started.queryId, collected.failed);
+      return;
+    }
+    if (!collected.terminalReceived) {
+      useQueriesStore
+        .getState()
+        .failQueryStart(
+          tabId,
+          started.queryId,
+          createAppError("internal", "Query ended without a terminal event."),
+        );
+      return;
+    }
+    const plan = parseExplainResult({
+      driver,
+      sourceSql: trimmed,
+      explainSql,
+      analyze,
+      columns: collected.columns,
+      rows: collected.rows,
+      durationMs: collected.stats?.durationMs ?? null,
+      canceled: collected.stats?.canceled ?? false,
+    });
+    useQueriesStore.getState().completeExplain(tabId, started.queryId, plan);
+  } catch (error) {
+    const appError = normalizeAppError(error);
+    useQueriesStore.getState().failQueryStart(tabId, started.queryId, appError);
+  }
+}
 
 export function useQueryExecution(): {
   execute: (tabId: string, sql: string) => Promise<void>;
+  explain: (tabId: string, sql: string) => Promise<void>;
   cancel: (tabId: string) => Promise<void>;
 } {
-  const execute = useCallback(async (tabId: string, sql: string) => {
-    const trimmed = sql.trim();
-    const queries = useQueriesStore.getState();
-    const tab = queries.tabs.find((item) => item.id === tabId);
-    if (!tab) return;
-
-    if (!trimmed) {
-      queries.setTabError(tabId, createAppError("invalidRequest", "Nothing to execute."));
-      return;
-    }
-    if (tab.running) return;
-
-    const connections = useConnectionsStore.getState();
-    const connectionId = tab.connectionId ?? connections.activeConnectionId;
-    if (!connectionId) {
-      queries.setTabError(
-        tabId,
-        createAppError("invalidRequest", "No connection selected. Save and connect to a database first."),
-      );
-      return;
-    }
-    if (!connections.sessions[connectionId]) {
-      const config = connections.configs.find((item) => item.id === connectionId);
-      const name = config?.name ? `“${config.name}”` : "The selected connection";
-      queries.setTabError(
-        tabId,
-        createAppError("connectionNotFound", `${name} is not connected. Click Connect in the sidebar first.`),
-      );
-      return;
-    }
-    if (tab.connectionId !== connectionId) {
-      queries.setTabConnection(tabId, connectionId);
-    }
-
-    const started = useQueriesStore.getState().beginQuery(tabId, trimmed);
-    if (!started) return;
-
-    let terminalReceived = false;
-
-    try {
-      await queryExecute(started.request, (event) => {
-        if (event.type === "finished" || event.type === "failed") {
-          terminalReceived = true;
-        }
-        if (event.type === "failed") {
-          const normalized: AppError = normalizeAppError(event.error);
-          useQueriesStore.getState().applyEvent(tabId, { ...event, error: normalized });
-        } else {
-          useQueriesStore.getState().applyEvent(tabId, event);
-        }
-      });
-      if (!terminalReceived) {
-        useQueriesStore
-          .getState()
-          .failQueryStart(
-            tabId,
-            started.queryId,
-            createAppError("internal", "Query ended without a terminal event."),
-          );
-      }
-    } catch (error) {
-      const appError = normalizeAppError(error);
-      useQueriesStore.getState().failQueryStart(tabId, started.queryId, appError);
-    }
-  }, []);
+  const execute = useCallback(
+    (tabId: string, sql: string) => runQueryExecute(tabId, sql),
+    [],
+  );
+  const explain = useCallback(
+    (tabId: string, sql: string) => runQueryExplain(tabId, sql),
+    [],
+  );
 
   const cancel = useCallback(async (tabId: string) => {
     const state = useQueriesStore.getState();
@@ -90,5 +212,5 @@ export function useQueryExecution(): {
     }
   }, []);
 
-  return { execute, cancel };
+  return { execute, explain, cancel };
 }

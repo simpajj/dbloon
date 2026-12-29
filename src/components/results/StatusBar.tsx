@@ -1,15 +1,29 @@
 import { useMemo } from "react";
 import { Spinner } from "../common/Spinner";
-import type { QueryTab } from "../../types/ui";
+import type { QueryRunKind, QueryTab, ResultView } from "../../types/ui";
+import type { ExplainNode, ExplainPlan } from "../../utils/explain";
 import { isReadOnlySql } from "../../utils/sql";
+
+function countPlanNodes(nodes: ExplainNode[]): number {
+  return nodes.reduce(
+    (sum, node) => sum + 1 + countPlanNodes(node.children),
+    0,
+  );
+}
 
 export function StatusBar({
   tab,
+  view = "results",
+  plan = null,
+  runKind = null,
 }: {
   tab: Pick<
     QueryTab,
     "running" | "canceling" | "rowCount" | "stats" | "error" | "lastExecutedSql"
   >;
+  view?: ResultView;
+  plan?: ExplainPlan | null;
+  runKind?: QueryRunKind | null;
 }) {
   const stats = tab.stats;
   const readOnly = useMemo(
@@ -17,6 +31,55 @@ export function StatusBar({
     [tab.lastExecutedSql],
   );
   const truncatedMutating = !!stats?.truncated && !readOnly;
+
+  if (view === "explain") {
+    const nodeCount = plan ? countPlanNodes(plan.roots) : 0;
+    return (
+      <div className="flex h-6 shrink-0 items-center gap-2 overflow-hidden border-t border-border bg-panel px-2.5 text-[10.5px] text-muted">
+        <div className="flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap">
+          {tab.running && runKind === "explain" ? (
+            <>
+              <Spinner />
+              <span className="text-fg/90">
+                {tab.canceling ? "Canceling…" : "Explaining…"}
+              </span>
+            </>
+          ) : plan ? (
+            <>
+              <span>
+                {plan.driver === "sqlite"
+                  ? "EXPLAIN QUERY PLAN"
+                  : plan.analyzed
+                    ? "EXPLAIN ANALYZE"
+                    : "EXPLAIN"}
+              </span>
+              {plan.durationMs !== null ? (
+                <>
+                  <span>·</span>
+                  <span>{plan.durationMs} ms</span>
+                </>
+              ) : null}
+              <span>·</span>
+              <span>
+                {plan.parsed
+                  ? `${nodeCount} ${nodeCount === 1 ? "node" : "nodes"}`
+                  : "Raw plan output"}
+              </span>
+              {plan.canceled ? (
+                <span className="rounded-[3px] bg-warn/15 px-1.5 py-[1px] text-[9.5px] font-semibold uppercase tracking-wide text-warn">
+                  Canceled
+                </span>
+              ) : null}
+            </>
+          ) : tab.error ? (
+            <span>Explain failed</span>
+          ) : (
+            <span>No plan</span>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-6 shrink-0 items-center gap-2 overflow-hidden border-t border-border bg-panel px-2.5 text-[10.5px] text-muted">
