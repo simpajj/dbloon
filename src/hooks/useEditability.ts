@@ -9,11 +9,18 @@ import {
   type EditabilityTarget,
 } from "../utils/editability";
 
+export type EditabilityTable = {
+  schema: string | null;
+  name: string;
+  pkColumns: string[];
+};
+
 export type EditabilityState = {
   editable: boolean;
   loading: boolean;
   reason: string;
   target: EditabilityTarget | null;
+  table: EditabilityTable | null;
 };
 
 type LookupState = { key: string; info?: RelationInfo; error?: string } | null;
@@ -59,12 +66,32 @@ export function useTabEditability(params: {
     };
   }, [analysis, connectionId, running]);
 
+  const activeLookup = lookup && lookup.key === tableKey ? lookup : null;
+  const provisionalTable: EditabilityTable | null =
+    analysis?.ok
+      ? {
+          schema: analysis.select.schema,
+          name: analysis.select.table,
+          pkColumns: [],
+        }
+      : null;
+  const resolvedTable: EditabilityTable | null = activeLookup?.info
+    ? {
+        schema: activeLookup.info.schema,
+        name: activeLookup.info.name,
+        pkColumns: activeLookup.info.columns
+          .filter((column) => column.primaryKey)
+          .map((column) => column.name),
+      }
+    : provisionalTable;
+
   if (!sql) {
     return {
       editable: false,
       loading: false,
       reason: "No SELECT query has been executed.",
       target: null,
+      table: null,
     };
   }
   if (!analysis) {
@@ -73,10 +100,17 @@ export function useTabEditability(params: {
       loading: false,
       reason: "No SELECT query has been executed.",
       target: null,
+      table: null,
     };
   }
   if (!analysis.ok) {
-    return { editable: false, loading: false, reason: analysis.reason, target: null };
+    return {
+      editable: false,
+      loading: false,
+      reason: analysis.reason,
+      target: null,
+      table: null,
+    };
   }
   if (running) {
     return {
@@ -84,6 +118,7 @@ export function useTabEditability(params: {
       loading: true,
       reason: "Waiting for the query to finish before checking editability…",
       target: null,
+      table: resolvedTable,
     };
   }
   if (!connectionId) {
@@ -92,16 +127,17 @@ export function useTabEditability(params: {
       loading: false,
       reason: "No connection is selected for this tab.",
       target: null,
+      table: resolvedTable,
     };
   }
 
-  const activeLookup = lookup && lookup.key === tableKey ? lookup : null;
   if (!activeLookup) {
     return {
       editable: false,
       loading: true,
       reason: "Verifying table primary key metadata…",
       target: null,
+      table: resolvedTable,
     };
   }
   if (activeLookup.error) {
@@ -110,6 +146,7 @@ export function useTabEditability(params: {
       loading: false,
       reason: `Could not verify table primary key: ${activeLookup.error}`,
       target: null,
+      table: resolvedTable,
     };
   }
   if (!activeLookup.info) {
@@ -118,6 +155,7 @@ export function useTabEditability(params: {
       loading: true,
       reason: "Verifying table primary key metadata…",
       target: null,
+      table: resolvedTable,
     };
   }
 
@@ -128,12 +166,19 @@ export function useTabEditability(params: {
     driver,
   );
   if (!result.editable) {
-    return { editable: false, loading: false, reason: result.reason, target: null };
+    return {
+      editable: false,
+      loading: false,
+      reason: result.reason,
+      target: null,
+      table: resolvedTable,
+    };
   }
   return {
     editable: true,
     loading: false,
     reason: `Editable base table '${activeLookup.info.name}' · primary key: ${result.target.pkColumns.join(", ")}`,
     target: result.target,
+    table: resolvedTable,
   };
 }

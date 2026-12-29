@@ -219,6 +219,7 @@ export function ResultsPane() {
             tabId={tab.id}
             tab={tab}
             editability={editability}
+            driver={driver}
           />
         ) : (
           <EmptyResults tab={tab} />

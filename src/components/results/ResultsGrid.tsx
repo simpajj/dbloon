@@ -4,10 +4,11 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import type { CellValue, ColumnMeta, QueryBatch } from "../../bindings";
+import type { CellValue, ColumnMeta, DbDriver, QueryBatch } from "../../bindings";
 import { EXPORT_FORMAT_LABELS } from "../../api/export";
 import type { EditabilityState } from "../../hooks/useEditability";
 import { useExport } from "../../hooks/useExport";
@@ -21,6 +22,14 @@ import {
   type CopyFormat,
 } from "../../utils/cell";
 import { copyTextToClipboard } from "../../utils/clipboard";
+import {
+  toSqlInList,
+  toSqlInsert,
+  toSqlInsertMultiRow,
+  toSqlUpdate,
+  toSqlWhere,
+  type SqlCoordinate,
+} from "../../utils/copySql";
 import {
   cellEditorKind,
   editKey,
@@ -53,6 +62,118 @@ type InlineEditingState = {
   cell: CellValue;
   kind: CellEditorKind;
 };
+
+type SqlCopyAction = "insert" | "insertMulti" | "update" | "where" | "in";
+
+const SQL_COPY_LABELS: Record<SqlCopyAction, string> = {
+  insert: "SQL INSERT",
+  insertMulti: "SQL INSERT (multi-row)",
+  update: "SQL UPDATE",
+  where: "SQL WHERE",
+  in: "SQL IN (...)",
+};
+
+function CopyMenuItems({
+  canCopy,
+  canCopyIn,
+  onCopy,
+  onCopySql,
+}: {
+  canCopy: boolean;
+  canCopyIn: boolean;
+  onCopy: (format: CopyFormat) => void;
+  onCopySql: (action: SqlCopyAction) => void;
+}) {
+  const itemClass =
+    "flex w-full items-center justify-between gap-3 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)] disabled:cursor-not-allowed disabled:text-faint disabled:hover:bg-transparent";
+  const run = (callback: () => void) => (event: ReactMouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    callback();
+  };
+  return (
+    <>
+      <button
+        type="button"
+        role="menuitem"
+        className={itemClass}
+        disabled={!canCopy}
+        onClick={run(() => onCopy("tsv"))}
+      >
+        <span>Copy (TSV)</span>
+        <span className="font-mono text-[9px] text-faint">⌘C</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className={itemClass}
+        disabled={!canCopy}
+        onClick={run(() => onCopy("csv"))}
+      >
+        <span>Copy as CSV</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className={itemClass}
+        disabled={!canCopy}
+        onClick={run(() => onCopy("json"))}
+      >
+        <span>Copy as JSON</span>
+      </button>
+      <div role="separator" className="my-1 h-px bg-border" />
+      <button
+        type="button"
+        role="menuitem"
+        className={itemClass}
+        disabled={!canCopy}
+        onClick={run(() => onCopySql("insert"))}
+      >
+        <span>Copy as SQL INSERT</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className={itemClass}
+        disabled={!canCopy}
+        onClick={run(() => onCopySql("insertMulti"))}
+      >
+        <span>Copy as SQL INSERT (multi-row)</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className={itemClass}
+        disabled={!canCopy}
+        onClick={run(() => onCopySql("update"))}
+      >
+        <span>Copy as SQL UPDATE</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className={itemClass}
+        disabled={!canCopy}
+        onClick={run(() => onCopySql("where"))}
+      >
+        <span>Copy as SQL WHERE</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className={itemClass}
+        disabled={!canCopyIn}
+        title={
+          canCopyIn
+            ? "Copy selected values as a deduplicated IN (...) list"
+            : "Select cells from a single column to copy an IN (...) list"
+        }
+        onClick={run(() => onCopySql("in"))}
+      >
+        <span>Copy as SQL IN (...)</span>
+      </button>
+    </>
+  );
+}
 
 function getCell(row: CellValue[] | undefined, col: number): CellValue {
   return row?.[col] ?? NULL_CELL;
@@ -122,6 +243,7 @@ export function ResultsGrid({
   tabId,
   tab,
   editability,
+  driver,
 }: {
   tabId: string;
   tab: Pick<
@@ -136,6 +258,7 @@ export function ResultsGrid({
     | "running"
   >;
   editability: EditabilityState;
+  driver: DbDriver;
 }) {
   const columns = tab.columns;
   const flat = useFlatRows(tab.batches);
@@ -152,6 +275,8 @@ export function ResultsGrid({
   const parentRef = useRef<HTMLDivElement>(null);
   const feedbackTimer = useRef<number | null>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
+  const copyMenuRef = useRef<HTMLDivElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
 
   const [sort, setSort] = useState<SortState>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -166,6 +291,8 @@ export function ResultsGrid({
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [editing, setEditing] = useState<InlineEditingState | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [copyMenuOpen, setCopyMenuOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
 
   const columnsKey = useMemo(
     () => columns.map((column) => `${column.name}:${column.typeName}`).join("\u0001"),
@@ -180,6 +307,8 @@ export function ResultsGrid({
     setCopyFeedback(null);
     setEditing(null);
     setExportMenuOpen(false);
+    setCopyMenuOpen(false);
+    setContextMenu(null);
   }, [tab.queryId]);
 
   useEffect(() => {
@@ -204,10 +333,59 @@ export function ResultsGrid({
   }, [exportMenuOpen]);
 
   useEffect(() => {
+    if (!copyMenuOpen) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (
+        copyMenuRef.current &&
+        !copyMenuRef.current.contains(event.target as Node)
+      ) {
+        setCopyMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setCopyMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [copyMenuOpen]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onMouseDown = (event: MouseEvent) => {
+      if (
+        contextMenuRef.current &&
+        !contextMenuRef.current.contains(event.target as Node)
+      ) {
+        close();
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") close();
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [contextMenu]);
+
+  useEffect(() => {
     setColWidths(columns.map(defaultColumnWidth));
     setSelection(null);
     setInspector(null);
     setEditing(null);
+    setContextMenu(null);
+    setCopyMenuOpen(false);
   }, [columnsKey, columns]);
 
   useEffect(() => {
@@ -263,6 +441,8 @@ export function ResultsGrid({
   const selectedCount = bounds
     ? (bounds.r2 - bounds.r1 + 1) * (bounds.c2 - bounds.c1 + 1)
     : 0;
+  const canCopy = bounds !== null && rowCount > 0 && selectedCount > 0;
+  const canCopyIn = canCopy && bounds !== null && bounds.c1 === bounds.c2;
   const editCount = Object.keys(tab.edits).length;
 
   const widthFor = (index: number): number => {
@@ -347,6 +527,14 @@ export function ResultsGrid({
     setEditing({ rowIndex: originalRow, colIndex: col, cell: effective, kind });
   };
 
+  const showCopyFeedback = (message: string) => {
+    setCopyFeedback(message);
+    if (feedbackTimer.current !== null) {
+      window.clearTimeout(feedbackTimer.current);
+    }
+    feedbackTimer.current = window.setTimeout(() => setCopyFeedback(null), 2200);
+  };
+
   const copySelection = async (format: CopyFormat) => {
     if (!bounds || rowCount === 0) return;
     const selected: CellValue[][] = [];
@@ -362,16 +550,149 @@ export function ResultsGrid({
     const text = serializeRows(selected, format);
     try {
       await copyTextToClipboard(text);
-      setCopyFeedback(
+      showCopyFeedback(
         `Copied ${selected.length}×${bounds.c2 - bounds.c1 + 1} as ${format.toUpperCase()}`,
       );
     } catch {
-      setCopyFeedback("Copy failed");
+      showCopyFeedback("Copy failed");
     }
-    if (feedbackTimer.current !== null) {
-      window.clearTimeout(feedbackTimer.current);
+  };
+
+  const selectedSqlCoords = (): SqlCoordinate[] => {
+    if (!bounds || rowCount === 0) return [];
+    const coords: SqlCoordinate[] = [];
+    for (let r = bounds.r1; r <= bounds.r2; r += 1) {
+      const originalRow = sortedIndices[r];
+      if (originalRow === undefined) continue;
+      for (let c = bounds.c1; c <= bounds.c2; c += 1) {
+        coords.push({ row: originalRow, col: c });
+      }
     }
-    feedbackTimer.current = window.setTimeout(() => setCopyFeedback(null), 1800);
+    return coords;
+  };
+
+  const copySqlSelection = async (action: SqlCopyAction) => {
+    const coords = selectedSqlCoords();
+    if (coords.length === 0) return;
+    const tableName = editability.table
+      ? { schema: editability.table.schema, name: editability.table.name }
+      : null;
+    const sqlColumns =
+      editability.target?.sourceColumns ?? columns.map((column) => column.name);
+    const pkColumns =
+      editability.table?.pkColumns && editability.table.pkColumns.length > 0
+        ? editability.table.pkColumns
+        : columns
+            .filter((column) => column.primaryKey)
+            .map((column) => column.name);
+
+    const effectiveRows = rows.slice();
+    const seenRows = new Set<number>();
+    for (const coord of coords) {
+      if (seenRows.has(coord.row)) continue;
+      seenRows.add(coord.row);
+      const original = rows[coord.row];
+      effectiveRows[coord.row] = columns.map((_column, colIndex) => {
+        const edit = tab.edits[editKey(coord.row, colIndex)];
+        return edit ? edit.value : getCell(original, colIndex);
+      });
+    }
+
+    const rowTotal = seenRows.size;
+    try {
+      let text = "";
+      switch (action) {
+        case "insert":
+          text = toSqlInsert(
+            driver,
+            tableName,
+            sqlColumns,
+            effectiveRows,
+            coords,
+            pkColumns,
+          );
+          break;
+        case "insertMulti":
+          text = toSqlInsertMultiRow(
+            driver,
+            tableName,
+            sqlColumns,
+            effectiveRows,
+            coords,
+            pkColumns,
+          );
+          break;
+        case "update":
+          text = toSqlUpdate(
+            driver,
+            tableName,
+            sqlColumns,
+            effectiveRows,
+            coords,
+            pkColumns,
+          );
+          break;
+        case "where":
+          text = toSqlWhere(
+            driver,
+            tableName,
+            sqlColumns,
+            effectiveRows,
+            coords,
+            pkColumns,
+          );
+          break;
+        case "in":
+          text = toSqlInList(
+            driver,
+            tableName,
+            sqlColumns,
+            effectiveRows,
+            coords,
+            pkColumns,
+          );
+          break;
+      }
+      if (!text) return;
+      await copyTextToClipboard(text);
+      showCopyFeedback(
+        `Copied ${rowTotal} ${rowTotal === 1 ? "row" : "rows"} as ${SQL_COPY_LABELS[action]}`,
+      );
+    } catch {
+      showCopyFeedback("Copy failed");
+    }
+  };
+
+  const openContextMenu = (x: number, y: number) => {
+    const menuWidth = 232;
+    const menuHeight = 250;
+    setContextMenu({
+      x: Math.max(4, Math.min(x, window.innerWidth - menuWidth - 4)),
+      y: Math.max(4, Math.min(y, window.innerHeight - menuHeight - 4)),
+    });
+  };
+
+  const handleCellContextMenu = (
+    event: ReactMouseEvent<HTMLDivElement>,
+    displayRow: number,
+    col: number,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (editing) setEditing(null);
+    parentRef.current?.focus({ preventScroll: true });
+    const inside =
+      bounds !== null &&
+      displayRow >= bounds.r1 &&
+      displayRow <= bounds.r2 &&
+      col >= bounds.c1 &&
+      col <= bounds.c2;
+    if (!inside) {
+      const point = { row: displayRow, col };
+      setSelection({ anchor: point, focus: point });
+      setInspector(null);
+    }
+    openContextMenu(event.clientX, event.clientY);
   };
 
   const toggleSort = (col: number) => {
@@ -565,11 +886,6 @@ export function ResultsGrid({
           </span>
         ) : null}
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          {copyFeedback ? (
-            <span className="mr-1 whitespace-nowrap text-[10px] text-success">
-              {copyFeedback}
-            </span>
-          ) : null}
           {editCount > 0 ? (
             <>
               <span
@@ -622,19 +938,48 @@ export function ResultsGrid({
               Read-only
             </span>
           )}
-          {(["tsv", "csv", "json"] as const).map((format) => (
+          <div ref={copyMenuRef} className="relative z-30 flex shrink-0 items-center">
             <button
-              key={format}
               type="button"
               className="btn btn-ghost h-[19px] px-1.5 text-[10px]"
-              disabled={!bounds}
-              title={`Copy selection as ${format.toUpperCase()}`}
-              onClick={() => void copySelection(format)}
+              disabled={!canCopy}
+              title={
+                canCopy
+                  ? "Copy selection as TSV, CSV, JSON, or SQL statements"
+                  : "Select cells to copy"
+              }
+              aria-haspopup="menu"
+              aria-expanded={copyMenuOpen}
+              onClick={() => {
+                setContextMenu(null);
+                setCopyMenuOpen((open) => !open);
+              }}
             >
-              {format === "tsv" ? <Icon name="copy" size={10} /> : null}
-              {format.toUpperCase()}
+              <Icon name="copy" size={10} />
+              Copy
+              <Icon name="chevronDown" size={8} />
             </button>
-          ))}
+            {copyMenuOpen ? (
+              <div
+                role="menu"
+                aria-label="Copy format"
+                className="absolute right-0 top-full z-50 mt-1 w-[232px] rounded-[6px] border border-border-strong bg-panel p-1 shadow-[var(--shadow)]"
+              >
+                <CopyMenuItems
+                  canCopy={canCopy}
+                  canCopyIn={canCopyIn}
+                  onCopy={(format) => {
+                    setCopyMenuOpen(false);
+                    void copySelection(format);
+                  }}
+                  onCopySql={(action) => {
+                    setCopyMenuOpen(false);
+                    void copySqlSelection(action);
+                  }}
+                />
+              </div>
+            ) : null}
+          </div>
           {tab.exportState ? (
             tab.exportState.running ? (
               <span className="flex shrink-0 items-center gap-1 whitespace-nowrap px-1 text-[10px] text-muted">
@@ -770,6 +1115,11 @@ export function ResultsGrid({
           tabIndex={0}
           className="absolute inset-0 overflow-auto outline-none"
           onKeyDown={handleGridKeyDown}
+          onContextMenu={(event) => {
+            if (!canCopy) return;
+            event.preventDefault();
+            openContextMenu(event.clientX, event.clientY);
+          }}
           role="grid"
           aria-label="Query results"
         >
@@ -978,6 +1328,9 @@ export function ResultsGrid({
                           onPointerEnter={() =>
                             handleCellPointerEnter(displayRow, colIndex)
                           }
+                          onContextMenu={(event) =>
+                            handleCellContextMenu(event, displayRow, colIndex)
+                          }
                           onDoubleClick={(event) => {
                             event.stopPropagation();
                             if (editability.editable && editorKind !== "bytes") {
@@ -1086,6 +1439,41 @@ export function ResultsGrid({
           />
         ) : null}
       </div>
+
+      {contextMenu ? (
+        <div
+          ref={contextMenuRef}
+          role="menu"
+          aria-label="Copy results"
+          className="fixed z-[70] w-[232px] rounded-[6px] border border-border-strong bg-panel p-1 shadow-[var(--shadow)]"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onContextMenu={(event) => event.preventDefault()}
+        >
+          <CopyMenuItems
+            canCopy={canCopy}
+            canCopyIn={canCopyIn}
+            onCopy={(format) => {
+              setContextMenu(null);
+              void copySelection(format);
+            }}
+            onCopySql={(action) => {
+              setContextMenu(null);
+              void copySqlSelection(action);
+            }}
+          />
+        </div>
+      ) : null}
+
+      {copyFeedback ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed bottom-3 right-3 z-[80] flex items-center gap-1.5 rounded-[7px] border border-border-strong bg-panel px-2.5 py-1.5 text-[11px] text-fg shadow-[var(--shadow)]"
+        >
+          <Icon name="check" size={11} className="text-success" />
+          <span>{copyFeedback}</span>
+        </div>
+      ) : null}
     </div>
   );
 }
