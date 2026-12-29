@@ -11,5 +11,5 @@ pub mod value;
 pub use connection::{
     ConnectionConfig, ConnectionId, ConnectionInfo, ConnectionTestResult, DbDriver, SslMode,
 };
-pub use schema::ColumnMeta;
+pub use schema::{ColumnMeta, NodeId, SchemaNode, SchemaNodeKind};
 pub use value::CellValue;

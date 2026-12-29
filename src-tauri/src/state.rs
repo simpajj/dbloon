@@ -15,12 +15,14 @@ use uuid::Uuid;
 use crate::credentials::CredentialStore;
 use crate::db::cancel::{ActiveQuery, CancelFlag, CancelHandle};
 use crate::db::postgres::connect::{open_postgres, probe_postgres};
+use crate::db::schema::{NodeKey, NodeRegistry};
 use crate::db::sqlite::connect::{open_sqlite, probe_sqlite};
 use crate::db::{ActiveConnection, DriverOutcome, PostgresSession, SqliteSession};
 use crate::error::AppError;
 use crate::models::query::{QueryEvent, QueryId, QueryRequest, QueryStats};
 use crate::models::{
-    ConnectionConfig, ConnectionId, ConnectionInfo, ConnectionTestResult, DbDriver,
+    ColumnMeta, ConnectionConfig, ConnectionId, ConnectionInfo, ConnectionTestResult, DbDriver,
+    SchemaNode,
 };
 
 const CONNECTIONS_FILE_VERSION: u32 = 1;
@@ -36,6 +38,8 @@ struct ActiveSession {
     info: ConnectionInfo,
     connection: ActiveConnection,
     busy_query: Mutex<Option<QueryId>>,
+    schema_in_flight: AtomicBool,
+    node_registry: Mutex<NodeRegistry>,
     healthy: AtomicBool,
 }
 
@@ -45,6 +49,8 @@ impl ActiveSession {
             info,
             connection,
             busy_query: Mutex::new(None),
+            schema_in_flight: AtomicBool::new(false),
+            node_registry: Mutex::new(NodeRegistry::default()),
             healthy: AtomicBool::new(true),
         }
     }
@@ -79,6 +85,41 @@ impl Drop for ActiveQueryGuard {
             }
         }
     }
+}
+
+/// Clears the schema-operation marker on every exit path.
+struct SchemaOpGuard {
+    session: Arc<ActiveSession>,
+}
+
+impl Drop for SchemaOpGuard {
+    fn drop(&mut self) {
+        self.session.schema_in_flight.store(false, Ordering::SeqCst);
+    }
+}
+
+fn acquire_schema_op(session: &Arc<ActiveSession>) -> Result<SchemaOpGuard, AppError> {
+    if !session.healthy.load(Ordering::SeqCst) {
+        return Err(AppError::connection_failed(
+            "Connection is in an unhealthy state; disconnect and reconnect before inspecting schema.",
+        ));
+    }
+
+    let busy = lock(&session.busy_query, "connection query slot")?;
+    if busy.is_some() {
+        return Err(AppError::connection_busy(
+            "Connection already has an in-flight query.",
+        ));
+    }
+    if session.schema_in_flight.swap(true, Ordering::SeqCst) {
+        return Err(AppError::connection_busy(
+            "Connection already has an in-flight schema operation.",
+        ));
+    }
+    drop(busy);
+    Ok(SchemaOpGuard {
+        session: Arc::clone(session),
+    })
 }
 
 /// Owns persisted non-secret connection metadata and live database sessions.
@@ -330,6 +371,107 @@ impl ConnectionManager {
         Ok(registry.contains_key(query_id))
     }
 
+    fn active_session(&self, connection_id: &str) -> Result<Arc<ActiveSession>, AppError> {
+        let active = lock(&self.active, "active connections")?;
+        active
+            .get(connection_id)
+            .cloned()
+            .ok_or_else(|| AppError::connection_not_found(connection_id))
+    }
+
+    /// Returns the root schema nodes for a live connection.
+    pub async fn schema_get_roots(&self, connection_id: &str) -> Result<Vec<SchemaNode>, AppError> {
+        let session = self.active_session(connection_id)?;
+        let _guard = acquire_schema_op(&session)?;
+        let children = match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::schema::get_roots(&postgres.client).await?
+            }
+            ActiveConnection::Sqlite(sqlite) => {
+                crate::db::sqlite::schema::get_roots(Arc::clone(&sqlite.connection)).await?
+            }
+        };
+
+        let mut registry = lock(&session.node_registry, "schema node registry")?;
+        Ok(children
+            .into_iter()
+            .map(|child| registry.to_node(child.key, None, child.detail))
+            .collect())
+    }
+
+    /// Loads the immediate children of a schema node.
+    pub async fn schema_get_children(
+        &self,
+        connection_id: &str,
+        node_id: &str,
+    ) -> Result<Vec<SchemaNode>, AppError> {
+        let session = self.active_session(connection_id)?;
+        let key = {
+            let registry = lock(&session.node_registry, "schema node registry")?;
+            registry.resolve(node_id).cloned()
+        }
+        .ok_or_else(|| {
+            AppError::invalid_request(format!(
+                "Schema node '{node_id}' is not valid for this connection."
+            ))
+        })?;
+
+        if !key.expandable() {
+            return Err(AppError::invalid_request(
+                "The requested schema node has no children.",
+            ));
+        }
+
+        let _guard = acquire_schema_op(&session)?;
+        let children = match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::schema::get_children(&postgres.client, &key).await?
+            }
+            ActiveConnection::Sqlite(sqlite) => {
+                crate::db::sqlite::schema::get_children(Arc::clone(&sqlite.connection), key).await?
+            }
+        };
+
+        let parent_id = Some(node_id.to_owned());
+        let mut registry = lock(&session.node_registry, "schema node registry")?;
+        Ok(children
+            .into_iter()
+            .map(|child| registry.to_node(child.key, parent_id.clone(), child.detail))
+            .collect())
+    }
+
+    /// Returns ordered column metadata for a relation node.
+    pub async fn schema_get_columns(
+        &self,
+        connection_id: &str,
+        node_id: &str,
+    ) -> Result<Vec<ColumnMeta>, AppError> {
+        let session = self.active_session(connection_id)?;
+        let relation = {
+            let registry = lock(&session.node_registry, "schema node registry")?;
+            match registry.resolve(node_id) {
+                Some(NodeKey::Relation(relation)) => Ok(relation.clone()),
+                Some(_) => Err(AppError::invalid_request(
+                    "schema_get_columns requires a table, view, or materialized view node.",
+                )),
+                None => Err(AppError::invalid_request(format!(
+                    "Schema node '{node_id}' is not valid for this connection."
+                ))),
+            }
+        }?;
+
+        let _guard = acquire_schema_op(&session)?;
+        match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::schema::get_columns(&postgres.client, &relation).await
+            }
+            ActiveConnection::Sqlite(sqlite) => {
+                crate::db::sqlite::schema::get_columns(Arc::clone(&sqlite.connection), relation)
+                    .await
+            }
+        }
+    }
+
     /// Validates and starts a query, claiming the connection's single in-flight
     /// slot and registering its cancellation handle before spawning the driver.
     pub fn start_query(self: &Arc<Self>, request: QueryRequest) -> Result<RunningQuery, AppError> {
@@ -338,13 +480,7 @@ impl ConnectionManager {
             return Err(AppError::invalid_request("queryId must not be empty."));
         }
 
-        let session = {
-            let active = lock(&self.active, "active connections")?;
-            active
-                .get(&request.connection_id)
-                .cloned()
-                .ok_or_else(|| AppError::connection_not_found(&request.connection_id))?
-        };
+        let session = self.active_session(&request.connection_id)?;
 
         if !session.healthy.load(Ordering::SeqCst) {
             return Err(AppError::new(
@@ -379,6 +515,12 @@ impl ConnectionManager {
             if busy.is_some() {
                 return Err(AppError::connection_busy(format!(
                     "Connection '{}' already has an in-flight query.",
+                    request.connection_id
+                )));
+            }
+            if session.schema_in_flight.load(Ordering::SeqCst) {
+                return Err(AppError::connection_busy(format!(
+                    "Connection '{}' already has an in-flight schema operation.",
                     request.connection_id
                 )));
             }
@@ -772,7 +914,8 @@ fn elapsed_ms(started: Instant) -> u64 {
 mod tests {
     use super::*;
     use crate::credentials::MemoryCredentialStore;
-    use crate::models::SslMode;
+    use crate::error::ErrorCode;
+    use crate::models::{SchemaNodeKind, SslMode};
 
     fn sqlite_config(id: &str, path: &str, read_only: bool) -> ConnectionConfig {
         ConnectionConfig::Sqlite {
@@ -1160,6 +1303,513 @@ mod tests {
             .err()
             .expect("rowCap 0");
         assert_eq!(error.code, crate::error::ErrorCode::InvalidRequest);
+    }
+
+    fn create_sqlite_schema(path: &std::path::Path) {
+        let connection = rusqlite::Connection::open(path).expect("open schema database");
+        connection
+            .execute_batch(
+                "CREATE TABLE users (
+                     id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                     email TEXT NOT NULL,
+                     age INTEGER,
+                     note
+                 );
+                 CREATE INDEX idx_users_age ON users(age);
+                 CREATE VIEW active_users AS SELECT id, email FROM users;
+                 CREATE TRIGGER trg_users_insert AFTER INSERT ON users
+                 BEGIN
+                     UPDATE users SET age = COALESCE(age, 0) WHERE id = NEW.id;
+                 END;",
+            )
+            .expect("create schema objects");
+    }
+
+    async fn sqlite_schema_manager() -> (tempfile::TempDir, Arc<ConnectionManager>, String) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("schema.sqlite");
+        create_sqlite_schema(&db_path);
+        let config_path = ConnectionManager::config_path_in(temp.path());
+        let manager = Arc::new(
+            ConnectionManager::load(config_path, Arc::new(MemoryCredentialStore::default()))
+                .expect("load manager"),
+        );
+        let saved = manager
+            .save_connection(sqlite_config("", &db_path.to_string_lossy(), false), None)
+            .expect("save sqlite connection");
+        let id = saved.id().to_owned();
+        manager.connect(&id).await.expect("connect sqlite");
+        (temp, manager, id)
+    }
+
+    fn node_named<'a>(nodes: &'a [SchemaNode], name: &str) -> &'a SchemaNode {
+        nodes
+            .iter()
+            .find(|node| node.name == name)
+            .unwrap_or_else(|| panic!("missing node '{name}' in {nodes:?}"))
+    }
+
+    #[tokio::test]
+    async fn sqlite_schema_tree_hierarchy_columns_and_stable_ids() {
+        let (_temp, manager, id) = sqlite_schema_manager().await;
+
+        let roots = manager.schema_get_roots(&id).await.expect("roots");
+        assert_eq!(roots.len(), 1);
+        let root = &roots[0];
+        assert_eq!(root.kind, SchemaNodeKind::Database);
+        assert_eq!(root.name, "main");
+        assert_eq!(root.parent_id, None);
+        assert_eq!(root.detail, None);
+        assert!(root.expandable);
+        assert_eq!(
+            manager.schema_get_roots(&id).await.expect("roots again")[0].id,
+            root.id
+        );
+
+        let root_children = manager
+            .schema_get_children(&id, &root.id)
+            .await
+            .expect("root children");
+        assert_eq!(
+            root_children
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Tables", "Views"]
+        );
+        for child in &root_children {
+            assert_eq!(child.kind, SchemaNodeKind::Folder);
+            assert_eq!(child.parent_id.as_deref(), Some(root.id.as_str()));
+            assert!(child.expandable);
+        }
+        assert_eq!(
+            manager
+                .schema_get_children(&id, &root.id)
+                .await
+                .expect("root children again")
+                .iter()
+                .map(|node| node.id.clone())
+                .collect::<Vec<_>>(),
+            root_children
+                .iter()
+                .map(|node| node.id.clone())
+                .collect::<Vec<_>>()
+        );
+
+        let tables_folder = node_named(&root_children, "Tables");
+        let views_folder = node_named(&root_children, "Views");
+
+        let tables = manager
+            .schema_get_children(&id, &tables_folder.id)
+            .await
+            .expect("tables");
+        assert_eq!(
+            tables
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["users"],
+            "internal sqlite_* tables are excluded"
+        );
+        let table = &tables[0];
+        assert_eq!(table.kind, SchemaNodeKind::Table);
+        assert_eq!(table.parent_id.as_deref(), Some(tables_folder.id.as_str()));
+        assert!(table.expandable);
+        assert_eq!(
+            manager
+                .schema_get_children(&id, &tables_folder.id)
+                .await
+                .expect("tables again")[0]
+                .id,
+            table.id
+        );
+
+        let views = manager
+            .schema_get_children(&id, &views_folder.id)
+            .await
+            .expect("views");
+        assert_eq!(
+            views
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["active_users"]
+        );
+        let view = &views[0];
+        assert_eq!(view.kind, SchemaNodeKind::View);
+        assert!(view.expandable);
+
+        let table_folders = manager
+            .schema_get_children(&id, &table.id)
+            .await
+            .expect("table folders");
+        assert_eq!(
+            table_folders
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Columns", "Indexes", "Triggers"]
+        );
+        for folder in &table_folders {
+            assert_eq!(folder.kind, SchemaNodeKind::Folder);
+            assert_eq!(folder.parent_id.as_deref(), Some(table.id.as_str()));
+            assert!(folder.expandable);
+        }
+        assert_eq!(
+            manager
+                .schema_get_children(&id, &table.id)
+                .await
+                .expect("table folders again")
+                .iter()
+                .map(|node| node.id.clone())
+                .collect::<Vec<_>>(),
+            table_folders
+                .iter()
+                .map(|node| node.id.clone())
+                .collect::<Vec<_>>()
+        );
+
+        let table_columns_folder = node_named(&table_folders, "Columns");
+        let table_indexes_folder = node_named(&table_folders, "Indexes");
+        let table_triggers_folder = node_named(&table_folders, "Triggers");
+
+        let column_nodes = manager
+            .schema_get_children(&id, &table_columns_folder.id)
+            .await
+            .expect("column nodes");
+        assert_eq!(
+            column_nodes
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["id", "email", "age", "note"]
+        );
+        for column in &column_nodes {
+            assert_eq!(column.kind, SchemaNodeKind::Column);
+            assert_eq!(
+                column.parent_id.as_deref(),
+                Some(table_columns_folder.id.as_str())
+            );
+            assert!(!column.expandable);
+        }
+        assert_eq!(
+            column_nodes[0].detail.as_deref(),
+            Some("INTEGER NOT NULL PK")
+        );
+        assert_eq!(column_nodes[1].detail.as_deref(), Some("TEXT NOT NULL"));
+        assert_eq!(column_nodes[2].detail.as_deref(), Some("INTEGER"));
+        assert_eq!(column_nodes[3].detail, None);
+        assert_eq!(
+            manager
+                .schema_get_children(&id, &table_columns_folder.id)
+                .await
+                .expect("column nodes again")
+                .iter()
+                .map(|node| node.id.clone())
+                .collect::<Vec<_>>(),
+            column_nodes
+                .iter()
+                .map(|node| node.id.clone())
+                .collect::<Vec<_>>()
+        );
+
+        let index_nodes = manager
+            .schema_get_children(&id, &table_indexes_folder.id)
+            .await
+            .expect("index nodes");
+        assert_eq!(
+            index_nodes
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["idx_users_age"]
+        );
+        assert_eq!(index_nodes[0].kind, SchemaNodeKind::Index);
+        assert!(!index_nodes[0].expandable);
+        assert_eq!(
+            manager
+                .schema_get_children(&id, &table_indexes_folder.id)
+                .await
+                .expect("index nodes again")[0]
+                .id,
+            index_nodes[0].id
+        );
+
+        let trigger_nodes = manager
+            .schema_get_children(&id, &table_triggers_folder.id)
+            .await
+            .expect("trigger nodes");
+        assert_eq!(
+            trigger_nodes
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["trg_users_insert"]
+        );
+        assert_eq!(trigger_nodes[0].kind, SchemaNodeKind::Trigger);
+        assert!(!trigger_nodes[0].expandable);
+        assert_eq!(
+            manager
+                .schema_get_children(&id, &table_triggers_folder.id)
+                .await
+                .expect("trigger nodes again")[0]
+                .id,
+            trigger_nodes[0].id
+        );
+
+        let columns = manager
+            .schema_get_columns(&id, &table.id)
+            .await
+            .expect("table columns");
+        assert_eq!(columns.len(), 4);
+        assert_eq!(columns[0].name, "id");
+        assert_eq!(columns[0].type_name, "INTEGER");
+        assert_eq!(columns[0].type_oid, None);
+        assert_eq!(columns[0].nullable, Some(false));
+        assert!(columns[0].primary_key);
+        assert_eq!(columns[1].name, "email");
+        assert_eq!(columns[1].type_name, "TEXT");
+        assert_eq!(columns[1].nullable, Some(false));
+        assert!(!columns[1].primary_key);
+        assert_eq!(columns[2].name, "age");
+        assert_eq!(columns[2].type_name, "INTEGER");
+        assert_eq!(columns[2].nullable, Some(true));
+        assert!(!columns[2].primary_key);
+        assert_eq!(columns[3].name, "note");
+        assert_eq!(columns[3].type_name, "");
+        assert_eq!(columns[3].type_oid, None);
+        assert_eq!(columns[3].nullable, Some(true));
+        assert!(!columns[3].primary_key);
+
+        let view_columns = manager
+            .schema_get_columns(&id, &view.id)
+            .await
+            .expect("view columns");
+        assert_eq!(
+            view_columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["id", "email"]
+        );
+        assert!(view_columns.iter().all(|column| column.type_oid.is_none()));
+
+        let view_folders = manager
+            .schema_get_children(&id, &view.id)
+            .await
+            .expect("view folders");
+        assert_eq!(
+            view_folders
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Columns", "Indexes", "Triggers"]
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_schema_validates_node_ids_kinds_and_connections() {
+        let (temp, manager, id) = sqlite_schema_manager().await;
+
+        let second_path = temp.path().join("second.sqlite");
+        let second_connection = manager
+            .save_connection(
+                sqlite_config("", &second_path.to_string_lossy(), false),
+                None,
+            )
+            .expect("save second sqlite");
+        let second_id = second_connection.id().to_owned();
+        manager.connect(&second_id).await.expect("connect second");
+
+        let roots = manager.schema_get_roots(&id).await.expect("roots");
+        let root = &roots[0];
+        let root_children = manager
+            .schema_get_children(&id, &root.id)
+            .await
+            .expect("root children");
+        let tables_folder = node_named(&root_children, "Tables");
+        let tables = manager
+            .schema_get_children(&id, &tables_folder.id)
+            .await
+            .expect("tables");
+        let table = &tables[0];
+        let table_folders = manager
+            .schema_get_children(&id, &table.id)
+            .await
+            .expect("table folders");
+        let columns_folder = node_named(&table_folders, "Columns");
+        let indexes_folder = node_named(&table_folders, "Indexes");
+        let column_nodes = manager
+            .schema_get_children(&id, &columns_folder.id)
+            .await
+            .expect("column nodes");
+        let index_nodes = manager
+            .schema_get_children(&id, &indexes_folder.id)
+            .await
+            .expect("index nodes");
+
+        let unknown_children = manager
+            .schema_get_children(&id, "not-a-node")
+            .await
+            .expect_err("unknown node");
+        assert_eq!(unknown_children.code, ErrorCode::InvalidRequest);
+        let unknown_columns = manager
+            .schema_get_columns(&id, "not-a-node")
+            .await
+            .expect_err("unknown node columns");
+        assert_eq!(unknown_columns.code, ErrorCode::InvalidRequest);
+
+        for (connection_id, node_id) in [
+            (&id, &root.id),
+            (&id, &tables_folder.id),
+            (&id, &columns_folder.id),
+            (&id, &index_nodes[0].id),
+        ] {
+            let error = manager
+                .schema_get_columns(connection_id, node_id)
+                .await
+                .expect_err("wrong node kind for columns");
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+        }
+
+        for node in [&column_nodes[0], &index_nodes[0]] {
+            let error = manager
+                .schema_get_children(&id, &node.id)
+                .await
+                .expect_err("leaf has no children");
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+        }
+
+        let cross_children = manager
+            .schema_get_children(&second_id, &root.id)
+            .await
+            .expect_err("cross-connection node");
+        assert_eq!(cross_children.code, ErrorCode::InvalidRequest);
+        let cross_columns = manager
+            .schema_get_columns(&second_id, &table.id)
+            .await
+            .expect_err("cross-connection node columns");
+        assert_eq!(cross_columns.code, ErrorCode::InvalidRequest);
+
+        let missing = manager
+            .schema_get_roots("missing-connection")
+            .await
+            .expect_err("missing connection");
+        assert_eq!(missing.code, ErrorCode::ConnectionNotFound);
+        let missing_children = manager
+            .schema_get_children("missing-connection", &root.id)
+            .await
+            .expect_err("missing connection children");
+        assert_eq!(missing_children.code, ErrorCode::ConnectionNotFound);
+        let missing_columns = manager
+            .schema_get_columns("missing-connection", &table.id)
+            .await
+            .expect_err("missing connection columns");
+        assert_eq!(missing_columns.code, ErrorCode::ConnectionNotFound);
+
+        let old_root_id = root.id.clone();
+        manager.disconnect(&id).expect("disconnect");
+        let disconnected = manager
+            .schema_get_roots(&id)
+            .await
+            .expect_err("disconnected connection");
+        assert_eq!(disconnected.code, ErrorCode::ConnectionNotFound);
+        manager.connect(&id).await.expect("reconnect");
+        let stale = manager
+            .schema_get_children(&id, &old_root_id)
+            .await
+            .expect_err("old session node id must not resolve");
+        assert_eq!(stale.code, ErrorCode::InvalidRequest);
+    }
+
+    #[tokio::test]
+    async fn sqlite_schema_reports_missing_relation_and_connection_busy() {
+        let (_temp, manager, id) = sqlite_schema_manager().await;
+
+        let root = manager
+            .schema_get_roots(&id)
+            .await
+            .expect("roots")
+            .remove(0);
+        let root_children = manager
+            .schema_get_children(&id, &root.id)
+            .await
+            .expect("root children");
+        let tables_folder = node_named(&root_children, "Tables");
+        let table = manager
+            .schema_get_children(&id, &tables_folder.id)
+            .await
+            .expect("tables")
+            .remove(0);
+        let table_folders = manager
+            .schema_get_children(&id, &table.id)
+            .await
+            .expect("table folders");
+        let columns_folder = node_named(&table_folders, "Columns").clone();
+
+        let drop_events = manager
+            .execute_query_collect(request(&id, "DROP TABLE users", None))
+            .await
+            .expect("drop table");
+        assert!(matches!(
+            drop_events.last(),
+            Some(QueryEvent::Finished { stats, .. }) if !stats.canceled && !stats.truncated
+        ));
+
+        let dropped_columns = manager
+            .schema_get_columns(&id, &table.id)
+            .await
+            .expect_err("dropped table columns");
+        assert_eq!(dropped_columns.code, ErrorCode::SchemaFailed);
+        let dropped_children = manager
+            .schema_get_children(&id, &columns_folder.id)
+            .await
+            .expect_err("dropped table folders");
+        assert_eq!(dropped_children.code, ErrorCode::SchemaFailed);
+
+        let long_request = request(
+            &id,
+            "WITH RECURSIVE cnt(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000000000) SELECT sum(x) FROM cnt",
+            None,
+        );
+        let query_id = long_request.query_id.clone();
+        let RunningQuery {
+            receiver: mut events,
+            driver,
+            ..
+        } = manager.start_query(long_request).expect("start long query");
+
+        let busy_roots = manager.schema_get_roots(&id).await.expect_err("busy roots");
+        assert_eq!(busy_roots.code, ErrorCode::ConnectionBusy);
+        let busy_children = manager
+            .schema_get_children(&id, &root.id)
+            .await
+            .expect_err("busy children");
+        assert_eq!(busy_children.code, ErrorCode::ConnectionBusy);
+        let busy_columns = manager
+            .schema_get_columns(&id, &table.id)
+            .await
+            .expect_err("busy columns");
+        assert_eq!(busy_columns.code, ErrorCode::ConnectionBusy);
+
+        assert!(manager.cancel_query(&query_id).await.expect("cancel"));
+        while let Some(event) = events.recv().await {
+            if matches!(
+                event,
+                QueryEvent::Finished { .. } | QueryEvent::Failed { .. }
+            ) {
+                break;
+            }
+        }
+        drop(events);
+        driver.await.expect("driver task");
+
+        // Once the query finishes, schema introspection works again.
+        let roots_after = manager
+            .schema_get_roots(&id)
+            .await
+            .expect("roots after busy");
+        assert_eq!(roots_after.len(), 1);
     }
 
     #[test]

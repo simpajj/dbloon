@@ -2,6 +2,7 @@
 
 pub mod cancel;
 pub mod postgres;
+pub mod schema;
 pub mod sqlite;
 
 use std::sync::{Arc, Mutex};

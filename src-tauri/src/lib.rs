@@ -36,6 +36,9 @@ pub fn run() {
             commands::connection::disconnect,
             commands::query::query_execute,
             commands::query::query_cancel,
+            commands::schema::schema_get_roots,
+            commands::schema::schema_get_children,
+            commands::schema::schema_get_columns,
         ]);
 
     if let Err(error) = builder.run(tauri::generate_context!()) {

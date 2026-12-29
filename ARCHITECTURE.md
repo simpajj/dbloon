@@ -1,6 +1,6 @@
 # dbloon — Architecture Specification (Proposed)
 
-Status: **Approved — Phase 1 implementation in progress.**
+Status: **Approved — Phases 1–3 implemented (connection management, query engine, schema introspection).**
 
 dbloon is a lightweight, macOS-only native SQL client for **PostgreSQL** and **SQLite**, built with Tauri v2 (Rust backend, React + TypeScript + Vite frontend).
 
@@ -37,8 +37,8 @@ src-tauri/src/
 ├── commands/                    # Thin Tauri command adapters only (no driver logic)
 │   ├── mod.rs
 │   ├── connection.rs            # list/save/delete/test/connect/disconnect (Phase 1)
-│   ├── schema.rs                # planned: schema_get_roots / children / columns
-│   └── query.rs                 # planned: query_execute / query_cancel
+│   ├── schema.rs                # schema_get_roots / children / columns (Phase 3)
+│   └── query.rs                 # query_execute / query_cancel (Phase 2)
 │
 ├── db/
 │   ├── mod.rs                   # SessionHandle, driver-agnostic session interface, constants
@@ -625,7 +625,7 @@ pub async fn disconnect(
     connection_id: ConnectionId,
 ) -> Result<(), AppError>;
 
-// Schema introspection — planned for Phase 2+ ---------------------------------
+// Schema introspection — Phase 3 (implemented) -------------------------------
 
 #[tauri::command]
 pub async fn schema_get_roots(
@@ -673,9 +673,9 @@ pub async fn query_cancel(
 | `test_connection` | Tests an unsaved/saved config without registering a session or mutating metadata. `passwordOverride` wins; otherwise a stored Keychain password for `config.id` is used. SQLite probing never creates a missing file. Returns server version and latency, or structured `connectionFailed`. |
 | `connect` | Connects a saved connection by id using saved metadata and its Keychain password (if any), then registers the live session. Already connected → returns existing `ConnectionInfo`. Concurrent connect for the same id → `connectionBusy`. SQLite honors `readOnly` / `createIfMissing`. |
 | `disconnect` | Idempotent: closes an active session by id if present; saved metadata and credentials remain. No-op for unknown IDs. |
-| `schema_get_roots` *(planned)* | Returns root `SchemaNode`s with `parentId: null`. |
-| `schema_get_children` *(planned)* | Lazily loads immediate children of a node. Node must belong to `connection_id`; wrong kind/unknown ID → `invalidRequest` (or `schemaFailed` if the catalog query fails). |
-| `schema_get_columns` *(planned)* | Returns ordered `ColumnMeta` for a table/view node. Other node kinds → `invalidRequest`. |
+| `schema_get_roots` *(implemented)* | Returns root `SchemaNode`s with `parentId: null`. |
+| `schema_get_children` *(implemented)* | Lazily loads immediate children of a node. Node must belong to `connection_id`; wrong kind/unknown ID → `invalidRequest` (or `schemaFailed` if the catalog query fails). Returns `connectionBusy` if the connection has an in-flight query or schema operation. |
+| `schema_get_columns` *(implemented)* | Returns ordered `ColumnMeta` for a table/view/materialized-view node. Other node kinds → `invalidRequest`. Returns `connectionBusy` if the connection has an in-flight query or schema operation. |
 | `query_execute` *(planned)* | Validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), connection has an in-flight query (`connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
 | `query_cancel` *(planned)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
 
@@ -826,4 +826,7 @@ TLS is pluggable behind this factory so verification policy, root store, and cli
 
 - Architecture approved with amendments: unrecognized PostgreSQL result OIDs use text-format output to `CellValue::Text`; SQLite single-statement enforcement explicitly checks the prepared statement's trailing SQL; frontend `I64` comparisons/sorts use `BigInt`.
 - **Phase 1 implemented:** Tauri v2 Rust backend scaffold, `ConnectionManager` managed state, non-secret metadata persistence (`connections.json` under the app config directory), macOS Keychain password storage via `keyring` keyed by connection UUID, SQLite/PostgreSQL test and connect/disconnect, structured errors, shared models with checked-in `ts-rs` bindings, and serialization/connect unit tests.
-- Schema introspection, query streaming, cancellation, and the frontend connection/query UI are subsequent phases.
+- **Phase 2 implemented:** `query_execute` / `query_cancel`, streaming `QueryEvent` batches via `ipc/query_bridge.rs`, per-connection single in-flight query slot with RAII cleanup, PostgreSQL binary/OID decoders with text fallback, SQLite `ValueRef` decoding and cancellation, row caps, and SQLite integration tests.
+- **Phase 3 implemented:** `schema_get_roots` / `schema_get_children` / `schema_get_columns` registered in `lib.rs`; opaque per-session `NodeId` ↔ `NodeKey` registry (`db/schema.rs`) stored on the active session and discarded on disconnect; `pg_catalog` introspection (`db/postgres/schema.rs`) with bound parameters; `sqlite_master` / `PRAGMA` introspection (`db/sqlite/schema.rs`) executed through `spawn_blocking` on the existing session connection; integration tests cover the SQLite tree, columns, stable IDs, validation errors, stale relations, unknown connections, and `connectionBusy`.
+- **Phase 3 deviations/notes:** schema operations are serialized against queries through the session's `busy_query` slot plus a `schema_in_flight` flag and return `connectionBusy` rather than waiting behind the SQLite connection lock; the node registry lives directly on `ActiveSession` in `state.rs` rather than in separate driver actor tasks. SQLite intentionally exposes Columns, Indexes, and Triggers folders (no Constraints folder), and the `PRAGMA foreign_key_list` helper is available for safe quoted-identifier FK metadata without adding a tree node kind.
+- Query streaming, cancellation, and schema introspection are implemented; the frontend connection/query UI and remaining Phase 4+ work are subsequent phases.
