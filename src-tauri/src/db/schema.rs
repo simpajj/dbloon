@@ -231,6 +231,13 @@ impl NodeRegistry {
         self.by_id.get(node_id)
     }
 
+    /// Discards every registered node ID (used when a session is closed or
+    /// its connection is disconnected).
+    pub fn clear(&mut self) {
+        self.by_key.clear();
+        self.by_id.clear();
+    }
+
     pub fn to_node(
         &mut self,
         key: NodeKey,
@@ -285,5 +292,10 @@ mod tests {
         assert!(node.expandable);
         assert_eq!(registry.resolve(&node.id), Some(&NodeKey::Database));
         assert!(registry.resolve("missing").is_none());
+
+        registry.clear();
+        assert!(registry.resolve(&node.id).is_none());
+        assert_eq!(registry.intern(NodeKey::Database), registry.intern(NodeKey::Database));
+        assert_ne!(registry.intern(NodeKey::Database), node.id);
     }
 }

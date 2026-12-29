@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -32,6 +32,9 @@ use crate::workspace::{WorkspaceStore, WORKSPACE_FILE_NAME};
 
 const CONNECTIONS_FILE_VERSION: u32 = 1;
 const CONNECTIONS_FILE_NAME: &str = "connections.json";
+/// Upper bound for a user query/execution to wait behind a brief in-flight
+/// schema operation before surfacing `connectionBusy`.
+const SCHEMA_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ConnectionFile {
@@ -52,7 +55,9 @@ struct ActiveSession {
     info: ConnectionInfo,
     connection: ActiveConnection,
     busy_query: Mutex<Option<QueryId>>,
-    schema_in_flight: AtomicBool,
+    /// Serializes schema operations on this session and lets execution wait
+    /// briefly for an in-flight schema lookup instead of failing immediately.
+    schema_lock: Arc<tokio::sync::Mutex<()>>,
     node_registry: Mutex<NodeRegistry>,
     healthy: AtomicBool,
 }
@@ -63,7 +68,7 @@ impl ActiveSession {
             info,
             connection,
             busy_query: Mutex::new(None),
-            schema_in_flight: AtomicBool::new(false),
+            schema_lock: Arc::new(tokio::sync::Mutex::new(())),
             node_registry: Mutex::new(NodeRegistry::default()),
             healthy: AtomicBool::new(true),
         }
@@ -101,17 +106,6 @@ impl Drop for ActiveQueryGuard {
     }
 }
 
-/// Clears the schema-operation marker on every exit path.
-struct SchemaOpGuard {
-    session: Arc<ActiveSession>,
-}
-
-impl Drop for SchemaOpGuard {
-    fn drop(&mut self) {
-        self.session.schema_in_flight.store(false, Ordering::SeqCst);
-    }
-}
-
 /// Claims the connection's single in-flight execution slot for a batch update
 /// and clears it on every exit path.
 struct BusySlotGuard {
@@ -129,56 +123,101 @@ impl Drop for BusySlotGuard {
     }
 }
 
-fn acquire_busy_slot(
+fn connection_display_name(session: &ActiveSession) -> &str {
+    let name = session.info.name.trim();
+    if name.is_empty() {
+        &session.info.connection_id
+    } else {
+        name
+    }
+}
+
+fn connection_busy_error(session: &ActiveSession, detail: &str) -> AppError {
+    AppError::connection_busy(format!(
+        "Connection '{}' {detail}",
+        connection_display_name(session)
+    ))
+}
+
+fn connection_unhealthy_error(session: &ActiveSession, action: &str) -> AppError {
+    AppError::connection_failed(format!(
+        "Connection '{}' is in an unhealthy state; disconnect and reconnect before {action}.",
+        connection_display_name(session)
+    ))
+}
+
+fn ensure_no_user_query(session: &Arc<ActiveSession>) -> Result<(), AppError> {
+    let busy = lock(&session.busy_query, "connection query slot")?;
+    if busy.is_some() {
+        return Err(connection_busy_error(
+            session,
+            "already has an in-flight query.",
+        ));
+    }
+    Ok(())
+}
+
+async fn acquire_busy_slot(
     session: &Arc<ActiveSession>,
     slot_id: &str,
 ) -> Result<BusySlotGuard, AppError> {
     if !session.healthy.load(Ordering::SeqCst) {
-        return Err(AppError::connection_failed(
-            "Connection is in an unhealthy state; disconnect and reconnect before updating.",
-        ));
+        return Err(connection_unhealthy_error(session, "updating"));
     }
-    let mut busy = lock(&session.busy_query, "connection query slot")?;
-    if busy.is_some() {
-        return Err(AppError::connection_busy(
-            "Connection already has an in-flight query or update.",
-        ));
+    ensure_no_user_query(session)?;
+    let schema_guard = match tokio::time::timeout(
+        SCHEMA_WAIT_TIMEOUT,
+        Arc::clone(&session.schema_lock).lock_owned(),
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(_) => {
+            return Err(connection_busy_error(
+                session,
+                "is busy with a schema operation; try again.",
+            ))
+        }
+    };
+    {
+        let mut busy = lock(&session.busy_query, "connection query slot")?;
+        if busy.is_some() {
+            return Err(connection_busy_error(
+                session,
+                "already has an in-flight query or update.",
+            ));
+        }
+        *busy = Some(slot_id.to_owned());
     }
-    if session.schema_in_flight.load(Ordering::SeqCst) {
-        return Err(AppError::connection_busy(
-            "Connection already has an in-flight schema operation.",
-        ));
-    }
-    *busy = Some(slot_id.to_owned());
-    drop(busy);
+    drop(schema_guard);
     Ok(BusySlotGuard {
         session: Arc::clone(session),
         slot_id: slot_id.to_owned(),
     })
 }
 
-fn acquire_schema_op(session: &Arc<ActiveSession>) -> Result<SchemaOpGuard, AppError> {
+async fn acquire_schema_op(
+    session: &Arc<ActiveSession>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, AppError> {
     if !session.healthy.load(Ordering::SeqCst) {
-        return Err(AppError::connection_failed(
-            "Connection is in an unhealthy state; disconnect and reconnect before inspecting schema.",
-        ));
+        return Err(connection_unhealthy_error(session, "inspecting schema"));
     }
+    ensure_no_user_query(session)?;
 
-    let busy = lock(&session.busy_query, "connection query slot")?;
-    if busy.is_some() {
-        return Err(AppError::connection_busy(
-            "Connection already has an in-flight query.",
-        ));
+    let guard = Arc::clone(&session.schema_lock).lock_owned().await;
+    if !session.healthy.load(Ordering::SeqCst) {
+        return Err(connection_unhealthy_error(session, "inspecting schema"));
     }
-    if session.schema_in_flight.swap(true, Ordering::SeqCst) {
-        return Err(AppError::connection_busy(
-            "Connection already has an in-flight schema operation.",
-        ));
+    ensure_no_user_query(session)?;
+    Ok(guard)
+}
+
+fn validate_query_request(request: &QueryRequest) -> Result<u32, AppError> {
+    let row_cap = request.effective_row_cap()?;
+    if request.query_id.trim().is_empty() {
+        return Err(AppError::invalid_request("queryId must not be empty."));
     }
-    drop(busy);
-    Ok(SchemaOpGuard {
-        session: Arc::clone(session),
-    })
+    Ok(row_cap)
 }
 
 /// Owns persisted non-secret connection metadata and live database sessions.
@@ -643,9 +682,15 @@ impl ConnectionManager {
         {
             let mut connecting = lock(&self.connecting, "connecting connections")?;
             if !connecting.insert(key.clone()) {
+                let name = config.name().trim();
+                let display = if name.is_empty() {
+                    key.connection_id.as_str()
+                } else {
+                    name
+                };
                 return Err(AppError::connection_busy(format!(
-                    "Connection '{}' database '{}' is already being opened.",
-                    key.connection_id, key.database
+                    "Connection '{display}' database '{}' is already being opened.",
+                    key.database
                 )));
             }
         }
@@ -683,6 +728,7 @@ impl ConnectionManager {
             ConnectionConfig::Sqlite { .. } => Ok(vec!["main".to_owned()]),
             ConnectionConfig::Postgres { .. } => {
                 let session = self.session_for(connection_id, None).await?;
+                let _guard = acquire_schema_op(&session).await?;
                 match &session.connection {
                     ActiveConnection::Postgres(postgres) => {
                         crate::db::postgres::schema::list_databases(&postgres.client).await
@@ -708,7 +754,7 @@ impl ConnectionManager {
         database_name: Option<&str>,
     ) -> Result<Vec<SchemaNode>, AppError> {
         let session = self.session_for(connection_id, database_name).await?;
-        let _guard = acquire_schema_op(&session)?;
+        let _guard = acquire_schema_op(&session).await?;
         let children = match &session.connection {
             ActiveConnection::Postgres(postgres) => {
                 crate::db::postgres::schema::get_roots(&postgres.client).await?
@@ -758,7 +804,7 @@ impl ConnectionManager {
             ));
         }
 
-        let _guard = acquire_schema_op(&session)?;
+        let _guard = acquire_schema_op(&session).await?;
         let children = match &session.connection {
             ActiveConnection::Postgres(postgres) => {
                 crate::db::postgres::schema::get_children(&postgres.client, &key).await?
@@ -806,7 +852,7 @@ impl ConnectionManager {
             }
         }?;
 
-        let _guard = acquire_schema_op(&session)?;
+        let _guard = acquire_schema_op(&session).await?;
         match &session.connection {
             ActiveConnection::Postgres(postgres) => {
                 crate::db::postgres::schema::get_columns(&postgres.client, &relation).await
@@ -843,7 +889,7 @@ impl ConnectionManager {
             ));
         }
         let session = self.session_for(connection_id, database_name).await?;
-        let _guard = acquire_schema_op(&session)?;
+        let _guard = acquire_schema_op(&session).await?;
         match &session.connection {
             ActiveConnection::Postgres(postgres) => {
                 crate::db::postgres::schema::get_relation_info(
@@ -881,7 +927,7 @@ impl ConnectionManager {
             ));
         }
         let slot_id = format!("__batch_update__{}", Uuid::new_v4());
-        let _guard = acquire_busy_slot(&session, &slot_id)?;
+        let _guard = acquire_busy_slot(&session, &slot_id).await?;
         match &session.connection {
             ActiveConnection::Postgres(postgres) => {
                 crate::db::postgres::update::execute_batch_update(&postgres.client, &request).await
@@ -899,16 +945,49 @@ impl ConnectionManager {
     /// Validates and starts a query, claiming the session's single in-flight
     /// slot and registering its cancellation handle before spawning the driver.
     pub fn start_query(self: &Arc<Self>, request: QueryRequest) -> Result<RunningQuery, AppError> {
-        let row_cap = request.effective_row_cap()?;
-        if request.query_id.trim().is_empty() {
-            return Err(AppError::invalid_request("queryId must not be empty."));
-        }
+        let row_cap = validate_query_request(&request)?;
         let session = self.active_session_for(
             &request.connection_id,
             request.database_name.as_deref(),
         )?;
+        // Synchronous callers cannot await the async schema lock; if a schema
+        // operation is active they get connectionBusy. Async command paths use
+        // `start_query_async` and wait briefly for brief schema lookups.
+        let schema_guard = session.schema_lock.try_lock().map_err(|_| {
+            connection_busy_error(&session, "already has an in-flight schema operation.")
+        })?;
         let (cancel_requested, guard) = self.begin_query_slot(&session, &request.query_id)?;
+        drop(schema_guard);
+        Ok(self.spawn_query(request, session, row_cap, cancel_requested, guard))
+    }
 
+    /// Resolves/lazily opens the tab's database session, then starts the query.
+    /// Waits briefly (bounded) behind an in-flight schema operation on the same
+    /// session before claiming the single user-query slot.
+    pub async fn start_query_async(
+        self: &Arc<Self>,
+        request: QueryRequest,
+    ) -> Result<RunningQuery, AppError> {
+        let row_cap = validate_query_request(&request)?;
+        let session = self
+            .session_for(&request.connection_id, request.database_name.as_deref())
+            .await?;
+        let (cancel_requested, guard) = self
+            .begin_query_slot_after_schema_wait(&session, &request.query_id)
+            .await?;
+        Ok(self.spawn_query(request, session, row_cap, cancel_requested, guard))
+    }
+
+    /// Starts the driver task for a query whose slot and active-query registry
+    /// entry have already been claimed.
+    fn spawn_query(
+        self: &Arc<Self>,
+        request: QueryRequest,
+        session: Arc<ActiveSession>,
+        row_cap: u32,
+        cancel_requested: CancelFlag,
+        guard: ActiveQueryGuard,
+    ) -> RunningQuery {
         let query_id = request.query_id.clone();
         let connection_id = request.connection_id.clone();
         let sql = request.sql.clone();
@@ -1024,21 +1103,41 @@ impl ConnectionManager {
             }
         });
 
-        Ok(RunningQuery {
+        RunningQuery {
             query_id,
             receiver,
             driver,
-        })
+        }
     }
 
-    /// Resolves/lazily opens the tab's database session, then starts the query.
-    pub async fn start_query_async(
-        self: &Arc<Self>,
-        request: QueryRequest,
-    ) -> Result<RunningQuery, AppError> {
-        self.session_for(&request.connection_id, request.database_name.as_deref())
-            .await?;
-        self.start_query(request)
+    /// Waits (bounded by `SCHEMA_WAIT_TIMEOUT`) for an in-flight schema
+    /// operation on this session, then claims the single user-query slot.
+    async fn begin_query_slot_after_schema_wait(
+        &self,
+        session: &Arc<ActiveSession>,
+        query_id: &str,
+    ) -> Result<(CancelFlag, ActiveQueryGuard), AppError> {
+        if !session.healthy.load(Ordering::SeqCst) {
+            return Err(connection_unhealthy_error(session, "querying"));
+        }
+        ensure_no_user_query(session)?;
+        let schema_guard = match tokio::time::timeout(
+            SCHEMA_WAIT_TIMEOUT,
+            Arc::clone(&session.schema_lock).lock_owned(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(connection_busy_error(
+                    session,
+                    "is busy with a schema operation; try again.",
+                ))
+            }
+        };
+        let claimed = self.begin_query_slot(session, query_id);
+        drop(schema_guard);
+        claimed
     }
 
     /// Claims the session's single execution slot and active-query registry
@@ -1050,12 +1149,7 @@ impl ConnectionManager {
     ) -> Result<(CancelFlag, ActiveQueryGuard), AppError> {
         let connection_id = &session.info.connection_id;
         if !session.healthy.load(Ordering::SeqCst) {
-            return Err(AppError::new(
-                crate::error::ErrorCode::ConnectionFailed,
-                format!(
-                    "Connection '{connection_id}' is in an unhealthy state; disconnect and reconnect before querying."
-                ),
-            ));
+            return Err(connection_unhealthy_error(session, "querying"));
         }
 
         let cancel_requested: CancelFlag = Arc::new(AtomicBool::new(false));
@@ -1078,14 +1172,10 @@ impl ConnectionManager {
             }
             let mut busy = lock(&session.busy_query, "connection query slot")?;
             if busy.is_some() {
-                return Err(AppError::connection_busy(format!(
-                    "Connection '{connection_id}' already has an in-flight query."
-                )));
-            }
-            if session.schema_in_flight.load(Ordering::SeqCst) {
-                return Err(AppError::connection_busy(format!(
-                    "Connection '{connection_id}' already has an in-flight schema operation."
-                )));
+                return Err(connection_busy_error(
+                    session,
+                    "already has an in-flight query.",
+                ));
             }
             *busy = Some(query_id.to_owned());
             registry.insert(
@@ -1162,7 +1252,9 @@ impl ConnectionManager {
         let session = self
             .session_for(&connection_id, database_name.as_deref())
             .await?;
-        let (cancel_requested, guard) = self.begin_query_slot(&session, &query_id)?;
+        let (cancel_requested, guard) = self
+            .begin_query_slot_after_schema_wait(&session, &query_id)
+            .await?;
 
         let result = match &session.connection {
             ActiveConnection::Postgres(postgres) => {
@@ -1348,6 +1440,10 @@ impl ConnectionManager {
             }
         };
         if let Some(removed) = removed {
+            removed.healthy.store(false, Ordering::SeqCst);
+            if let Ok(mut registry) = removed.node_registry.lock() {
+                registry.clear();
+            }
             removed.connection.shutdown();
         }
     }
@@ -1430,6 +1526,10 @@ impl ConnectionManager {
 }
 
 fn close_session(session: Arc<ActiveSession>) {
+    session.healthy.store(false, Ordering::SeqCst);
+    if let Ok(mut registry) = session.node_registry.lock() {
+        registry.clear();
+    }
     match Arc::try_unwrap(session) {
         Ok(session) => session.connection.close(),
         Err(session) => session.connection.shutdown(),
@@ -2553,6 +2653,115 @@ mod tests {
             .await
             .expect("roots after busy");
         assert_eq!(roots_after.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_schema_operations_serialize_without_connection_busy() {
+        let (_temp, manager, id) = sqlite_schema_manager().await;
+
+        let (roots_a, roots_b, info_a, info_b) = tokio::join!(
+            manager.schema_get_roots(&id),
+            manager.schema_get_roots(&id),
+            manager.schema_get_relation_info(&id, None, "users".to_owned()),
+            manager.schema_get_relation_info(&id, None, "users".to_owned()),
+        );
+        assert_eq!(roots_a.expect("first roots").len(), 1);
+        assert_eq!(roots_b.expect("second roots").len(), 1);
+        assert_eq!(info_a.expect("first relation info").name, "users");
+        assert_eq!(info_b.expect("second relation info").name, "users");
+
+        // A schema lookup that arrives while another schema lookup holds the
+        // session lock waits for it rather than returning connectionBusy.
+        let session = {
+            let active = manager.active.lock().expect("active lock");
+            active
+                .get(&SessionKey {
+                    connection_id: id.clone(),
+                    database: "main".to_owned(),
+                })
+                .cloned()
+                .expect("sqlite session")
+        };
+        let held = Arc::clone(&session.schema_lock).lock_owned().await;
+        let manager_for_schema = Arc::clone(&manager);
+        let id_for_schema = id.clone();
+        let pending_schema = tokio::spawn(async move {
+            manager_for_schema
+                .schema_get_roots(&id_for_schema)
+                .await
+                .map(|nodes| nodes.len())
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!pending_schema.is_finished());
+        drop(held);
+        let count = pending_schema
+            .await
+            .expect("schema task join")
+            .expect("schema lookup after wait");
+        assert_eq!(count, 1);
+        let _ = manager.disconnect(&id);
+    }
+
+    #[tokio::test]
+    async fn query_waits_briefly_for_in_flight_schema_and_rejects_concurrent_queries() {
+        let (_temp, manager, id) = sqlite_schema_manager().await;
+        let session = {
+            let active = manager.active.lock().expect("active lock");
+            active
+                .get(&SessionKey {
+                    connection_id: id.clone(),
+                    database: "main".to_owned(),
+                })
+                .cloned()
+                .expect("sqlite session")
+        };
+
+        // Simulate a brief in-flight schema operation holding the session lock.
+        let schema_guard = Arc::clone(&session.schema_lock).lock_owned().await;
+        let long_request = request(
+            &id,
+            "WITH RECURSIVE cnt(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000000000) SELECT sum(x) FROM cnt",
+            None,
+        );
+        let query_id = long_request.query_id.clone();
+        let manager_task = Arc::clone(&manager);
+        let task = tokio::spawn(async move { manager_task.execute_query_collect(long_request).await });
+
+        // The query is queued behind the schema operation instead of failing busy.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+        assert!(!manager.is_query_active(&query_id).expect("registry"));
+
+        drop(schema_guard);
+        for _ in 0..1_000 {
+            if manager.is_query_active(&query_id).expect("registry") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(manager.is_query_active(&query_id).expect("registry"));
+
+        // A second user query still rejects immediately with connectionBusy,
+        // and the message identifies the connection by name rather than UUID.
+        let busy = manager
+            .start_query(request(&id, "SELECT 1", None))
+            .err()
+            .expect("second query must be rejected");
+        assert_eq!(busy.code, ErrorCode::ConnectionBusy);
+        assert!(busy.message.contains("Local test database"));
+        assert!(!busy.message.contains(&id));
+
+        assert!(manager.cancel_query(&query_id).await.expect("cancel"));
+        let events = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("query timeout")
+            .expect("query task join")
+            .expect("query result");
+        assert!(matches!(
+            events.last(),
+            Some(QueryEvent::Finished { stats, .. }) if stats.canceled
+        ));
+        let _ = manager.disconnect(&id);
     }
 
     fn collected_rows(events: &[QueryEvent]) -> Vec<Vec<crate::models::CellValue>> {

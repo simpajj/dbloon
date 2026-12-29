@@ -6,11 +6,13 @@ import { Modal } from "../common/Modal";
 import { Spinner } from "../common/Spinner";
 import { SchemaTree } from "../schema/SchemaTree";
 import { WorkbooksPanel } from "../workbooks/WorkbooksPanel";
+import { useDatabases } from "../../hooks/useDatabases";
 import { useQueryExecution } from "../../hooks/useQueryExecution";
 import { useConnectionsStore } from "../../stores/connections";
 import { useQueriesStore } from "../../stores/queries";
 import { useSchemaTreeStore } from "../../stores/schemaTree";
 import type { SchemaTreeNode } from "../../types/ui";
+import { configuredDatabaseName } from "../../utils/databaseSelection";
 import { quoteIdentifier } from "../../utils/sql";
 
 export function Sidebar() {
@@ -40,19 +42,32 @@ export function Sidebar() {
 
   const activeConfig = configs.find((config) => config.id === activeId) ?? null;
   const connected = !!session;
+  const selectedDatabaseByConnection = useSchemaTreeStore(
+    (state) => state.selectedDatabaseByConnection,
+  );
+  const selectDatabase = useSchemaTreeStore((state) => state.selectDatabase);
 
   const [sidebarView, setSidebarView] = useState<"schema" | "workbooks">("schema");
-  const activeTab = useQueriesStore((state) =>
-    state.tabs.find((tab) => tab.id === state.activeTabId),
-  );
-  const effectiveDatabase = (() => {
-    if (!activeConfig) return null;
-    if (activeConfig.driver === "sqlite") return "main";
-    if (activeTab?.connectionId === activeId && activeTab?.databaseName) {
-      return activeTab.databaseName;
-    }
-    return activeConfig.database;
-  })();
+  const configuredDatabase = configuredDatabaseName(activeConfig);
+  const selectedDatabase =
+    activeConfig?.driver === "postgres"
+      ? (activeId
+          ? selectedDatabaseByConnection[activeId]
+          : undefined) ?? configuredDatabase
+      : configuredDatabase;
+  const driver = activeConfig?.driver ?? "postgres";
+  const {
+    databases,
+    serverDatabases,
+    loading: databasesLoading,
+    error: databasesError,
+    reload: reloadDatabases,
+  } = useDatabases({
+    connectionId: activeId,
+    driver,
+    connected,
+    effectiveDatabase: selectedDatabase,
+  });
 
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
@@ -64,6 +79,52 @@ export function Sidebar() {
     setTestResult(null);
     setTestError(null);
   }, [activeId]);
+
+  useEffect(() => {
+    if (!activeId || !activeConfig || !connected) return;
+    const database = configuredDatabaseName(activeConfig);
+    if (!database) return;
+    if (selectedDatabaseByConnection[activeId]) return;
+    void selectDatabase(activeId, database);
+  }, [
+    activeId,
+    activeConfig,
+    connected,
+    selectedDatabaseByConnection,
+    selectDatabase,
+  ]);
+
+  const serverDatabaseSignature = serverDatabases.join("\u0000");
+  useEffect(() => {
+    if (
+      !activeId ||
+      !activeConfig ||
+      !connected ||
+      activeConfig.driver !== "postgres"
+    ) {
+      return;
+    }
+    if (databasesLoading || databasesError) return;
+    if (serverDatabases.length === 0 || !selectedDatabase) return;
+    if (serverDatabases.includes(selectedDatabase)) return;
+    const fallback = serverDatabases.includes(activeConfig.database)
+      ? activeConfig.database
+      : serverDatabases[0];
+    if (fallback && fallback !== selectedDatabase) {
+      void selectDatabase(activeId, fallback);
+    }
+    // serverDatabaseSignature tracks the list contents; serverDatabases is read
+    // from the same render.
+  }, [
+    activeId,
+    activeConfig,
+    connected,
+    databasesLoading,
+    databasesError,
+    serverDatabaseSignature,
+    selectedDatabase,
+    selectDatabase,
+  ]);
 
   const handleConnect = async () => {
     if (!activeId) return;
@@ -115,14 +176,29 @@ export function Sidebar() {
     }
   };
 
+  const handleSelectDatabase = (databaseName: string) => {
+    if (!activeId || !connected) return;
+    void selectDatabase(activeId, databaseName);
+  };
+
+  const handleRefreshSchema = () => {
+    if (!activeId || !connected) return;
+    reloadDatabases();
+    void useSchemaTreeStore
+      .getState()
+      .refresh(activeId, selectedDatabase);
+  };
+
   const handleOpenRelation = (node: SchemaTreeNode) => {
     if (!activeId || !connected) return;
     const schema = useSchemaTreeStore.getState();
-    const qualified = schema.getQualifiedName(activeId, node.id) ?? quoteIdentifier(node.name);
+    const qualified =
+      schema.getQualifiedName(activeId, node.id, selectedDatabase) ??
+      quoteIdentifier(node.name);
     const sql = `SELECT * FROM ${qualified} LIMIT 100;`;
     const tabId = useQueriesStore
       .getState()
-      .createTab(activeId, sql, { databaseName: effectiveDatabase });
+      .createTab(activeId, sql, { databaseName: selectedDatabase });
     void execute(tabId, sql);
   };
 
@@ -216,11 +292,11 @@ export function Sidebar() {
         {session ? (
           <div
             className="flex min-w-0 items-center gap-1.5 px-0.5 text-[10px] text-muted"
-            title={`${session.serverVersion} · ${session.database}`}
+            title={`${session.serverVersion} · ${selectedDatabase ?? session.database}`}
           >
             <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-success" />
             <span className="truncate">
-              {session.serverVersion} · {session.database}
+              {session.serverVersion} · {selectedDatabase ?? session.database}
               {session.readOnly ? " · read-only" : ""}
             </span>
           </div>
@@ -323,7 +399,13 @@ export function Sidebar() {
         <SchemaTree
           connectionId={activeId}
           connected={connected}
-          databaseName={effectiveDatabase}
+          databaseName={selectedDatabase}
+          driver={driver}
+          databases={databases}
+          databasesLoading={databasesLoading}
+          databasesError={databasesError}
+          onDatabaseChange={handleSelectDatabase}
+          onRefresh={handleRefreshSchema}
           onOpenRelation={handleOpenRelation}
         />
       ) : (

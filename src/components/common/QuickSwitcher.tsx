@@ -18,10 +18,13 @@ import { normalizeAppError } from "../../api/invoke";
 import { useQueryExecution } from "../../hooks/useQueryExecution";
 import { useConnectionsStore } from "../../stores/connections";
 import { useQueriesStore } from "../../stores/queries";
-import { useSchemaTreeStore } from "../../stores/schemaTree";
+import {
+  getConnectionSchemaTrees,
+  useSchemaTreeStore,
+} from "../../stores/schemaTree";
 import { useWorkbooksStore } from "../../stores/workbooks";
+import { selectedSidebarDatabase } from "../../utils/databaseSelection";
 import { openWorkbookQueryInTab } from "../../utils/workbookTabs";
-import type { SchemaTreeNode } from "../../types/ui";
 import {
   buildRelationSelectSql,
   collectLoadedRelations,
@@ -31,8 +34,6 @@ import {
 } from "../../utils/quickSwitcher";
 import { Icon, type IconName } from "./Icons";
 import { Spinner } from "./Spinner";
-
-const EMPTY_ROOTS: SchemaTreeNode[] = [];
 
 type QuickItem =
   | { kind: "relation"; key: string; relation: QuickRelation }
@@ -116,9 +117,7 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
   const activeConnectionId = useConnectionsStore((state) => state.activeConnectionId);
   const setActive = useConnectionsStore((state) => state.setActive);
   const connect = useConnectionsStore((state) => state.connect);
-  const tree = useSchemaTreeStore((state) =>
-    activeConnectionId ? state.trees[activeConnectionId] : undefined,
-  );
+  const schemaTrees = useSchemaTreeStore((state) => state.trees);
   const workbooks = useWorkbooksStore((state) => state.workbooks);
   const queriesByWorkbook = useWorkbooksStore(
     (state) => state.queriesByWorkbook,
@@ -170,9 +169,37 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
     };
   }, [query]);
 
-  const relations = useMemo(
-    () => collectLoadedRelations(tree?.roots ?? EMPTY_ROOTS),
-    [tree?.roots],
+  const connectionTrees = useMemo(
+    () =>
+      activeConnectionId
+        ? getConnectionSchemaTrees(schemaTrees, activeConnectionId)
+        : [],
+    [schemaTrees, activeConnectionId],
+  );
+
+  const relations = useMemo(() => {
+    const loadedTrees = connectionTrees.filter(
+      (entry) =>
+        entry.tree.rootsState === "loaded" || entry.tree.roots.length > 0,
+    );
+    const includeDatabase =
+      loadedTrees.filter((entry) => entry.tree.rootsState === "loaded").length >
+      1;
+    return loadedTrees.flatMap((entry) =>
+      collectLoadedRelations(entry.tree.roots, {
+        databaseName: entry.databaseName,
+        includeDatabase,
+      }),
+    );
+  }, [connectionTrees]);
+
+  const hasLoadedSchema = useMemo(
+    () =>
+      connectionTrees.some(
+        (entry) =>
+          entry.tree.rootsState === "loaded" || entry.tree.roots.length > 0,
+      ),
+    [connectionTrees],
   );
 
   const filteredRelations = useMemo(
@@ -183,6 +210,8 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
             query,
             relation.name,
             relation.qualifiedName,
+            relation.displayName,
+            relation.databaseName,
             relation.detail,
             relation.kind,
           ),
@@ -259,7 +288,7 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
       items: relationItems,
       empty: !activeConnectionId
         ? "No active connection"
-        : tree
+        : hasLoadedSchema
           ? query.trim()
             ? "No matching tables or views"
             : "No loaded tables or views"
@@ -368,15 +397,9 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
         return;
       }
       const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
-      const activeConfig = configs.find((config) => config.id === activeConnectionId);
       const databaseName =
-        active &&
-        active.connectionId === activeConnectionId &&
-        active.databaseName
-          ? active.databaseName
-          : activeConfig?.driver === "sqlite"
-            ? "main"
-            : (activeConfig?.database ?? null);
+        item.relation.databaseName ??
+        selectedSidebarDatabase(activeConnectionId);
       if (pasteIntoActive) {
         if (active && !active.running) {
           queries.updateSql(
@@ -577,7 +600,7 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
                           <Icon name={relationIcon(item.relation.kind)} size={12} />
                         </span>
                         <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg">
-                          {item.relation.qualifiedName}
+                          {item.relation.displayName ?? item.relation.qualifiedName}
                         </span>
                         {item.relation.detail ? (
                           <span className="hidden max-w-[150px] truncate text-[10px] text-faint sm:inline">

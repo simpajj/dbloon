@@ -75,6 +75,35 @@ describe("quick switcher helpers", () => {
     ]);
   });
 
+  it("labels loaded relations with their database when inspecting multiple databases", () => {
+    const roots: SchemaTreeNode[] = [
+      node("schema", "schema", "public", [
+        node("folder", "folder", "Tables", [
+          node("invoices", "table", "invoices"),
+        ]),
+      ]),
+    ];
+
+    const labeled = collectLoadedRelations(roots, {
+      databaseName: "billing",
+      includeDatabase: true,
+    });
+    expect(labeled[0]).toMatchObject({
+      qualifiedName: '"public"."invoices"',
+      displayName: '"billing"."public"."invoices"',
+      databaseName: "billing",
+    });
+    expect(
+      matchesQuickQuery("billing.public.invoices", labeled[0].displayName, "table"),
+    ).toBe(true);
+
+    const unlabeled = collectLoadedRelations(roots, {
+      databaseName: "billing",
+      includeDatabase: false,
+    });
+    expect(unlabeled[0].displayName).toBe('"public"."invoices"');
+  });
+
   it("matches tokens case-insensitively across fields", () => {
     expect(matchesQuickQuery("", "anything")).toBe(true);
     expect(matchesQuickQuery("USER", "users", "main")).toBe(true);

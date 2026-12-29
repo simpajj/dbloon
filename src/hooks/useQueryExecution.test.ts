@@ -4,6 +4,7 @@ import type {
   ConnectionInfo,
   QueryEvent,
   QueryRequest,
+  SchemaNode,
 } from "../bindings";
 
 type ChannelLike = { onmessage?: (event: unknown) => void };
@@ -25,7 +26,8 @@ vi.mock("@tauri-apps/api/core", () => {
 
 import { useConnectionsStore } from "../stores/connections";
 import { useQueriesStore } from "../stores/queries";
-import { runQueryExplain } from "./useQueryExecution";
+import { useSchemaTreeStore } from "../stores/schemaTree";
+import { runQueryExecute, runQueryExplain } from "./useQueryExecution";
 
 const postgresConfig: ConnectionConfig = {
   driver: "postgres",
@@ -147,5 +149,79 @@ describe("runQueryExplain", () => {
     expect(tab?.explain?.analyzed).toBe(true);
     expect(tab?.explain?.roots[0].nodeType).toBe("Seq Scan");
     expect(tab?.explain?.roots[0].relationName).toBe("users");
+  });
+});
+
+describe("runQueryExecute schema coordination", () => {
+  beforeEach(() => {
+    mocks.invoke.mockReset();
+    mocks.lastChannel = null;
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
+    useSchemaTreeStore.setState({ trees: {}, selectedDatabaseByConnection: {} });
+    useConnectionsStore.setState({
+      configs: [postgresConfig],
+      activeConnectionId: "conn-1",
+      sessions: { "conn-1": postgresSession },
+      dialog: null,
+    });
+  });
+
+  it("waits for an in-flight schema lookup on the target database before query_execute", async () => {
+    const tabId = useQueriesStore.getState().createTab("conn-1", "SELECT * FROM users", {
+      databaseName: "test",
+    });
+    let releaseRoots!: (nodes: SchemaNode[]) => void;
+
+    mocks.invoke.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        if (command === "schema_get_roots") {
+          return new Promise<SchemaNode[]>((resolve) => {
+            releaseRoots = resolve;
+          });
+        }
+        if (command === "query_execute") {
+          const request = (args as { request: QueryRequest }).request;
+          setTimeout(() => {
+            const handler = mocks.lastChannel?.onmessage;
+            handler?.({
+              type: "started",
+              queryId: request.queryId,
+              columns: [],
+            } satisfies QueryEvent);
+            handler?.({
+              type: "finished",
+              queryId: request.queryId,
+              stats: {
+                queryId: request.queryId,
+                rowsReturned: 0,
+                rowsAffected: null,
+                durationMs: 1,
+                canceled: false,
+                truncated: false,
+                rowCap: 10_000,
+              },
+            } satisfies QueryEvent);
+          }, 0);
+          return undefined;
+        }
+        return undefined;
+      },
+    );
+
+    const loadingRoots = useSchemaTreeStore
+      .getState()
+      .loadRoots("conn-1", "test");
+    const run = runQueryExecute(tabId, "SELECT * FROM users");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(
+      mocks.invoke.mock.calls.some(([command]) => command === "query_execute"),
+    ).toBe(false);
+
+    releaseRoots([]);
+    await loadingRoots;
+    await run;
+    expect(
+      mocks.invoke.mock.calls.some(([command]) => command === "query_execute"),
+    ).toBe(true);
   });
 });

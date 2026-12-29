@@ -10,6 +10,8 @@ export function useDatabases(params: {
   effectiveDatabase: string | null;
 }): {
   databases: string[];
+  /** Databases returned by the backend, without the synthetic current option. */
+  serverDatabases: string[];
   loading: boolean;
   error: AppError | null;
   reload: () => void;
@@ -66,5 +68,11 @@ export function useDatabases(params: {
 
   const reload = useCallback(() => setReloadKey((key) => key + 1), []);
 
-  return { databases: withEffective, loading, error, reload };
+  return {
+    databases: withEffective,
+    serverDatabases: databases,
+    loading,
+    error,
+    reload,
+  };
 }

@@ -10,6 +10,8 @@ import { createAppError, normalizeAppError } from "../api/invoke";
 import { queryCancel, queryExecute } from "../api/query";
 import { useConnectionsStore } from "../stores/connections";
 import { useQueriesStore } from "../stores/queries";
+import { waitForSchemaOperations } from "../stores/schemaTree";
+import { configuredDatabaseName } from "../utils/databaseSelection";
 import { buildExplainSql, parseExplainResult } from "../utils/explain";
 
 export async function runQueryExecute(tabId: string, sql: string): Promise<void> {
@@ -51,6 +53,13 @@ export async function runQueryExecute(tabId: string, sql: string): Promise<void>
 
   const started = useQueriesStore.getState().beginQuery(tabId, trimmed);
   if (!started) return;
+
+  const waitConfig = useConnectionsStore
+    .getState()
+    .configs.find((item) => item.id === connectionId);
+  const waitDatabase =
+    started.request.databaseName ?? configuredDatabaseName(waitConfig);
+  await waitForSchemaOperations(connectionId, waitDatabase);
 
   let terminalReceived = false;
 
@@ -124,6 +133,10 @@ export async function runQueryExplain(tabId: string, sql: string): Promise<void>
   const explainSql = buildExplainSql(driver, trimmed, analyze);
   const started = useQueriesStore.getState().beginExplain(tabId, explainSql);
   if (!started) return;
+
+  const waitDatabase =
+    started.request.databaseName ?? configuredDatabaseName(config);
+  await waitForSchemaOperations(connectionId, waitDatabase);
 
   const collected: {
     terminalReceived: boolean;

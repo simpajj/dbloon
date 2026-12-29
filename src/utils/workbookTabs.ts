@@ -1,15 +1,7 @@
 import type { Workbook, WorkbookQuery } from "../bindings";
 import { useConnectionsStore } from "../stores/connections";
 import { useQueriesStore } from "../stores/queries";
-
-function defaultDatabaseForConnection(connectionId: string | null): string | null {
-  if (!connectionId) return null;
-  const config = useConnectionsStore
-    .getState()
-    .configs.find((item) => item.id === connectionId);
-  if (!config) return null;
-  return config.driver === "sqlite" ? "main" : config.database;
-}
+import { selectedSidebarDatabase } from "./databaseSelection";
 
 /**
  * Focuses an already-open tab linked to the workbook query, or opens a new
@@ -36,8 +28,8 @@ export function openWorkbookQueryInTab(
     activeTab?.connectionId ?? connections.activeConnectionId;
   const databaseName =
     activeTab && connectionId && activeTab.connectionId === connectionId
-      ? (activeTab.databaseName ?? defaultDatabaseForConnection(connectionId))
-      : defaultDatabaseForConnection(connectionId);
+      ? (activeTab.databaseName ?? selectedSidebarDatabase(connectionId))
+      : selectedSidebarDatabase(connectionId);
   return queries.createTab(connectionId, query.sql, {
     databaseName,
     customTitle: query.title,

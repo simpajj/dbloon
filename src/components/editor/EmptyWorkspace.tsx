@@ -2,22 +2,14 @@ import { Icon } from "../common/Icons";
 import { useConnectionsStore } from "../../stores/connections";
 import { useQueriesStore } from "../../stores/queries";
 import { QUICK_SWITCHER_REQUEST_EVENT } from "../../utils/appActions";
-
-function defaultDatabaseForConnection(connectionId: string | null): string | null {
-  if (!connectionId) return null;
-  const config = useConnectionsStore
-    .getState()
-    .configs.find((item) => item.id === connectionId);
-  if (!config) return null;
-  return config.driver === "sqlite" ? "main" : config.database;
-}
+import { selectedSidebarDatabase } from "../../utils/databaseSelection";
 
 export function EmptyWorkspace() {
   const handleNewQuery = () => {
-    const connections = useConnectionsStore.getState();
-    const connectionId = connections.activeConnectionId;
+    const connectionId =
+      useConnectionsStore.getState().activeConnectionId ?? null;
     useQueriesStore.getState().createTab(connectionId, "", {
-      databaseName: defaultDatabaseForConnection(connectionId),
+      databaseName: selectedSidebarDatabase(connectionId),
     });
   };
 

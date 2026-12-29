@@ -7,6 +7,13 @@ export type QuickRelation = {
   kind: "table" | "view" | "materializedView";
   qualifiedName: string;
   detail: string | null;
+  databaseName?: string | null;
+  displayName?: string;
+};
+
+export type CollectLoadedRelationsOptions = {
+  databaseName?: string | null;
+  includeDatabase?: boolean;
 };
 
 const RELATION_KINDS: ReadonlySet<SchemaTreeNode["kind"]> = new Set([
@@ -15,8 +22,13 @@ const RELATION_KINDS: ReadonlySet<SchemaTreeNode["kind"]> = new Set([
   "materializedView",
 ]);
 
-export function collectLoadedRelations(roots: SchemaTreeNode[]): QuickRelation[] {
+export function collectLoadedRelations(
+  roots: SchemaTreeNode[],
+  options?: CollectLoadedRelationsOptions,
+): QuickRelation[] {
   const relations: QuickRelation[] = [];
+  const includeMeta = options !== undefined;
+  const databaseName = options?.databaseName ?? null;
   const walk = (nodes: SchemaTreeNode[], ancestors: SchemaTreeNode[]): void => {
     for (const node of nodes) {
       if (RELATION_KINDS.has(node.kind)) {
@@ -26,13 +38,21 @@ export function collectLoadedRelations(roots: SchemaTreeNode[]): QuickRelation[]
         const qualifiedName = qualifier
           ? `${quoteIdentifier(qualifier.name)}.${quoteIdentifier(node.name)}`
           : quoteIdentifier(node.name);
-        relations.push({
+        const relation: QuickRelation = {
           nodeId: node.id,
           name: node.name,
           kind: node.kind as QuickRelation["kind"],
           qualifiedName,
           detail: node.detail,
-        });
+        };
+        if (includeMeta) {
+          relation.databaseName = databaseName;
+          relation.displayName =
+            options?.includeDatabase && databaseName
+              ? `${quoteIdentifier(databaseName)}.${qualifiedName}`
+              : qualifiedName;
+        }
+        relations.push(relation);
       }
       if (node.children && node.children.length > 0) {
         walk(node.children, [...ancestors, node]);

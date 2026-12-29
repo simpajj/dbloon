@@ -12,6 +12,7 @@ import { useConnectionsStore } from "../../stores/connections";
 import { useDatabases } from "../../hooks/useDatabases";
 import {
   buildAutocompleteSchema,
+  getSchemaTree,
   useSchemaTreeStore,
   type AutocompleteSchema,
 } from "../../stores/schemaTree";
@@ -153,8 +154,17 @@ export function SqlEditor({
     workbookLinked &&
     (tab.workbookSavedSql === null || tab.workbookSavedSql !== tab.sql);
   const schemaTree = useSchemaTreeStore((state) =>
-    connectionId ? state.trees[connectionId] : undefined,
+    connectionId
+      ? getSchemaTree(state, connectionId, effectiveDatabase)
+      : undefined,
   );
+  const loadRoots = useSchemaTreeStore((state) => state.loadRoots);
+  useEffect(() => {
+    if (!connectionId || !connected || !effectiveDatabase) return;
+    if (!schemaTree || schemaTree.rootsState === "idle") {
+      void loadRoots(connectionId, effectiveDatabase);
+    }
+  }, [connectionId, connected, effectiveDatabase, schemaTree, loadRoots]);
   const autocompleteSchema = useMemo(() => buildAutocompleteSchema(schemaTree), [schemaTree]);
   const languageExtension = useMemo(
     () => buildLanguageExtension(driver, autocompleteSchema),

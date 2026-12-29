@@ -11,6 +11,7 @@ import {
   tabConnectionBadge,
   tabDisplayTitle,
 } from "../../utils/tabs";
+import { selectedSidebarDatabase } from "../../utils/databaseSelection";
 import { saveLinkedWorkbookTab } from "../../utils/workbookSave";
 
 export function QueryWorkspace() {
@@ -75,12 +76,10 @@ export function QueryWorkspace() {
   }, [renamingTabId, tabs]);
 
   const handleNewTab = () => {
-    const connections = useConnectionsStore.getState();
-    const connectionId = connections.activeConnectionId;
-    const config = connections.configs.find((item) => item.id === connectionId);
-    const databaseName =
-      config?.driver === "sqlite" ? "main" : (config?.database ?? null);
-    createTab(connectionId ?? null, "", { databaseName });
+    const connectionId =
+      useConnectionsStore.getState().activeConnectionId ?? null;
+    const databaseName = selectedSidebarDatabase(connectionId);
+    createTab(connectionId, "", { databaseName });
   };
 
   const handleCloseTab = (tabId: string) => {

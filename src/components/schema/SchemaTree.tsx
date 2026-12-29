@@ -1,9 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import type { AppError, ConnectionId, SchemaNodeKind } from "../../bindings";
+import type {
+  AppError,
+  ConnectionId,
+  DbDriver,
+  SchemaNodeKind,
+} from "../../bindings";
 import { Icon, type IconName } from "../common/Icons";
 import { Spinner } from "../common/Spinner";
 import {
   filterSchemaNodes,
+  getSchemaTree,
   resolveNodeQualifiedParts,
   useSchemaTreeStore,
 } from "../../stores/schemaTree";
@@ -235,14 +241,28 @@ export function SchemaTree({
   connectionId,
   connected,
   databaseName = null,
+  driver = "postgres",
+  databases = [],
+  databasesLoading = false,
+  databasesError = null,
+  onDatabaseChange,
+  onRefresh,
   onOpenRelation,
 }: {
   connectionId: ConnectionId;
   connected: boolean;
   databaseName?: string | null;
+  driver?: DbDriver;
+  databases?: string[];
+  databasesLoading?: boolean;
+  databasesError?: AppError | null;
+  onDatabaseChange?: (databaseName: string) => void;
+  onRefresh?: () => void;
   onOpenRelation: (node: SchemaTreeNode) => void;
 }) {
-  const tree = useSchemaTreeStore((state) => state.trees[connectionId]);
+  const tree = useSchemaTreeStore((state) =>
+    getSchemaTree(state, connectionId, databaseName),
+  );
   const loadRoots = useSchemaTreeStore((state) => state.loadRoots);
   const refresh = useSchemaTreeStore((state) => state.refresh);
   const toggleNode = useSchemaTreeStore((state) => state.toggleNode);
@@ -304,6 +324,11 @@ export function SchemaTree({
   };
 
   useEffect(() => {
+    setContextMenu(null);
+    setExportTarget(null);
+  }, [connectionId, databaseName]);
+
+  useEffect(() => {
     if (!connected) return;
     if (
       !tree ||
@@ -330,9 +355,72 @@ export function SchemaTree({
   }
 
   const rootsState = tree?.rootsState ?? "idle";
+  const databaseOptions =
+    databaseName && !databases.includes(databaseName)
+      ? [databaseName, ...databases]
+      : databases;
+  const refreshAll = () => {
+    if (onRefresh) {
+      onRefresh();
+      return;
+    }
+    void refresh(connectionId, databaseName);
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-center gap-1 px-2 pt-1.5 pb-1">
+        <span className="shrink-0 text-faint" aria-hidden>
+          <Icon name="database" size={11} />
+        </span>
+        <select
+          aria-label="Database"
+          title={driver === "sqlite" ? "SQLite database" : "Database inspected in the Schema sidebar"}
+          className="input h-[22px] min-w-0 flex-1 py-0 font-mono text-[11px]"
+          value={driver === "sqlite" ? "main" : (databaseName ?? "")}
+          disabled={
+            driver === "sqlite" ||
+            (driver === "postgres" &&
+              databasesLoading &&
+              databases.length === 0)
+          }
+          onChange={(event) => {
+            const next = event.target.value;
+            if (next && next !== databaseName) onDatabaseChange?.(next);
+          }}
+        >
+          {driver === "sqlite" ? (
+            <option value="main">main</option>
+          ) : (
+            <>
+              {databaseName === null ? <option value="">Default</option> : null}
+              {databaseOptions.map((database) => (
+                <option key={database} value={database}>
+                  {database}
+                </option>
+              ))}
+            </>
+          )}
+        </select>
+        {driver === "postgres" && databasesLoading ? <Spinner /> : null}
+      </div>
+      {databasesError ? (
+        <div
+          className="mx-2 mb-1 flex items-center gap-1 rounded-[4px] border border-danger/40 bg-danger/10 px-1.5 py-1 text-[10px] text-danger"
+          title={databasesError.message}
+        >
+          <span className="min-w-0 flex-1 truncate">
+            Databases unavailable: {databasesError.message}
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost h-[17px] px-1.5 text-[10px]"
+            onClick={refreshAll}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
       <div className="flex items-center gap-1 px-2 pb-1.5">
         <div className="relative min-w-0 flex-1">
           <span className="pointer-events-none absolute left-1.5 top-1/2 -translate-y-1/2 text-faint">
@@ -341,7 +429,9 @@ export function SchemaTree({
           <input
             className="input h-[22px] pl-6 text-[11px]"
             value={search}
-            onChange={(event) => setSearch(connectionId, event.target.value)}
+            onChange={(event) =>
+              setSearch(connectionId, event.target.value, databaseName)
+            }
             placeholder="Filter schema…"
             spellCheck={false}
           />
@@ -349,8 +439,12 @@ export function SchemaTree({
         <button
           type="button"
           className="btn btn-ghost btn-icon"
-          title="Refresh schema"
-          onClick={() => void refresh(connectionId, databaseName)}
+          title={
+            driver === "postgres"
+              ? "Refresh databases and schema"
+              : "Refresh schema"
+          }
+          onClick={refreshAll}
         >
           <Icon name="refresh" />
         </button>
@@ -371,7 +465,7 @@ export function SchemaTree({
             <button
               type="button"
               className="btn mt-1.5 h-[19px] text-[10px]"
-              onClick={() => void refresh(connectionId, databaseName)}
+              onClick={refreshAll}
             >
               Retry
             </button>

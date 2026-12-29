@@ -17,6 +17,7 @@ import {
   TOGGLE_SIDEBAR_EVENT,
   type AppAction,
 } from "./utils/appActions";
+import { selectedSidebarDatabase } from "./utils/databaseSelection";
 import { EXPLAIN_REQUEST_EVENT } from "./utils/explain";
 import { saveLinkedWorkbookTab } from "./utils/workbookSave";
 
@@ -43,10 +44,14 @@ export function App() {
       const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
 
       switch (action) {
-        case "new-tab":
+        case "new-tab": {
           if (dialogOpen) return;
-          queries.createTab(connections.activeConnectionId ?? null);
+          const connectionId = connections.activeConnectionId ?? null;
+          queries.createTab(connectionId, "", {
+            databaseName: selectedSidebarDatabase(connectionId),
+          });
           return;
+        }
         case "close-tab":
           if (dialogOpen || !active) return;
           if (active.running) {
