@@ -1,0 +1,63 @@
+import { useEffect } from "react";
+import { ConnectionDialogHost } from "./components/connections/ConnectionDialog";
+import { AppShell } from "./components/layout/AppShell";
+import { useQueryExecution } from "./hooks/useQueryExecution";
+import { useConnectionsStore } from "./stores/connections";
+import { useQueriesStore } from "./stores/queries";
+
+export function App() {
+  const activeConnectionId = useConnectionsStore((state) => state.activeConnectionId);
+  const { cancel } = useQueryExecution();
+
+  useEffect(() => {
+    void useConnectionsStore.getState().load();
+  }, []);
+
+  useEffect(() => {
+    useQueriesStore.getState().syncConnection(activeConnectionId);
+  }, [activeConnectionId]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const mod = event.metaKey || event.ctrlKey;
+      if (!mod || event.altKey || event.shiftKey) return;
+      const key = event.key.toLowerCase();
+
+      if (key === "t") {
+        if (useConnectionsStore.getState().dialog) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const connectionId = useConnectionsStore.getState().activeConnectionId;
+        useQueriesStore.getState().createTab(connectionId ?? null);
+      } else if (key === "w") {
+        if (useConnectionsStore.getState().dialog) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const queries = useQueriesStore.getState();
+        const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
+        if (!active) return;
+        if (active.running) {
+          void cancel(active.id);
+        }
+        queries.closeTab(active.id);
+      } else if (key === ".") {
+        event.preventDefault();
+        event.stopPropagation();
+        const queries = useQueriesStore.getState();
+        const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
+        if (active?.running) {
+          void cancel(active.id);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [cancel]);
+
+  return (
+    <>
+      <AppShell />
+      <ConnectionDialogHost />
+    </>
+  );
+}

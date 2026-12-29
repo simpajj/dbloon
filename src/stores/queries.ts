@@ -1,0 +1,233 @@
+import { create } from "zustand";
+import type {
+  AppError,
+  ConnectionId,
+  QueryEvent,
+  QueryRequest,
+} from "../bindings";
+import type { QueryTab } from "../types/ui";
+import { generateUuidV4 } from "../utils/uuid";
+
+let tabSequence = 0;
+let titleSequence = 0;
+
+function createTabData(connectionId: ConnectionId | null, sql = ""): QueryTab {
+  tabSequence += 1;
+  titleSequence += 1;
+  return {
+    id: `tab-${tabSequence}`,
+    title: `Query ${titleSequence}`,
+    connectionId,
+    sql,
+    queryId: null,
+    running: false,
+    canceling: false,
+    columns: [],
+    batches: [],
+    rowCount: 0,
+    stats: null,
+    error: null,
+    lastExecutedSql: null,
+  };
+}
+
+export type QueryExecutionStart = {
+  queryId: string;
+  request: QueryRequest;
+};
+
+export type QueriesState = {
+  tabs: QueryTab[];
+  activeTabId: string;
+
+  createTab: (connectionId: ConnectionId | null, sql?: string) => string;
+  closeTab: (tabId: string) => string;
+  setActiveTab: (tabId: string) => void;
+  updateSql: (tabId: string, sql: string) => void;
+  setTabConnection: (tabId: string, connectionId: ConnectionId | null) => void;
+  syncConnection: (connectionId: ConnectionId | null) => void;
+  clearTabError: (tabId: string) => void;
+  setTabError: (tabId: string, error: AppError) => void;
+
+  beginQuery: (tabId: string, sql: string) => QueryExecutionStart | null;
+  applyEvent: (tabId: string, event: QueryEvent) => void;
+  failQueryStart: (tabId: string, queryId: string, error: AppError) => void;
+  setCanceling: (tabId: string, canceling: boolean) => void;
+};
+
+const initialTab = createTabData(null);
+
+function mapTab(tabs: QueryTab[], tabId: string, updater: (tab: QueryTab) => QueryTab): QueryTab[] {
+  let changed = false;
+  const next = tabs.map((tab) => {
+    if (tab.id !== tabId) return tab;
+    const updated = updater(tab);
+    if (updated !== tab) changed = true;
+    return updated;
+  });
+  return changed ? next : tabs;
+}
+
+export const useQueriesStore = create<QueriesState>((set, get) => ({
+  tabs: [initialTab],
+  activeTabId: initialTab.id,
+
+  createTab: (connectionId, sql = "") => {
+    const tab = createTabData(connectionId, sql);
+    set((state) => ({
+      tabs: [...state.tabs, tab],
+      activeTabId: tab.id,
+    }));
+    return tab.id;
+  },
+
+  closeTab: (tabId) => {
+    const state = get();
+    const index = state.tabs.findIndex((tab) => tab.id === tabId);
+    if (index === -1) return state.activeTabId;
+    const closed = state.tabs[index];
+    const remaining = state.tabs.filter((tab) => tab.id !== tabId);
+    if (remaining.length === 0) {
+      const fresh = createTabData(closed.connectionId);
+      set({ tabs: [fresh], activeTabId: fresh.id });
+      return fresh.id;
+    }
+    let activeTabId = state.activeTabId;
+    if (state.activeTabId === tabId) {
+      const neighbor = remaining[Math.min(index, remaining.length - 1)];
+      activeTabId = neighbor.id;
+    }
+    set({ tabs: remaining, activeTabId });
+    return activeTabId;
+  },
+
+  setActiveTab: (tabId) => {
+    if (!get().tabs.some((tab) => tab.id === tabId)) return;
+    set({ activeTabId: tabId });
+  },
+
+  updateSql: (tabId, sql) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => (tab.sql === sql ? tab : { ...tab, sql })),
+    }));
+  },
+
+  setTabConnection: (tabId, connectionId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.connectionId === connectionId ? tab : { ...tab, connectionId },
+      ),
+    }));
+  },
+
+  syncConnection: (connectionId) => {
+    set((state) => {
+      let changed = false;
+      const tabs = state.tabs.map((tab) => {
+        if (tab.running || tab.connectionId === connectionId) return tab;
+        changed = true;
+        return { ...tab, connectionId };
+      });
+      return changed ? { tabs } : {};
+    });
+  },
+
+  clearTabError: (tabId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.error === null ? tab : { ...tab, error: null },
+      ),
+    }));
+  },
+
+  setTabError: (tabId, error) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => ({
+        ...tab,
+        error,
+        running: false,
+        canceling: false,
+      })),
+    }));
+  },
+
+  beginQuery: (tabId, sql) => {
+    const state = get();
+    const tab = state.tabs.find((item) => item.id === tabId);
+    if (!tab || tab.running || tab.connectionId === null) return null;
+    const queryId = generateUuidV4();
+    const request: QueryRequest = {
+      queryId,
+      connectionId: tab.connectionId,
+      sql,
+      rowCap: null,
+    };
+    set((current) => ({
+      tabs: mapTab(current.tabs, tabId, (item) => ({
+        ...item,
+        queryId,
+        running: true,
+        canceling: false,
+        columns: [],
+        batches: [],
+        rowCount: 0,
+        stats: null,
+        error: null,
+        lastExecutedSql: sql,
+      })),
+    }));
+    return { queryId, request };
+  },
+
+  applyEvent: (tabId, event) => {
+    const eventQueryId =
+      event.type === "batch" ? event.batch.queryId : event.queryId;
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (!tab.running || tab.queryId !== eventQueryId) return tab;
+        switch (event.type) {
+          case "started":
+            return { ...tab, columns: event.columns };
+          case "batch":
+            return {
+              ...tab,
+              batches: [...tab.batches, event.batch],
+              rowCount: tab.rowCount + event.batch.rows.length,
+            };
+          case "finished":
+            return {
+              ...tab,
+              running: false,
+              canceling: false,
+              stats: event.stats,
+              rowCount: event.stats.rowsReturned,
+            };
+          case "failed":
+            return {
+              ...tab,
+              running: false,
+              canceling: false,
+              error: event.error,
+            };
+        }
+      }),
+    }));
+  },
+
+  failQueryStart: (tabId, queryId, error) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (tab.queryId !== queryId) return tab;
+        return { ...tab, running: false, canceling: false, error };
+      }),
+    }));
+  },
+
+  setCanceling: (tabId, canceling) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.canceling === canceling ? tab : { ...tab, canceling },
+      ),
+    }));
+  },
+}));
