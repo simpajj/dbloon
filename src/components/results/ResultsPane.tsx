@@ -81,6 +81,7 @@ export function ResultsPane() {
       return {
         id: active.id,
         connectionId: active.connectionId,
+        databaseName: active.databaseName,
         queryId: active.queryId,
         running: active.running,
         canceling: active.canceling,
@@ -110,6 +111,7 @@ export function ResultsPane() {
 
   const editability = useTabEditability({
     connectionId: tab?.connectionId ?? null,
+    databaseName: tab?.databaseName ?? null,
     sql: tab?.lastExecutedSql ?? null,
     columns: tab?.columns ?? NO_COLUMNS,
     running: tab?.running ?? false,
@@ -242,6 +244,7 @@ export function ResultsPane() {
         <CommitReviewModal
           tabId={tab.id}
           connectionId={tab.connectionId}
+          databaseName={tab.databaseName}
           target={editability.target}
           edits={tab.edits}
           rows={baseRows}

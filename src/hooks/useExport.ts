@@ -27,6 +27,7 @@ export async function runQueryExport(
 
   const queryId = generateUuidV4();
   const connectionId = tab.connectionId;
+  const databaseName = tab.databaseName;
   const sql = tab.lastExecutedSql;
   useQueriesStore.getState().beginExport(tabId, {
     queryId,
@@ -37,6 +38,7 @@ export async function runQueryExport(
   try {
     const result = await queryExport({
       connectionId,
+      databaseName,
       sql,
       format,
       destinationPath,

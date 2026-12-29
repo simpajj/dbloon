@@ -13,6 +13,7 @@ pub mod models;
 pub mod state;
 pub mod util;
 mod window_state;
+pub mod workspace;
 
 use std::sync::Arc;
 
@@ -67,6 +68,7 @@ pub fn run() {
             commands::connection::test_connection,
             commands::connection::connect,
             commands::connection::disconnect,
+            commands::connection::list_databases,
             commands::query::query_execute,
             commands::query::query_cancel,
             commands::export::query_export,
@@ -78,6 +80,17 @@ pub fn run() {
             commands::schema::schema_get_columns,
             commands::schema::schema_get_relation_info,
             commands::update::execute_batch_update,
+            commands::workspace::workspace_load_tabs,
+            commands::workspace::workspace_save_tabs,
+            commands::workspace::workbook_list,
+            commands::workspace::workbook_list_queries,
+            commands::workspace::workbook_create,
+            commands::workspace::workbook_rename,
+            commands::workspace::workbook_delete,
+            commands::workspace::workbook_save_query,
+            commands::workspace::workbook_update_query,
+            commands::workspace::workbook_delete_query,
+            commands::workspace::workbook_reorder_queries,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {

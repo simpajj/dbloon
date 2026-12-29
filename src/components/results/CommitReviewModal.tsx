@@ -33,6 +33,7 @@ function previewParameterValue(cell: CellValue): string {
 type CommitReviewModalProps = {
   tabId: string;
   connectionId: string;
+  databaseName: string | null;
   target: EditabilityTarget;
   edits: Record<string, StagedEdit>;
   rows: CellValue[][];
@@ -43,6 +44,7 @@ type CommitReviewModalProps = {
 export function CommitReviewModal({
   tabId,
   connectionId,
+  databaseName,
   target,
   edits,
   rows,
@@ -50,8 +52,8 @@ export function CommitReviewModal({
   onClose,
 }: CommitReviewModalProps) {
   const planResult = useMemo(
-    () => buildUpdatePlan(connectionId, target, edits, rows, driver),
-    [connectionId, target, edits, rows, driver],
+    () => buildUpdatePlan(connectionId, target, edits, rows, driver, databaseName),
+    [connectionId, databaseName, target, edits, rows, driver],
   );
   const plan = planResult.ok ? planResult.plan : null;
   const [reviewed, setReviewed] = useState(false);

@@ -43,7 +43,10 @@ export async function runQueryExecute(tabId: string, sql: string): Promise<void>
     return;
   }
   if (tab.connectionId !== connectionId) {
-    queries.setTabConnection(tabId, connectionId);
+    const config = connections.configs.find((item) => item.id === connectionId);
+    const databaseName =
+      config?.driver === "sqlite" ? "main" : (config?.database ?? null);
+    queries.setTabConnection(tabId, connectionId, databaseName);
   }
 
   const started = useQueriesStore.getState().beginQuery(tabId, trimmed);
@@ -109,7 +112,10 @@ export async function runQueryExplain(tabId: string, sql: string): Promise<void>
     return;
   }
   if (tab.connectionId !== connectionId) {
-    queries.setTabConnection(tabId, connectionId);
+    const config = connections.configs.find((item) => item.id === connectionId);
+    const databaseName =
+      config?.driver === "sqlite" ? "main" : (config?.database ?? null);
+    queries.setTabConnection(tabId, connectionId, databaseName);
   }
 
   const config = connections.configs.find((item) => item.id === connectionId);

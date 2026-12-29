@@ -21,6 +21,10 @@ pub const ROW_BATCH_TARGET_BYTES: usize = 1024 * 1024;
 pub struct QueryRequest {
     pub query_id: QueryId,
     pub connection_id: ConnectionId,
+    /// Target database for this tab's query. `None` uses the connection's
+    /// configured default database (or `"main"` for SQLite).
+    #[serde(default)]
+    pub database_name: Option<String>,
     /// Exactly one SQL statement.
     pub sql: String,
     /// Effective row cap = this value clamped to `1..=MAX_ROW_CAP`, or

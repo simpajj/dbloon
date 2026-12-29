@@ -26,6 +26,9 @@ export type { SchemaNode } from "./SchemaNode";
 export type { SchemaNodeKind } from "./SchemaNodeKind";
 export type { SslMode } from "./SslMode";
 export type { UpdateAssignment } from "./UpdateAssignment";
+export type { Workbook } from "./Workbook";
+export type { WorkbookQuery } from "./WorkbookQuery";
+export type { WorkspaceTab } from "./WorkspaceTab";
 
 export type ConnectionId = string;
 export type QueryId = string;

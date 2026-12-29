@@ -24,6 +24,7 @@ export type AutocompleteSchema = {
 };
 
 export type ConnectionTreeState = {
+  databaseName: string | null;
   roots: SchemaTreeNode[];
   rootsState: "idle" | "loading" | "loaded" | "error";
   rootsError: AppError | null;
@@ -43,8 +44,9 @@ export function isRelationKind(kind: SchemaNodeKind): boolean {
   return RELATION_KINDS.has(kind);
 }
 
-function emptyTree(): ConnectionTreeState {
+function emptyTree(databaseName: string | null = null): ConnectionTreeState {
   return {
+    databaseName,
     roots: [],
     rootsState: "idle",
     rootsError: null,
@@ -212,11 +214,25 @@ function qualifyName(roots: SchemaTreeNode[], nodeId: NodeId): string | null {
 export type SchemaTreeState = {
   trees: Record<ConnectionId, ConnectionTreeState>;
 
-  loadRoots: (connectionId: ConnectionId) => Promise<void>;
-  refresh: (connectionId: ConnectionId) => Promise<void>;
+  loadRoots: (
+    connectionId: ConnectionId,
+    databaseName?: string | null,
+  ) => Promise<void>;
+  refresh: (
+    connectionId: ConnectionId,
+    databaseName?: string | null,
+  ) => Promise<void>;
   clearConnection: (connectionId: ConnectionId) => void;
-  toggleNode: (connectionId: ConnectionId, nodeId: NodeId) => Promise<void>;
-  retryNode: (connectionId: ConnectionId, nodeId: NodeId) => Promise<void>;
+  toggleNode: (
+    connectionId: ConnectionId,
+    nodeId: NodeId,
+    databaseName?: string | null,
+  ) => Promise<void>;
+  retryNode: (
+    connectionId: ConnectionId,
+    nodeId: NodeId,
+    databaseName?: string | null,
+  ) => Promise<void>;
   setSearch: (connectionId: ConnectionId, query: string) => void;
   getQualifiedName: (connectionId: ConnectionId, nodeId: NodeId) => string | null;
 };
@@ -280,8 +296,9 @@ function relationCacheKey(
   connectionId: ConnectionId,
   schema: string | null,
   name: string,
+  databaseName: string | null,
 ): string {
-  return `${connectionId}\u0000${schema ?? ""}\u0000${name}`;
+  return `${connectionId}\u0000${databaseName ?? ""}\u0000${schema ?? ""}\u0000${name}`;
 }
 
 export function invalidateRelationInfoCache(connectionId?: ConnectionId): void {
@@ -299,12 +316,13 @@ export async function getRelationInfo(
   connectionId: ConnectionId,
   schema: string | null,
   name: string,
+  databaseName: string | null = null,
 ): Promise<RelationInfo> {
-  const key = relationCacheKey(connectionId, schema, name);
+  const key = relationCacheKey(connectionId, schema, name, databaseName);
   const cached = relationInfoCache.get(key);
   if (cached) return cached;
   const info = await enqueueSchemaOperation(connectionId, () =>
-    api.schemaGetRelationInfo(connectionId, schema, name),
+    api.schemaGetRelationInfo(connectionId, schema, name, databaseName),
   );
   relationInfoCache.set(key, info);
   return info;
@@ -313,15 +331,29 @@ export async function getRelationInfo(
 export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
   trees: {},
 
-  loadRoots: async (connectionId) => {
+  loadRoots: async (connectionId, databaseName = null) => {
     const existing = get().trees[connectionId];
-    if (existing?.rootsState === "loading") return;
+    if (
+      existing?.rootsState === "loading" &&
+      existing.databaseName === databaseName
+    ) {
+      return;
+    }
+    if (existing && existing.databaseName !== databaseName) {
+      bumpEpoch(connectionId);
+      invalidateRelationInfoCache(connectionId);
+    }
     const epoch = currentEpoch(connectionId);
+    const baseTree =
+      existing && existing.databaseName === databaseName
+        ? existing
+        : emptyTree(databaseName);
     set((state) => ({
       trees: {
         ...state.trees,
         [connectionId]: {
-          ...(state.trees[connectionId] ?? emptyTree()),
+          ...baseTree,
+          databaseName,
           rootsState: "loading",
           rootsError: null,
         },
@@ -329,12 +361,13 @@ export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
     }));
     try {
       const roots = await enqueueSchemaOperation(connectionId, () =>
-        api.schemaGetRoots(connectionId),
+        api.schemaGetRoots(connectionId, databaseName),
       );
       if (!get().trees[connectionId] || currentEpoch(connectionId) !== epoch) return;
       set((state) =>
         updateTree(state, connectionId, (tree) => ({
           ...tree,
+          databaseName,
           roots: mapSchemaNodes(roots),
           rootsState: "loaded",
           rootsError: null,
@@ -356,14 +389,18 @@ export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
     }
   },
 
-  refresh: async (connectionId) => {
+  refresh: async (connectionId, databaseName) => {
+    const resolvedDatabase =
+      databaseName === undefined
+        ? (get().trees[connectionId]?.databaseName ?? null)
+        : databaseName;
     bumpEpoch(connectionId);
     invalidateRelationInfoCache(connectionId);
     set((state) => ({
       trees: {
         ...state.trees,
         [connectionId]: {
-          ...(state.trees[connectionId] ?? emptyTree()),
+          ...emptyTree(resolvedDatabase),
           roots: [],
           rootsState: "idle",
           rootsError: null,
@@ -373,7 +410,7 @@ export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
         },
       },
     }));
-    await get().loadRoots(connectionId);
+    await get().loadRoots(connectionId, resolvedDatabase);
   },
 
   clearConnection: (connectionId) => {
@@ -387,9 +424,11 @@ export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
     });
   },
 
-  toggleNode: async (connectionId, nodeId) => {
+  toggleNode: async (connectionId, nodeId, databaseName) => {
     const tree = get().trees[connectionId];
     if (!tree) return;
+    const effectiveDatabase =
+      databaseName === undefined ? tree.databaseName : databaseName;
     const node = findTreeNode(tree.roots, nodeId);
     if (!node || !node.expandable) return;
 
@@ -438,7 +477,7 @@ export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
 
     if (needsChildren) {
       const childrenPromise = enqueueSchemaOperation(connectionId, () =>
-        api.schemaGetChildren(connectionId, nodeId),
+        api.schemaGetChildren(connectionId, nodeId, effectiveDatabase),
       );
       tasks.push(
         childrenPromise
@@ -475,7 +514,7 @@ export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
 
     if (needsColumns) {
       const columnsPromise = enqueueSchemaOperation(connectionId, () =>
-        api.schemaGetColumns(connectionId, nodeId),
+        api.schemaGetColumns(connectionId, nodeId, effectiveDatabase),
       );
       tasks.push(
         columnsPromise
@@ -505,7 +544,7 @@ export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
     await Promise.all(tasks);
   },
 
-  retryNode: async (connectionId, nodeId) => {
+  retryNode: async (connectionId, nodeId, databaseName) => {
     set((state) =>
       updateTree(state, connectionId, (current) => ({
         ...current,
@@ -517,7 +556,7 @@ export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({
         })),
       })),
     );
-    await get().toggleNode(connectionId, nodeId);
+    await get().toggleNode(connectionId, nodeId, databaseName);
   },
 
   setSearch: (connectionId, query) => {

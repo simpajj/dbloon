@@ -8,4 +8,8 @@ import type { RowUpdate } from "./RowUpdate";
  * transaction, and rolls the transaction back if any statement fails or
  * affects anything other than exactly one row.
  */
-export type BatchUpdateRequest = { connectionId: string, schema: string | null, table: string, pkColumns: Array<string>, rows: Array<RowUpdate>, };
+export type BatchUpdateRequest = { connectionId: string, 
+/**
+ * Target database for the update. `None` uses the connection default.
+ */
+databaseName: string | null, schema: string | null, table: string, pkColumns: Array<string>, rows: Array<RowUpdate>, };

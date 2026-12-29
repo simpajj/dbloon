@@ -1,6 +1,6 @@
 # dbloon — Architecture Specification (Proposed)
 
-Status: **Approved — Phases 1–5E implemented (connection management, query engine, schema introspection, frontend UI, safe inline cell editing, EXPLAIN plan viewer, query history, quick switcher, streaming export, full table export, native macOS menu bar, window-state persistence, graceful shutdown, release packaging).**
+Status: **Approved — Phases 1–5E implemented (connection management, query engine, schema introspection, frontend UI, safe inline cell editing, EXPLAIN plan viewer, query history, quick switcher, streaming export, full table export, native macOS menu bar, window-state persistence, graceful shutdown, release packaging), plus persistent workspace tabs, connection-labeled tab names with per-tab database switching, and connection-independent workbooks.**
 
 dbloon is a lightweight, macOS-only native SQL client for **PostgreSQL** and **SQLite**, built with Tauri v2 (Rust backend, React + TypeScript + Vite frontend).
 
@@ -27,6 +27,7 @@ src-tauri/src/
 ├── window_state.rs              # Window geometry/maximized persistence + monitor-bounds clamping (Phase 5D)
 ├── state.rs                     # ConnectionManager: saved metadata JSON + live sessions + export orchestration + shutdown
 ├── history.rs                   # Local app-private query history SQLite store (history.db)
+├── workspace.rs                 # Local workspace tabs + connection-independent workbooks SQLite store (workspace.db)
 ├── credentials.rs               # CredentialStore trait + macOS Keychain (keyring) store
 ├── error.rs                     # AppError, ErrorCode, driver-error -> IPC error mapping
 │
@@ -38,7 +39,8 @@ src-tauri/src/
 │   ├── query.rs                 # QueryRequest, QueryBatch, QueryEvent, QueryStats, limits
 │   ├── update.rs                # BatchUpdateRequest/RowUpdate/UpdateAssignment/Result (Phase 5A)
 │   ├── history.rs               # QueryHistoryEntry, HistoryStatus (Phase 5C)
-│   └── export.rs                # ExportFormat, QueryExportResult (Phase 5C)
+│   ├── export.rs                # ExportFormat, QueryExportResult (Phase 5C)
+│   └── workspace.rs             # WorkspaceTab, Workbook, WorkbookQuery
 │
 ├── commands/                    # Thin Tauri command adapters only (no driver logic)
 │   ├── mod.rs
@@ -47,7 +49,8 @@ src-tauri/src/
 │   ├── update.rs                # execute_batch_update (Phase 5A)
 │   ├── query.rs                 # query_execute / query_cancel (Phase 2)
 │   ├── history.rs               # history_list / history_delete / history_clear (Phase 5C)
-│   └── export.rs                # query_export (Phase 5C)
+│   ├── export.rs                # query_export (Phase 5C)
+│   └── workspace.rs             # workspace_* tab persistence + workbook_* CRUD commands
 │
 ├── db/
 │   ├── mod.rs                   # SessionHandle, driver-agnostic session interface, constants
@@ -111,26 +114,32 @@ src/
 │   ├── query.ts                 # query_execute with Channel<QueryEvent> lifecycle, query_cancel
 │   ├── update.ts                # execute_batch_update wrapper (Phase 5A)
 │   ├── history.ts               # history_list / history_delete / history_clear (Phase 5C)
-│   └── export.ts                # Native save dialog + query_export wrapper (Phase 5C/5E)
+│   ├── export.ts                # Native save dialog + query_export wrapper (Phase 5C/5E)
+│   ├── workspace.ts             # workspace_load_tabs / workspace_save_tabs
+│   └── workbooks.ts             # workbook_* CRUD + query wrappers
 │
 ├── stores/
 │   ├── connections.ts           # Live sessions, connection form state
 │   ├── schemaTree.ts            # Lazy-loaded tree state + relation-info lookup cache
 │   ├── tableExports.ts          # Full-table export job/toast lifecycle (Phase 5E)
-│   └── queries.ts               # Query tabs, in-flight status, result state, staged edits, explain plans, export state
+│   ├── workbooks.ts             # Connection-independent workbooks + saved queries
+│   └── queries.ts               # Query tabs (custom title, connection, database, workbook link), in-flight status, result state, staged edits, explain plans, export state
 │
 ├── hooks/
 │   ├── useQueryExecution.ts     # Starts a query/explain, consumes events, invokes cancel
 │   ├── useEditability.ts        # Single-table SELECT + PK editability resolution
 │   ├── useExport.ts             # Save-dialog + query_export lifecycle/cancel (Phase 5C)
 │   ├── useTableExport.ts        # Full-table export start/cancel over query_export (Phase 5E)
-│   └── useSchemaTree.ts         # Lazy expansion via schema_get_children / schema_get_columns
+│   ├── useSchemaTree.ts         # Lazy expansion via schema_get_children / schema_get_columns
+│   ├── useWorkspacePersistence.ts # Startup tab restore + debounced workspace_save_tabs + close flush
+│   └── useDatabases.ts          # Per-connection list_databases cache/loader for the tab DB switcher
 │
 ├── components/
 │   ├── layout/                  # App shell, split panes, tabs
 │   ├── connections/             # Connection dialog/list (no password persistence)
 │   ├── schema/                  # Schema tree, ExportTableModal, TableExportToasts (Phase 5E)
-│   ├── editor/                  # SQL editor, selection/cursor statement extraction, Explain trigger
+│   ├── editor/                  # SQL editor, selection/cursor statement extraction, Explain trigger, database switcher
+│   ├── workbooks/               # Workbooks sidebar panel + Save to Workbook modal
 │   ├── results/                 # Virtualized grid, inline editor, commit modal, inspector, explain tree, export toolbar
 │   └── common/                  # Buttons, dialogs, spinners, error banner, QuickSwitcher modal (Phase 5C)
 │
@@ -446,6 +455,8 @@ pub type QueryId = String;
 pub struct QueryRequest {
     pub query_id: QueryId,
     pub connection_id: ConnectionId,
+    #[serde(default)]
+    pub database_name: Option<String>, // None = connection configured default; "main" for SQLite
     pub sql: String,                 // exactly one SQL statement
     #[serde(default)]
     pub row_cap: Option<u32>,        // None = default; Some(0) = invalid; clamped to max
@@ -498,6 +509,7 @@ export type QueryId = string;
 export type QueryRequest = {
   queryId: QueryId;
   connectionId: ConnectionId;
+  databaseName: string | null;
   sql: string;
   rowCap?: number | null;
 };
@@ -738,6 +750,54 @@ export type QueryExportResult = {
 
 The local history database lives at `<app-config-dir>/history.db` (sibling of `connections.json`, never inside a user target database) and is created/opened by `ConnectionManager::load`. Its `query_history` table has columns `id`, `connection_id`, `connection_name`, `driver`, `sql`, `executed_at`, `duration_ms`, `rows_returned`, `status`, `error_message`, plus indexes on `(executed_at DESC, id DESC)` and `(connection_id, executed_at DESC, id DESC)`. Stored SQL is capped at 100,000 UTF-8 bytes (marker `\n-- [sql truncated]`), error messages at 8,000 bytes, and each insert prunes entries beyond the newest 5,000 ordered by `executed_at DESC, id DESC`. `HistoryStatus` matches the `status` CHECK values; `executed_at` is Unix epoch milliseconds.
 
+### 4.7 Workspace tabs and connection-independent workbooks
+
+Workspace persistence lives in `<app-config-dir>/workspace.db` (sibling of `connections.json` and `history.db`, never in a user target database), opened by `ConnectionManager::load` through `workspace.rs`. Result rows are **never** persisted — only tab metadata, SQL text, connection/database association, workbook linkage, order, active tab, and optional cursor offset.
+
+Tables:
+
+```sql
+CREATE TABLE workspace_tabs (
+  id TEXT PRIMARY KEY NOT NULL,
+  title TEXT NOT NULL,
+  custom_title TEXT,
+  sql TEXT NOT NULL,
+  connection_id TEXT,
+  database_name TEXT,
+  workbook_id TEXT,
+  workbook_query_id TEXT,
+  sort_order INTEGER NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 0,
+  cursor_offset INTEGER,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE workbooks (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE workbook_queries (
+  id TEXT PRIMARY KEY NOT NULL,
+  workbook_id TEXT NOT NULL REFERENCES workbooks(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  sql TEXT NOT NULL,
+  sort_order INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+```
+
+IPC models (`models/workspace.rs`, ts-rs exported): `WorkspaceTab { id, title, customTitle, sql, connectionId, databaseName, workbookId, workbookQueryId, sortOrder, isActive, cursorOffset, updatedAt }`, `Workbook { id, name, createdAt, updatedAt }`, and `WorkbookQuery { id, workbookId, title, sql, sortOrder, updatedAt }`.
+
+- `workspace_save_tabs(tabs, activeTabId)` replaces all rows atomically in one SQLite transaction and marks the active row from `activeTabId` (or preserves per-tab `isActive` when omitted). `workspace_load_tabs()` returns rows ordered by `sort_order ASC, id ASC`.
+- Frontend `hooks/useWorkspacePersistence.ts` loads saved tabs on startup (restoring tab SQL, custom title, connection/database, workbook linkage, order, and active tab), then debounces `workspace_save_tabs` (~300 ms) on any workspace-relevant tab change (SQL edit, tab create/close/reorder/switch, connection/database/custom title/workbook link changes). On Tauri window close it prevents immediate destroy once, flushes the final snapshot, then destroys the window; `beforeunload` also triggers a best-effort save.
+- Restored tabs whose `connection_id` is disconnected or no longer exists remain open with a disconnected/missing indicator; the user can reassign the connection from the tab context menu before running.
+- **Workbooks are connection-independent.** Workbooks and saved queries never store a connection ID or database. Opening a saved query creates a tab linked by `workbookId` + `workbookQueryId`, running against whatever connection/database is selected on that tab. A linked tab shows a subtle saved/dirty indicator; `Cmd+S` with no staged cell edits updates the linked saved workbook query (`workbook_update_query`). Deleting a workbook cascades deletion of its `workbook_queries` (both `ON DELETE CASCADE` and an explicit transaction delete for safety).
+- **Per-tab database switcher.** Every query tab has a `database_name` (persisted in `workspace_tabs.database_name`). The editor toolbar renders a compact dropdown loaded from `list_databases(connection_id)` (`pg_catalog.pg_database WHERE datistemplate = false AND datallowconn = true ORDER BY datname` for PostgreSQL; `["main"]` for SQLite, shown as a disabled single option). `query_execute` (`QueryRequest.database_name`), `schema_*` (`database_name` argument), `execute_batch_update` (`BatchUpdateRequest.database_name`), and `query_export` (`database_name` argument) all target the tab database, defaulting to the connection's configured database when omitted.
+- **PostgreSQL `(connection_id, database)` sessions.** PostgreSQL binds a connection to one database at connect time, so the backend does **not** issue `USE <db>`; instead live sessions are stored in `HashMap<SessionKey { connection_id, database }, Arc<ActiveSession>>`. `connect(connection_id)` opens the configured default database; operating on another database lazily opens/reuses a separate session keyed by `(connection_id, database)` using the same saved config (database overridden) and macOS Keychain password. SQLite resolves every request to `(connection_id, "main")`. `disconnect(connection_id)` closes all sessions for that connection. Schema node registries and busy/schema-operation slots are per session, so queries/schema work on different databases of the same connection are isolated; cancellation handles remain registered per query and `cancel_queries_for_connection` cancels all in-flight work for a connection.
+
 ## 5. Tauri commands
 
 All commands are registered in `lib.rs` with `tauri::generate_handler![...]`; no SQL plugin is registered. Command arguments are camelCase on the JS side.
@@ -787,18 +847,27 @@ pub async fn disconnect(
     connection_id: ConnectionId,
 ) -> Result<(), AppError>;
 
+#[tauri::command]
+pub async fn list_databases(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: ConnectionId,
+) -> Result<Vec<String>, AppError>;
+
 // Schema introspection — Phase 3 (implemented) -------------------------------
+// All schema commands accept optional database_name (defaults to configured DB).
 
 #[tauri::command]
 pub async fn schema_get_roots(
     state: State<'_, AppState>,
     connection_id: ConnectionId,
+    database_name: Option<String>,
 ) -> Result<Vec<SchemaNode>, AppError>;
 
 #[tauri::command]
 pub async fn schema_get_children(
     state: State<'_, AppState>,
     connection_id: ConnectionId,
+    database_name: Option<String>,
     node_id: NodeId,
 ) -> Result<Vec<SchemaNode>, AppError>;
 
@@ -806,6 +875,7 @@ pub async fn schema_get_children(
 pub async fn schema_get_columns(
     state: State<'_, AppState>,
     connection_id: ConnectionId,
+    database_name: Option<String>,
     node_id: NodeId,
 ) -> Result<Vec<ColumnMeta>, AppError>;
 
@@ -815,6 +885,7 @@ pub async fn schema_get_columns(
 pub async fn schema_get_relation_info(
     state: State<'_, AppState>,
     connection_id: ConnectionId,
+    database_name: Option<String>,
     schema: Option<String>,
     name: String,
 ) -> Result<RelationInfo, AppError>;
@@ -870,11 +941,85 @@ pub fn history_clear(
 pub async fn query_export(
     state: State<'_, Arc<ConnectionManager>>,
     connection_id: ConnectionId,
+    database_name: Option<String>,
     sql: String,
     format: ExportFormat,
     destination_path: String,
     query_id: QueryId,
 ) -> Result<QueryExportResult, AppError>;
+
+// Workspace tabs + connection-independent workbooks ----------------------------
+
+#[tauri::command]
+pub fn workspace_load_tabs(
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<Vec<WorkspaceTab>, AppError>;
+
+#[tauri::command]
+pub fn workspace_save_tabs(
+    state: State<'_, Arc<ConnectionManager>>,
+    tabs: Vec<WorkspaceTab>,
+    active_tab_id: Option<String>,
+) -> Result<(), AppError>;
+
+#[tauri::command]
+pub fn workbook_list(
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<Vec<Workbook>, AppError>;
+
+#[tauri::command]
+pub fn workbook_list_queries(
+    state: State<'_, Arc<ConnectionManager>>,
+    workbook_id: String,
+) -> Result<Vec<WorkbookQuery>, AppError>;
+
+#[tauri::command]
+pub fn workbook_create(
+    state: State<'_, Arc<ConnectionManager>>,
+    name: String,
+) -> Result<Workbook, AppError>;
+
+#[tauri::command]
+pub fn workbook_rename(
+    state: State<'_, Arc<ConnectionManager>>,
+    workbook_id: String,
+    name: String,
+) -> Result<Workbook, AppError>;
+
+#[tauri::command]
+pub fn workbook_delete(
+    state: State<'_, Arc<ConnectionManager>>,
+    workbook_id: String,
+) -> Result<bool, AppError>;
+
+#[tauri::command]
+pub fn workbook_save_query(
+    state: State<'_, Arc<ConnectionManager>>,
+    workbook_id: String,
+    title: String,
+    sql: String,
+) -> Result<WorkbookQuery, AppError>;
+
+#[tauri::command]
+pub fn workbook_update_query(
+    state: State<'_, Arc<ConnectionManager>>,
+    query_id: String,
+    title: Option<String>,
+    sql: Option<String>,
+) -> Result<WorkbookQuery, AppError>;
+
+#[tauri::command]
+pub fn workbook_delete_query(
+    state: State<'_, Arc<ConnectionManager>>,
+    query_id: String,
+) -> Result<bool, AppError>;
+
+#[tauri::command]
+pub fn workbook_reorder_queries(
+    state: State<'_, Arc<ConnectionManager>>,
+    workbook_id: String,
+    query_ids: Vec<String>,
+) -> Result<(), AppError>;
 ```
 
 ### 5.1 Command behavior
@@ -886,12 +1031,15 @@ pub async fn query_export(
 | `delete_connection` | Idempotent. Closes an active session, removes saved metadata (persisting the JSON change), and deletes the Keychain credential. |
 | `test_connection` | Tests an unsaved/saved config without registering a session or mutating metadata. `passwordOverride` wins; otherwise a stored Keychain password for `config.id` is used. SQLite probing never creates a missing file. Returns server version and latency, or structured `connectionFailed`. |
 | `connect` | Connects a saved connection by id using saved metadata and its Keychain password (if any), then registers the live session. Already connected → returns existing `ConnectionInfo`. Concurrent connect for the same id → `connectionBusy`. SQLite honors `readOnly` / `createIfMissing`. |
-| `disconnect` | Idempotent: closes an active session by id if present; saved metadata and credentials remain. No-op for unknown IDs. |
+| `disconnect` | Idempotent: closes every live `(connection_id, database)` session for id; saved metadata and credentials remain. No-op for unknown IDs. |
+| `list_databases` | Lists selectable databases: PostgreSQL queries `pg_database` where `datistemplate = false AND datallowconn = true ORDER BY datname`; SQLite returns `["main"]`. Database switching uses a lazily opened/reused session keyed by `(connectionId, databaseName)`, never `USE <db>`. |
+| `workspace_load_tabs` / `workspace_save_tabs` | Loads workspace tabs ordered by `sortOrder`, or atomically replaces all persisted tabs + active tab in `<app-config-dir>/workspace.db`. No result rows are stored. |
+| `workbook_list` / `workbook_list_queries` / `workbook_create` / `workbook_rename` / `workbook_delete` / `workbook_save_query` / `workbook_update_query` / `workbook_delete_query` / `workbook_reorder_queries` | Connection-independent workbook CRUD and saved-query ordering in `workspace.db`. Deleting a workbook cascades to its saved queries. |
 | `schema_get_roots` *(implemented)* | Returns root `SchemaNode`s with `parentId: null`. |
 | `schema_get_children` *(implemented)* | Lazily loads immediate children of a node. Node must belong to `connection_id`; wrong kind/unknown ID → `invalidRequest` (or `schemaFailed` if the catalog query fails). Returns `connectionBusy` if the connection has an in-flight query or schema operation. |
 | `schema_get_columns` *(implemented)* | Returns ordered `ColumnMeta` for a table/view/materialized-view node. Other node kinds → `invalidRequest`. Returns `connectionBusy` if the connection has an in-flight query or schema operation. |
 | `schema_get_relation_info` *(implemented Phase 5A)* | Resolves a catalog relation by `schema` (optional for PostgreSQL search-path visibility; ignored/`main` for SQLite) and `name` with bound catalog parameters. Returns canonical `RelationInfo` with ordered columns and `primaryKey` flags, or `schemaFailed` if the relation does not exist. Returns `connectionBusy` if the connection has an in-flight query or schema operation. |
-| `query_execute` *(implemented)* | Validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), connection has an in-flight query (`connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
+| `query_execute` *(implemented)* | Targets `request.databaseName` if set (lazily opening/reusing that database session), otherwise the connection's configured database; validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), connection has an in-flight query (`connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
 | `query_cancel` *(implemented)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
 | `execute_batch_update` *(implemented Phase 5A)* | Validates `BatchUpdateRequest`, claims the connection's single execution slot (busy with query/schema/another update → `connectionBusy`), rejects read-only connections, and executes one parameterized `UPDATE` per staged row inside one transaction (`BEGIN`/`COMMIT` on PostgreSQL; `rusqlite::Transaction` on SQLite). Each `UPDATE` must affect **exactly 1 row**; 0 or >1 rows, any SQL error, or a commit failure rolls the entire transaction back and returns `AppError` (`queryFailed`). Returns `BatchUpdateResult { rowsUpdated: <decimal string> }`. |
 | `history_list` *(implemented Phase 5C)* | Returns `QueryHistoryEntry` rows newest-first (`executed_at DESC, id DESC`) from `<app-config-dir>/history.db`. Optional `search` is a case-insensitive substring match over `sql` and `connection_name` (SQL LIKE wildcards escaped literally); optional `connectionId` filters by connection; optional `limit` defaults to 200 and clamps to `1..=5000`. |
@@ -899,7 +1047,7 @@ pub async fn query_export(
 | `history_clear` *(implemented Phase 5C)* | Deletes all history, or only rows for optional `connectionId`; returns the number of removed entries. |
 | `query_export` *(implemented Phase 5C)* | Validates non-empty `queryId`, SQL, and destination path; claims the same per-connection single execution slot and registers `queryId` in `active_queries` (duplicate/active/schema-busy → `invalidRequest`/`connectionBusy`) so `query_cancel(queryId)` cancels it. Streams rows from the live driver directly to a sibling temporary file via a 64 KiB buffered writer, with no `DEFAULT_ROW_CAP`/`MAX_ROW_CAP` limit, then atomically renames to `destinationPath` on success. CSV/JSON/JSONL formatting preserves `CellValue` precision (see §6.9). Cancellation returns `QueryExportResult { canceled: true, bytesWritten: 0 }`; both cancellation and errors remove the temporary/partial file. SQL/prepare/stream errors return `AppError` (`queryFailed`); file I/O errors return `storageFailed`. |
 
-Tauri argument names on the JS side: `connectionId`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`, `format`, `destinationPath`, `search`, `limit`, `id`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
+Tauri argument names on the JS side: `connectionId`, `databaseName`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`, `format`, `destinationPath`, `search`, `limit`, `id`, `tabs`, `activeTabId`, `workbookId`, `queryId`, `queryIds`, `title`, `sql`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
 
 Phase 5B adds no backend commands: the frontend wraps the extracted statement in driver-specific EXPLAIN syntax and sends it through the existing `query_execute` / `query_cancel` pipeline.
 
@@ -1012,7 +1160,8 @@ pub struct AppState {
 - Locks are never held while awaiting I/O or sending on an IPC channel.
 - A session's driver actor serializes schema operations and query execution; a separate per-session `busy_query: Mutex<Option<QueryId>>` / atomic enforces **one in-flight query per connection**.
 - `ActiveQuery` stores the connection ID and a driver cancellation handle plus a shared "cancel requested" flag. It is inserted before execution starts and removed by an RAII cleanup guard on every exit path (success, error, cancellation, panic unwinding, dropped channel).
-- Disconnect removes the session and triggers its cancellation/shutdown path. Application exit does the same for all sessions.
+- Disconnect removes every `(connection_id, database)` session for that connection and triggers cancellation/shutdown. Application exit does the same for all sessions.
+- `ConnectionManager.active` is keyed by `SessionKey { connection_id, database }`; synchronous operations (`start_query`) require the tab database session to exist, while async commands (`query_execute`, `schema_*`, `execute_batch_update`, `query_export`, `list_databases`) lazily open/reuse the requested database session if another session for the connection is already connected. A session's schema node registry is isolated per database, and `disconnect`/`delete_connection`/`shutdown` drain all sessions for the connection.
 
 ### 6.2 Per-connection actors
 
@@ -1197,3 +1346,5 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 - **Phase 5E implemented:** full table export from schema tree nodes. Adds `utils/exportTable.ts` (quoted single-table SELECT builder with column subsets, optional WHERE/ORDER BY/LIMIT validation, blank-limit no-cap semantics, and filename helper) with unit tests; `stores/tableExports.ts` and `hooks/useTableExport.ts` for job lifecycle and cancellation through `query_cancel`; `components/schema/ExportTableModal.tsx` (CSV/JSON/JSONL picker, all-columns default selector, optional WHERE/ORDER BY/LIMIT inputs, quoted SQL preview, native Save Dialog defaulting to `<table_name>.<ext>`, inline structured errors); `components/schema/TableExportToasts.tsx` (global progress/elapsed/cancel toast plus success/canceled/structured-error toasts); schema-tree right-click menu and hover icon on table/view/materialized-view nodes; `api/export.ts::chooseExportDestination` accepts a default filename/title; `App.tsx` mounts the toast stack. Backend was verified unchanged: `query_export` already applies no row cap, streams both drivers, and satisfies CSV header/quoting/NULL/exact-numeric requirements. Verification: `npx tsc --noEmit`, `npx vitest run` (85 passing), and `npm run build` pass.
 
 - **Copy-As SQL actions implemented:** `utils/copySql.ts` provides lossless dialect-aware SQL literal encoding and INSERT/multi-row INSERT/UPDATE/WHERE/IN generators with schema-qualified table metadata and deterministic placeholder fallback; `utils/copySql.test.ts` covers `i64` extremes, `NULL` → `IS NULL`, quote escaping, raw `json`, PostgreSQL/SQLite `bool` and `bytes`, multi-row inserts, update PK/fallback behavior, exact-row where predicates, and deduplicated IN lists; `ResultsGrid` adds the right-click context menu, compact toolbar **Copy ▾** menu, single-column IN enablement, and non-blocking copy confirmation toast; `useTabEditability` exposes resolved table/PK metadata even when a result is read-only. Verification: `npx tsc --noEmit`, `npx vitest run` (121 passing), and `npm run build` pass.
+
+- **Persistent tabs, labeled tabs with per-tab database switching, and connection-independent workbooks implemented:** Backend adds `workspace.rs` (`<app-config-dir>/workspace.db` with `workspace_tabs`, `workbooks`, `workbook_queries`; cascade delete; transactional tab replace/reorder), `models/workspace.rs` (`WorkspaceTab`, `Workbook`, `WorkbookQuery` ts-rs bindings), and `commands/workspace.rs` (`workspace_load_tabs`, `workspace_save_tabs`, `workbook_list`, `workbook_list_queries`, `workbook_create`, `workbook_rename`, `workbook_delete`, `workbook_save_query`, `workbook_update_query`, `workbook_delete_query`, `workbook_reorder_queries`). PostgreSQL/ SQLite database targeting adds `list_databases`, optional `database_name` on `QueryRequest`, `BatchUpdateRequest`, `schema_*`, and `query_export`, and per-`(connection_id, database)` session lookup/isolation with lazy session opening and Keychain reuse. Frontend adds `stores/workbooks.ts`, `api/workbooks.ts`, `api/workspace.ts`, `hooks/useWorkspacePersistence.ts` (startup restore, ~300 ms debounced saves on tab edits/create/close/reorder/switch/database changes, close flush), `hooks/useDatabases.ts`, connection-labeled tabs (`Tab title · connection name` pill, `Unbound`/disconnected indicator), double-click/right-click rename, right-click connection reassignment/Save to Workbook/Close, drag reorder, per-tab database dropdown (disabled `main` for SQLite), `Workbooks` sidebar segmented view (create/rename/delete/expand/open saved queries), `SaveToWorkbookModal`, and linked-tab saved/dirty indicator with `Cmd+S` workbook-query saving when no staged cell edits exist. Tests cover workspace tab save/load/order/active persistence, workbook CRUD + query reorder + cascade delete, `(connection_id, database)` session key isolation/SQLite `main`, tab label formatting (custom title/connection name/unbound/disconnected), database switcher store state, workspace restore/reorder, and workbook store actions. Verification: `cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `npx tsc --noEmit`, `npx vitest run`, `npm run build`.

@@ -4,6 +4,7 @@ import { AppShell } from "./components/layout/AppShell";
 import { QuickSwitcher } from "./components/common/QuickSwitcher";
 import { TableExportToasts } from "./components/schema/TableExportToasts";
 import { useQueryExecution } from "./hooks/useQueryExecution";
+import { useWorkspacePersistence } from "./hooks/useWorkspacePersistence";
 import { useConnectionsStore } from "./stores/connections";
 import { useQueriesStore } from "./stores/queries";
 import {
@@ -16,12 +17,14 @@ import {
   type AppAction,
 } from "./utils/appActions";
 import { EXPLAIN_REQUEST_EVENT } from "./utils/explain";
+import { saveLinkedWorkbookTab } from "./utils/workbookSave";
 
 export function App() {
   const activeConnectionId = useConnectionsStore((state) => state.activeConnectionId);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const { cancel } = useQueryExecution();
   const actionGate = useMemo(() => createActionGate(), []);
+  useWorkspacePersistence();
 
   useEffect(() => {
     void useConnectionsStore.getState().load();
@@ -75,6 +78,8 @@ export function App() {
           if (dialogOpen || !active) return;
           if (Object.keys(active.edits).length > 0) {
             queries.setReviewOpen(active.id, true);
+          } else if (active.workbookId && active.workbookQueryId) {
+            void saveLinkedWorkbookTab(active.id);
           }
           return;
         case "quick-switcher":

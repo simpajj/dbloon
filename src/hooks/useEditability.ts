@@ -32,11 +32,12 @@ type LookupState = { key: string; info?: RelationInfo; error?: string } | null;
  */
 export function useTabEditability(params: {
   connectionId: string | null;
+  databaseName: string | null;
   sql: string | null;
   columns: ColumnMeta[];
   running: boolean;
 }): EditabilityState {
-  const { connectionId, sql, columns, running } = params;
+  const { connectionId, databaseName, sql, columns, running } = params;
   const driver: DbDriver = useConnectionsStore((state) => {
     if (!connectionId) return "postgres";
     return state.configs.find((config) => config.id === connectionId)?.driver ?? "postgres";
@@ -52,7 +53,12 @@ export function useTabEditability(params: {
     if (!analysis?.ok || !connectionId || running) return;
     const key = `${connectionId}\u0000${analysis.select.schema ?? ""}\u0000${analysis.select.table}`;
     let cancelled = false;
-    getRelationInfo(connectionId, analysis.select.schema, analysis.select.table)
+    getRelationInfo(
+      connectionId,
+      analysis.select.schema,
+      analysis.select.table,
+      databaseName,
+    )
       .then((info) => {
         if (!cancelled) setLookup({ key, info });
       })
@@ -64,7 +70,7 @@ export function useTabEditability(params: {
     return () => {
       cancelled = true;
     };
-  }, [analysis, connectionId, running]);
+  }, [analysis, connectionId, databaseName, running]);
 
   const activeLookup = lookup && lookup.key === tableKey ? lookup : null;
   const provisionalTable: EditabilityTable | null =

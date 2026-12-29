@@ -31,7 +31,7 @@ pub async fn forward_query(
         query_id,
         receiver,
         driver,
-    } = manager.start_query(request)?;
+    } = manager.start_query_async(request).await?;
     forward_running_query(manager, query_id, receiver, driver, on_event).await
 }
 
@@ -160,6 +160,7 @@ mod tests {
         QueryRequest {
             query_id: Uuid::new_v4().to_string(),
             connection_id: connection_id.to_owned(),
+            database_name: None,
             sql: sql.to_owned(),
             row_cap: None,
         }

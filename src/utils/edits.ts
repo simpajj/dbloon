@@ -417,6 +417,7 @@ export function buildUpdatePlan(
   edits: Record<string, StagedEdit>,
   rows: CellValue[][],
   driver: DbDriver,
+  databaseName: string | null = null,
 ): BuildUpdatePlanResult {
   const entries = Object.values(edits).sort(
     (left, right) =>
@@ -484,11 +485,12 @@ export function buildUpdatePlan(
     plan: {
       request: {
         connectionId,
+        ...(databaseName !== null ? { databaseName } : {}),
         schema: target.schema,
         table: target.table,
         pkColumns: [...target.pkColumns],
         rows: requestRows,
-      },
+      } as BatchUpdateRequest,
       statements,
       assignmentCount,
     },

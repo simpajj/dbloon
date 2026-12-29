@@ -317,19 +317,32 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
         setActionError("No active connection.");
         return;
       }
+      const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
+      const activeConfig = configs.find((config) => config.id === activeConnectionId);
+      const databaseName =
+        active &&
+        active.connectionId === activeConnectionId &&
+        active.databaseName
+          ? active.databaseName
+          : activeConfig?.driver === "sqlite"
+            ? "main"
+            : (activeConfig?.database ?? null);
       if (pasteIntoActive) {
-        const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
         if (active && !active.running) {
           queries.updateSql(
             active.id,
             insertSqlSnippet(active.sql, item.relation.qualifiedName),
           );
         } else {
-          queries.createTab(activeConnectionId, item.relation.qualifiedName);
+          queries.createTab(activeConnectionId, item.relation.qualifiedName, {
+            databaseName,
+          });
         }
       } else {
         const sql = buildRelationSelectSql(item.relation.qualifiedName);
-        const tabId = queries.createTab(activeConnectionId, sql);
+        const tabId = queries.createTab(activeConnectionId, sql, {
+          databaseName,
+        });
         void execute(tabId, sql);
       }
       onClose();
@@ -353,15 +366,26 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
     const targetConnectionId = hasSavedConnection
       ? entry.connectionId
       : activeConnectionId;
+    const targetConfig = configs.find(
+      (config) => config.id === targetConnectionId,
+    );
+    const targetDatabase =
+      targetConfig?.driver === "sqlite"
+        ? "main"
+        : (targetConfig?.database ?? null);
     if (pasteIntoActive) {
       const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
       if (active && !active.running) {
         queries.updateSql(active.id, entry.sql);
       } else {
-        queries.createTab(targetConnectionId, entry.sql);
+        queries.createTab(targetConnectionId, entry.sql, {
+          databaseName: targetDatabase,
+        });
       }
     } else {
-      queries.createTab(targetConnectionId, entry.sql);
+      queries.createTab(targetConnectionId, entry.sql, {
+        databaseName: targetDatabase,
+      });
     }
     onClose();
   }

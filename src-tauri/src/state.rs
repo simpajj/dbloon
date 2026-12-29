@@ -25,8 +25,10 @@ use crate::models::query::{QueryEvent, QueryId, QueryRequest, QueryStats};
 use crate::models::{
     BatchUpdateRequest, BatchUpdateResult, ColumnMeta, ConnectionConfig, ConnectionId,
     ConnectionInfo, ConnectionTestResult, DbDriver, ExportFormat, HistoryStatus,
-    QueryExportResult, QueryHistoryEntry, RelationInfo, SchemaNode,
+    QueryExportResult, QueryHistoryEntry, RelationInfo, SchemaNode, Workbook, WorkbookQuery,
+    WorkspaceTab,
 };
+use crate::workspace::{WorkspaceStore, WORKSPACE_FILE_NAME};
 
 const CONNECTIONS_FILE_VERSION: u32 = 1;
 const CONNECTIONS_FILE_NAME: &str = "connections.json";
@@ -35,6 +37,15 @@ const CONNECTIONS_FILE_NAME: &str = "connections.json";
 struct ConnectionFile {
     version: u32,
     connections: Vec<ConnectionConfig>,
+}
+
+/// Live PostgreSQL sessions are keyed by `(connection_id, database_name)`
+/// because PostgreSQL binds a connection to one database at connect time.
+/// SQLite connections use the single key `(connection_id, "main")`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    connection_id: ConnectionId,
+    database: String,
 }
 
 struct ActiveSession {
@@ -178,9 +189,10 @@ pub struct ConnectionManager {
     config_path: PathBuf,
     credentials: Arc<dyn CredentialStore>,
     history: HistoryStore,
+    workspace: WorkspaceStore,
     metadata: Mutex<BTreeMap<ConnectionId, ConnectionConfig>>,
-    active: Mutex<HashMap<ConnectionId, Arc<ActiveSession>>>,
-    connecting: Mutex<HashSet<ConnectionId>>,
+    active: Mutex<HashMap<SessionKey, Arc<ActiveSession>>>,
+    connecting: Mutex<HashSet<SessionKey>>,
     active_queries: Arc<Mutex<HashMap<QueryId, ActiveQuery>>>,
 }
 
@@ -192,10 +204,12 @@ impl ConnectionManager {
     ) -> Result<Self, AppError> {
         let metadata = load_metadata(&config_path)?;
         let history = HistoryStore::open(&history_path_in(&config_path))?;
+        let workspace = WorkspaceStore::open(&workspace_path_in(&config_path))?;
         Ok(Self {
             config_path,
             credentials,
             history,
+            workspace,
             metadata: Mutex::new(metadata),
             active: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
@@ -226,6 +240,79 @@ impl ConnectionManager {
     /// Clears all history, or history for one connection.
     pub fn history_clear(&self, connection_id: Option<&str>) -> Result<u64, AppError> {
         self.history.clear(connection_id)
+    }
+
+    /// Loads persisted workspace tabs (metadata and SQL only, never results).
+    pub fn workspace_load_tabs(&self) -> Result<Vec<WorkspaceTab>, AppError> {
+        self.workspace.load_tabs()
+    }
+
+    /// Atomically replaces persisted workspace tabs and active-tab state.
+    pub fn workspace_save_tabs(
+        &self,
+        tabs: &[WorkspaceTab],
+        active_tab_id: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.workspace.save_tabs(tabs, active_tab_id)
+    }
+
+    /// Lists connection-independent workbooks.
+    pub fn workbook_list(&self) -> Result<Vec<Workbook>, AppError> {
+        self.workspace.list_workbooks()
+    }
+
+    /// Lists saved queries for one workbook.
+    pub fn workbook_list_queries(&self, workbook_id: &str) -> Result<Vec<WorkbookQuery>, AppError> {
+        self.workspace.list_queries(workbook_id)
+    }
+
+    /// Creates a workbook.
+    pub fn workbook_create(&self, name: &str) -> Result<Workbook, AppError> {
+        self.workspace.create_workbook(name)
+    }
+
+    /// Renames a workbook.
+    pub fn workbook_rename(&self, workbook_id: &str, name: &str) -> Result<Workbook, AppError> {
+        self.workspace.rename_workbook(workbook_id, name)
+    }
+
+    /// Deletes a workbook and cascades to its saved queries.
+    pub fn workbook_delete(&self, workbook_id: &str) -> Result<bool, AppError> {
+        self.workspace.delete_workbook(workbook_id)
+    }
+
+    /// Saves a new query in a workbook.
+    pub fn workbook_save_query(
+        &self,
+        workbook_id: &str,
+        title: &str,
+        sql: &str,
+    ) -> Result<WorkbookQuery, AppError> {
+        self.workspace.save_query(workbook_id, title, sql)
+    }
+
+    /// Updates a saved workbook query's title and/or SQL.
+    pub fn workbook_update_query(
+        &self,
+        query_id: &str,
+        title: Option<&str>,
+        sql: Option<&str>,
+    ) -> Result<WorkbookQuery, AppError> {
+        self.workspace.update_query(query_id, title, sql)
+    }
+
+    /// Deletes a saved workbook query.
+    pub fn workbook_delete_query(&self, query_id: &str) -> Result<bool, AppError> {
+        self.workspace.delete_query(query_id)
+    }
+
+    /// Reorders queries within one workbook.
+    pub fn workbook_reorder_queries(
+        &self,
+        workbook_id: &str,
+        query_ids: &[String],
+    ) -> Result<(), AppError> {
+        self.workspace.reorder_queries(workbook_id, query_ids)
     }
 
     /// Returns all saved, non-secret connection configurations, sorted by name.
@@ -292,14 +379,22 @@ impl ConnectionManager {
         Ok(config)
     }
 
-    /// Removes saved metadata, deletes the Keychain password, and closes any
-    /// active session. Idempotent for unknown IDs.
+    /// Removes saved metadata, deletes the Keychain password, and closes every
+    /// active session for the connection. Idempotent for unknown IDs.
     pub fn delete_connection(&self, connection_id: &str) -> Result<(), AppError> {
         self.cancel_queries_for_connection(connection_id)?;
-        if let Some(session) = {
+        let sessions = {
             let mut active = lock(&self.active, "active connections")?;
-            active.remove(connection_id)
-        } {
+            let keys: Vec<SessionKey> = active
+                .keys()
+                .filter(|key| key.connection_id == connection_id)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| active.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        for session in sessions {
             close_session(session);
         }
 
@@ -366,74 +461,80 @@ impl ConnectionManager {
         }
     }
 
-    /// Connects using saved metadata and the Keychain password, registering the
-    /// live session. Calling `connect` for an already-connected ID returns its
-    /// existing `ConnectionInfo`.
+    /// Connects the connection's configured default database using saved
+    /// metadata and the Keychain password. Calling `connect` for an
+    /// already-connected ID returns its existing `ConnectionInfo`.
     pub async fn connect(&self, connection_id: &str) -> Result<ConnectionInfo, AppError> {
-        let config = {
-            let metadata = lock(&self.metadata, "connection metadata")?;
-            metadata
-                .get(connection_id)
-                .cloned()
-                .ok_or_else(|| AppError::connection_not_found(connection_id))?
+        let config = self.saved_config(connection_id)?;
+        let database = default_database_for(&config);
+        let key = SessionKey {
+            connection_id: connection_id.to_owned(),
+            database,
         };
 
         {
             let active = lock(&self.active, "active connections")?;
-            if let Some(session) = active.get(connection_id) {
+            if let Some(session) = active.get(&key) {
                 return Ok(session.info.clone());
             }
         }
 
-        {
-            let mut connecting = lock(&self.connecting, "connecting connections")?;
-            if !connecting.insert(connection_id.to_owned()) {
-                return Err(AppError::connection_busy(format!(
-                    "Connection '{connection_id}' is already being opened."
-                )));
-            }
-        }
-
-        let guard = ConnectingGuard {
-            manager: self,
-            connection_id: connection_id.to_owned(),
-        };
-
-        let session = self.open_session(&config).await?;
-        let info = session.info.clone();
-
-        let mut active = lock(&self.active, "active connections")?;
-        if let Some(existing) = active.get(connection_id) {
-            let existing_info = existing.info.clone();
-            drop(active);
-            session.connection.close();
-            drop(guard);
-            return Ok(existing_info);
-        }
-        active.insert(connection_id.to_owned(), Arc::new(session));
-        drop(active);
-        drop(guard);
-
-        Ok(info)
+        self.ensure_session_open(&config, &key)
+            .await
+            .map(|session| session.info.clone())
     }
 
-    /// Disconnects an active session. Idempotent for unknown/already-closed IDs.
+    /// Lazily opens or reuses a session for `(connection_id, database_name)`.
+    ///
+    /// PostgreSQL connections are bound to a database at connect time, so
+    /// switching a tab to another database opens/reuses a separate session
+    /// keyed by `(connection_id, database_name)` using the saved config and
+    /// Keychain password. SQLite always resolves to `"main"`.
+    pub async fn ensure_database_session(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+    ) -> Result<ConnectionInfo, AppError> {
+        let session = self.session_for(connection_id, database_name).await?;
+        Ok(session.info.clone())
+    }
+
+    /// Disconnects every active session for `connection_id`. Idempotent for
+    /// unknown/already-closed IDs.
     pub fn disconnect(&self, connection_id: &str) -> Result<(), AppError> {
         self.cancel_queries_for_connection(connection_id)?;
-        let session = {
+        let sessions = {
             let mut active = lock(&self.active, "active connections")?;
-            active.remove(connection_id)
+            let keys: Vec<SessionKey> = active
+                .keys()
+                .filter(|key| key.connection_id == connection_id)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| active.remove(&key))
+                .collect::<Vec<_>>()
         };
-        if let Some(session) = session {
+        for session in sessions {
             close_session(session);
         }
         Ok(())
     }
 
-    /// Returns whether a live session is currently registered for `connection_id`.
+    /// Returns whether any live session is registered for `connection_id`.
     pub fn is_connected(&self, connection_id: &str) -> Result<bool, AppError> {
         let active = lock(&self.active, "active connections")?;
-        Ok(active.contains_key(connection_id))
+        Ok(active.keys().any(|key| key.connection_id == connection_id))
+    }
+
+    /// Returns whether a session is open for the exact `(connection_id, database)` pair.
+    pub fn is_database_connected(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let key = self.resolve_session_key(connection_id, database_name)?;
+        let active = lock(&self.active, "active connections")?;
+        Ok(active.contains_key(&key))
     }
 
     /// Returns whether a query ID is currently registered as active.
@@ -442,17 +543,171 @@ impl ConnectionManager {
         Ok(registry.contains_key(query_id))
     }
 
-    fn active_session(&self, connection_id: &str) -> Result<Arc<ActiveSession>, AppError> {
-        let active = lock(&self.active, "active connections")?;
-        active
+    fn saved_config(&self, connection_id: &str) -> Result<ConnectionConfig, AppError> {
+        let metadata = lock(&self.metadata, "connection metadata")?;
+        metadata
             .get(connection_id)
             .cloned()
             .ok_or_else(|| AppError::connection_not_found(connection_id))
     }
 
-    /// Returns the root schema nodes for a live connection.
+    fn resolve_session_key(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+    ) -> Result<SessionKey, AppError> {
+        let config = self.saved_config(connection_id)?;
+        let database = resolve_session_database(&config, database_name)?;
+        Ok(SessionKey {
+            connection_id: connection_id.to_owned(),
+            database,
+        })
+    }
+
+    fn active_session_for(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+    ) -> Result<Arc<ActiveSession>, AppError> {
+        let key = self.resolve_session_key(connection_id, database_name)?;
+        let active = lock(&self.active, "active connections")?;
+        active
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| AppError::connection_not_found(&key.connection_id))
+    }
+
+    async fn session_for(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+    ) -> Result<Arc<ActiveSession>, AppError> {
+        let config = self.saved_config(connection_id)?;
+        let database = resolve_session_database(&config, database_name)?;
+        let key = SessionKey {
+            connection_id: connection_id.to_owned(),
+            database,
+        };
+
+        let (stale, may_open) = {
+            let mut active = lock(&self.active, "active connections")?;
+            if let Some(session) = active.get(&key).cloned() {
+                if session.healthy.load(Ordering::SeqCst) {
+                    return Ok(session);
+                }
+                (active.remove(&key), true)
+            } else {
+                (
+                    None,
+                    active
+                        .keys()
+                        .any(|item| item.connection_id == connection_id),
+                )
+            }
+        };
+        if let Some(stale) = stale {
+            close_session(stale);
+        }
+        if !may_open {
+            return Err(AppError::connection_not_found(connection_id));
+        }
+
+        self.ensure_session_open(&config, &key).await?;
+        let active = lock(&self.active, "active connections")?;
+        active
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| AppError::connection_not_found(connection_id))
+    }
+
+    async fn ensure_session_open(
+        &self,
+        config: &ConnectionConfig,
+        key: &SessionKey,
+    ) -> Result<Arc<ActiveSession>, AppError> {
+        let stale = {
+            let mut active = lock(&self.active, "active connections")?;
+            if let Some(session) = active.get(key).cloned() {
+                if session.healthy.load(Ordering::SeqCst) {
+                    return Ok(session);
+                }
+                active.remove(key)
+            } else {
+                None
+            }
+        };
+        if let Some(stale) = stale {
+            close_session(stale);
+        }
+
+        {
+            let mut connecting = lock(&self.connecting, "connecting connections")?;
+            if !connecting.insert(key.clone()) {
+                return Err(AppError::connection_busy(format!(
+                    "Connection '{}' database '{}' is already being opened.",
+                    key.connection_id, key.database
+                )));
+            }
+        }
+
+        let guard = ConnectingGuard {
+            manager: self,
+            key: key.clone(),
+        };
+
+        let opened = self
+            .open_session(config, Some(key.database.as_str()))
+            .await?;
+        let session = Arc::new(opened);
+
+        let mut active = lock(&self.active, "active connections")?;
+        if let Some(existing) = active.get(key) {
+            let existing_session = Arc::clone(existing);
+            drop(active);
+            session.connection.shutdown();
+            drop(guard);
+            return Ok(existing_session);
+        }
+        active.insert(key.clone(), Arc::clone(&session));
+        drop(active);
+        drop(guard);
+
+        Ok(session)
+    }
+
+    /// Lists selectable databases for a connection. PostgreSQL queries
+    /// `pg_database`; SQLite returns the single `"main"` database.
+    pub async fn list_databases(&self, connection_id: &str) -> Result<Vec<String>, AppError> {
+        let config = self.saved_config(connection_id)?;
+        match config {
+            ConnectionConfig::Sqlite { .. } => Ok(vec!["main".to_owned()]),
+            ConnectionConfig::Postgres { .. } => {
+                let session = self.session_for(connection_id, None).await?;
+                match &session.connection {
+                    ActiveConnection::Postgres(postgres) => {
+                        crate::db::postgres::schema::list_databases(&postgres.client).await
+                    }
+                    ActiveConnection::Sqlite(_) => Err(AppError::internal(
+                        "Expected a PostgreSQL session for database listing.",
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Returns the root schema nodes for a live connection/database.
     pub async fn schema_get_roots(&self, connection_id: &str) -> Result<Vec<SchemaNode>, AppError> {
-        let session = self.active_session(connection_id)?;
+        self.schema_get_roots_in(connection_id, None).await
+    }
+
+    /// Returns the root schema nodes for an explicit database (defaulting to
+    /// the connection's configured database when omitted).
+    pub async fn schema_get_roots_in(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+    ) -> Result<Vec<SchemaNode>, AppError> {
+        let session = self.session_for(connection_id, database_name).await?;
         let _guard = acquire_schema_op(&session)?;
         let children = match &session.connection {
             ActiveConnection::Postgres(postgres) => {
@@ -476,7 +731,17 @@ impl ConnectionManager {
         connection_id: &str,
         node_id: &str,
     ) -> Result<Vec<SchemaNode>, AppError> {
-        let session = self.active_session(connection_id)?;
+        self.schema_get_children_in(connection_id, None, node_id).await
+    }
+
+    /// Loads the immediate children of a schema node in a specific database.
+    pub async fn schema_get_children_in(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+        node_id: &str,
+    ) -> Result<Vec<SchemaNode>, AppError> {
+        let session = self.session_for(connection_id, database_name).await?;
         let key = {
             let registry = lock(&session.node_registry, "schema node registry")?;
             registry.resolve(node_id).cloned()
@@ -517,7 +782,17 @@ impl ConnectionManager {
         connection_id: &str,
         node_id: &str,
     ) -> Result<Vec<ColumnMeta>, AppError> {
-        let session = self.active_session(connection_id)?;
+        self.schema_get_columns_in(connection_id, None, node_id).await
+    }
+
+    /// Returns ordered column metadata for a relation node in a database.
+    pub async fn schema_get_columns_in(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+        node_id: &str,
+    ) -> Result<Vec<ColumnMeta>, AppError> {
+        let session = self.session_for(connection_id, database_name).await?;
         let relation = {
             let registry = lock(&session.node_registry, "schema node registry")?;
             match registry.resolve(node_id) {
@@ -550,12 +825,24 @@ impl ConnectionManager {
         schema: Option<String>,
         name: String,
     ) -> Result<RelationInfo, AppError> {
+        self.schema_get_relation_info_in(connection_id, None, schema, name)
+            .await
+    }
+
+    /// Resolves a table/view in a specific database by name.
+    pub async fn schema_get_relation_info_in(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+        schema: Option<String>,
+        name: String,
+    ) -> Result<RelationInfo, AppError> {
         if name.trim().is_empty() {
             return Err(AppError::invalid_request(
                 "Relation name must not be empty.",
             ));
         }
-        let session = self.active_session(connection_id)?;
+        let session = self.session_for(connection_id, database_name).await?;
         let _guard = acquire_schema_op(&session)?;
         match &session.connection {
             ActiveConnection::Postgres(postgres) => {
@@ -585,7 +872,9 @@ impl ConnectionManager {
         request: BatchUpdateRequest,
     ) -> Result<BatchUpdateResult, AppError> {
         crate::db::update::validate_request(&request)?;
-        let session = self.active_session(&request.connection_id)?;
+        let session = self
+            .session_for(&request.connection_id, request.database_name.as_deref())
+            .await?;
         if session.info.read_only {
             return Err(AppError::invalid_request(
                 "Connection is read-only; updates are not allowed.",
@@ -607,15 +896,18 @@ impl ConnectionManager {
         }
     }
 
-    /// Validates and starts a query, claiming the connection's single in-flight
+    /// Validates and starts a query, claiming the session's single in-flight
     /// slot and registering its cancellation handle before spawning the driver.
     pub fn start_query(self: &Arc<Self>, request: QueryRequest) -> Result<RunningQuery, AppError> {
         let row_cap = request.effective_row_cap()?;
         if request.query_id.trim().is_empty() {
             return Err(AppError::invalid_request("queryId must not be empty."));
         }
-        let (session, cancel_requested, guard) =
-            self.begin_query_slot(&request.connection_id, &request.query_id)?;
+        let session = self.active_session_for(
+            &request.connection_id,
+            request.database_name.as_deref(),
+        )?;
+        let (cancel_requested, guard) = self.begin_query_slot(&session, &request.query_id)?;
 
         let query_id = request.query_id.clone();
         let connection_id = request.connection_id.clone();
@@ -728,7 +1020,7 @@ impl ConnectionManager {
             drop(sender);
             drop(guard);
             if !driver_session.healthy.load(Ordering::SeqCst) {
-                manager.invalidate_session(&connection_id, &driver_session);
+                manager.invalidate_session(&driver_session);
             }
         });
 
@@ -739,14 +1031,24 @@ impl ConnectionManager {
         })
     }
 
-    /// Claims the connection's single execution slot and active-query registry
+    /// Resolves/lazily opens the tab's database session, then starts the query.
+    pub async fn start_query_async(
+        self: &Arc<Self>,
+        request: QueryRequest,
+    ) -> Result<RunningQuery, AppError> {
+        self.session_for(&request.connection_id, request.database_name.as_deref())
+            .await?;
+        self.start_query(request)
+    }
+
+    /// Claims the session's single execution slot and active-query registry
     /// entry, returning an RAII guard that releases both on drop.
     fn begin_query_slot(
         &self,
-        connection_id: &str,
+        session: &Arc<ActiveSession>,
         query_id: &str,
-    ) -> Result<(Arc<ActiveSession>, CancelFlag, ActiveQueryGuard), AppError> {
-        let session = self.active_session(connection_id)?;
+    ) -> Result<(CancelFlag, ActiveQueryGuard), AppError> {
+        let connection_id = &session.info.connection_id;
         if !session.healthy.load(Ordering::SeqCst) {
             return Err(AppError::new(
                 crate::error::ErrorCode::ConnectionFailed,
@@ -789,7 +1091,7 @@ impl ConnectionManager {
             registry.insert(
                 query_id.to_owned(),
                 ActiveQuery {
-                    connection_id: connection_id.to_owned(),
+                    connection_id: connection_id.clone(),
                     cancel_requested: Arc::clone(&cancel_requested),
                     cancel_handle,
                 },
@@ -798,18 +1100,42 @@ impl ConnectionManager {
 
         let guard = ActiveQueryGuard {
             registry: Arc::clone(&self.active_queries),
-            session: Arc::clone(&session),
+            session: Arc::clone(session),
             query_id: query_id.to_owned(),
         };
-        Ok((session, cancel_requested, guard))
+        Ok((cancel_requested, guard))
     }
 
-    /// Streams a query result directly to disk in CSV / JSON / JSONL format.
-    /// The export is registered as an active query so `query_cancel(query_id)`
-    /// cancels it; partial files are never left behind on failure or cancel.
+    /// Streams a query result directly to disk in CSV / JSON / JSONL format,
+    /// using the connection's configured default database.
     pub async fn export_query(
         &self,
         connection_id: ConnectionId,
+        sql: String,
+        format: ExportFormat,
+        destination_path: String,
+        query_id: QueryId,
+    ) -> Result<QueryExportResult, AppError> {
+        self.export_query_in_database(
+            connection_id,
+            None,
+            sql,
+            format,
+            destination_path,
+            query_id,
+        )
+        .await
+    }
+
+    /// Streams a query result directly to disk in CSV / JSON / JSONL format
+    /// against an explicit database (defaulting to the connection default).
+    /// The export is registered as an active query so `query_cancel(query_id)`
+    /// cancels it; partial files are never left behind on failure or cancel.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn export_query_in_database(
+        &self,
+        connection_id: ConnectionId,
+        database_name: Option<String>,
         sql: String,
         format: ExportFormat,
         destination_path: String,
@@ -833,8 +1159,10 @@ impl ConnectionManager {
         let temp_path = temporary_export_path(&destination)?;
         let temp_guard = TempExportGuard::new(temp_path);
         let started = Instant::now();
-        let (session, cancel_requested, guard) =
-            self.begin_query_slot(&connection_id, &query_id)?;
+        let session = self
+            .session_for(&connection_id, database_name.as_deref())
+            .await?;
+        let (cancel_requested, guard) = self.begin_query_slot(&session, &query_id)?;
 
         let result = match &session.connection {
             ActiveConnection::Postgres(postgres) => {
@@ -872,7 +1200,7 @@ impl ConnectionManager {
                     drop(guard);
                     drop(temp_guard);
                     if !outcome.connection_healthy {
-                        self.invalidate_session(&connection_id, &session);
+                        self.invalidate_session(&session);
                     }
                     return Ok(QueryExportResult {
                         query_id,
@@ -887,7 +1215,7 @@ impl ConnectionManager {
                 let publish_result = temp_guard.publish(&destination);
                 drop(guard);
                 if !outcome.connection_healthy {
-                    self.invalidate_session(&connection_id, &session);
+                    self.invalidate_session(&session);
                 }
                 publish_result?;
                 Ok(QueryExportResult {
@@ -966,7 +1294,7 @@ impl ConnectionManager {
             receiver: mut events,
             driver,
             ..
-        } = self.start_query(request)?;
+        } = self.start_query_async(request).await?;
         let mut collected = Vec::new();
         while let Some(event) = events.recv().await {
             let terminal = matches!(
@@ -1005,13 +1333,17 @@ impl ConnectionManager {
         Ok(())
     }
 
-    fn invalidate_session(&self, connection_id: &str, session: &Arc<ActiveSession>) {
+    fn invalidate_session(&self, session: &Arc<ActiveSession>) {
+        let key = SessionKey {
+            connection_id: session.info.connection_id.clone(),
+            database: session.info.database.clone(),
+        };
         let removed = {
             let Ok(mut active) = self.active.lock() else {
                 return;
             };
-            match active.get(connection_id) {
-                Some(existing) if Arc::ptr_eq(existing, session) => active.remove(connection_id),
+            match active.get(&key) {
+                Some(existing) if Arc::ptr_eq(existing, session) => active.remove(&key),
                 _ => None,
             }
         };
@@ -1020,7 +1352,11 @@ impl ConnectionManager {
         }
     }
 
-    async fn open_session(&self, config: &ConnectionConfig) -> Result<ActiveSession, AppError> {
+    async fn open_session(
+        &self,
+        config: &ConnectionConfig,
+        database_override: Option<&str>,
+    ) -> Result<ActiveSession, AppError> {
         match config {
             ConnectionConfig::Sqlite {
                 id,
@@ -1062,13 +1398,22 @@ impl ConnectionManager {
             ConnectionConfig::Postgres {
                 id, name, database, ..
             } => {
+                let resolved_database = database_override
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| database.clone());
+                let mut effective_config = config.clone();
+                if let ConnectionConfig::Postgres { database, .. } = &mut effective_config {
+                    *database = resolved_database.clone();
+                }
                 let password = self.credentials.get_password(id)?;
-                let opened = open_postgres(config, password.as_deref()).await?;
+                let opened = open_postgres(&effective_config, password.as_deref()).await?;
                 let info = ConnectionInfo {
                     connection_id: id.clone(),
                     name: name.clone(),
                     driver: DbDriver::Postgres,
-                    database: database.clone(),
+                    database: resolved_database,
                     server_version: format!("PostgreSQL {}", opened.server_version),
                     read_only: false,
                 };
@@ -1093,13 +1438,42 @@ fn close_session(session: Arc<ActiveSession>) {
 
 struct ConnectingGuard<'a> {
     manager: &'a ConnectionManager,
-    connection_id: ConnectionId,
+    key: SessionKey,
 }
 
 impl Drop for ConnectingGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut connecting) = self.manager.connecting.lock() {
-            connecting.remove(&self.connection_id);
+            connecting.remove(&self.key);
+        }
+    }
+}
+
+fn default_database_for(config: &ConnectionConfig) -> String {
+    match config {
+        ConnectionConfig::Postgres { database, .. } => database.clone(),
+        ConnectionConfig::Sqlite { .. } => "main".to_owned(),
+    }
+}
+
+fn resolve_session_database(
+    config: &ConnectionConfig,
+    requested: Option<&str>,
+) -> Result<String, AppError> {
+    let requested = requested.map(str::trim).filter(|value| !value.is_empty());
+    match config {
+        ConnectionConfig::Sqlite { .. } => {
+            if let Some(database) = requested {
+                if database != "main" {
+                    return Err(AppError::invalid_request(
+                        "SQLite connections only support the 'main' database.",
+                    ));
+                }
+            }
+            Ok("main".to_owned())
+        }
+        ConnectionConfig::Postgres { database, .. } => {
+            Ok(requested.unwrap_or(database).to_owned())
         }
     }
 }
@@ -1108,6 +1482,13 @@ fn history_path_in(config_path: &Path) -> PathBuf {
     match config_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(HISTORY_FILE_NAME),
         _ => PathBuf::from(HISTORY_FILE_NAME),
+    }
+}
+
+fn workspace_path_in(config_path: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(WORKSPACE_FILE_NAME),
+        _ => PathBuf::from(WORKSPACE_FILE_NAME),
     }
 }
 
@@ -1289,7 +1670,11 @@ mod tests {
         assert!(read_only_info.read_only);
         {
             let active = manager.active.lock().expect("active lock");
-            let session = active.get(&id).expect("active read-only session");
+            let key = SessionKey {
+                connection_id: id.clone(),
+                database: "main".to_owned(),
+            };
+            let session = active.get(&key).expect("active read-only session");
             let ActiveConnection::Sqlite(sqlite) = &session.connection else {
                 panic!("expected SQLite session");
             };
@@ -1324,6 +1709,7 @@ mod tests {
         QueryRequest {
             query_id: Uuid::new_v4().to_string(),
             connection_id: connection_id.to_owned(),
+            database_name: None,
             sql: sql.to_owned(),
             row_cap,
         }
@@ -2261,6 +2647,7 @@ mod tests {
 
         let update = BatchUpdateRequest {
             connection_id: id.clone(),
+            database_name: None,
             schema: None,
             table: "accounts".to_owned(),
             pk_columns: vec!["id".to_owned()],
@@ -2330,6 +2717,7 @@ mod tests {
         // A stale/missing PK in the second statement rolls back the first.
         let stale = BatchUpdateRequest {
             connection_id: id.clone(),
+            database_name: None,
             schema: None,
             table: "accounts".to_owned(),
             pk_columns: vec!["id".to_owned()],
@@ -2389,6 +2777,7 @@ mod tests {
 
         let multi_match = BatchUpdateRequest {
             connection_id: id.clone(),
+            database_name: None,
             schema: None,
             table: "dups".to_owned(),
             pk_columns: vec!["grp".to_owned()],
@@ -2563,6 +2952,118 @@ mod tests {
             .await
             .expect("follow up");
         assert!(matches!(follow_up.last(), Some(QueryEvent::Finished { .. })));
+    }
+
+    #[tokio::test]
+    async fn session_keys_isolate_connection_and_database_and_sqlite_lists_main() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config_path = ConnectionManager::config_path_in(temp.path());
+        let manager = Arc::new(
+            ConnectionManager::load(config_path, Arc::new(MemoryCredentialStore::default()))
+                .expect("load manager"),
+        );
+        let pg = ConnectionConfig::Postgres {
+            id: String::new(),
+            name: "PG".to_owned(),
+            host: "localhost".to_owned(),
+            port: 5432,
+            database: "app".to_owned(),
+            username: "postgres".to_owned(),
+            ssl_mode: SslMode::Prefer,
+            ssl_root_cert_path: None,
+            connect_timeout_ms: 5_000,
+        };
+        let pg_id = manager.save_connection(pg, None).expect("save pg").id().to_owned();
+        let sqlite = manager
+            .save_connection(sqlite_config("", "/tmp/dbloon-session-test.sqlite", false), None)
+            .expect("save sqlite");
+        let sqlite_id = sqlite.id().to_owned();
+
+        // Same connection with different database resolves to distinct keys.
+        let pg_default = manager
+            .resolve_session_key(&pg_id, None)
+            .expect("default key");
+        let pg_other = manager
+            .resolve_session_key(&pg_id, Some("analytics"))
+            .expect("other key");
+        assert_eq!(pg_default.database, "app");
+        assert_eq!(pg_other.database, "analytics");
+        assert_ne!(pg_default, pg_other);
+
+        // Different connections with the same database name are also distinct.
+        let other_connection = SessionKey {
+            connection_id: "other-connection".to_owned(),
+            database: "app".to_owned(),
+        };
+        assert_ne!(pg_default, other_connection);
+
+        // SQLite always resolves to main and rejects other database names.
+        let sqlite_key = manager
+            .resolve_session_key(&sqlite_id, None)
+            .expect("sqlite key");
+        assert_eq!(sqlite_key.database, "main");
+        assert_eq!(
+            manager
+                .resolve_session_key(&sqlite_id, Some("main"))
+                .expect("sqlite explicit main")
+                .database,
+            "main"
+        );
+        assert!(manager
+            .resolve_session_key(&sqlite_id, Some("other"))
+            .is_err());
+
+        // No live session exists before connect; the lookup is isolated per pair.
+        assert!(!manager.is_connected(&pg_id).expect("not connected"));
+        assert!(!manager
+            .is_database_connected(&pg_id, Some("analytics"))
+            .expect("not connected db"));
+        assert_eq!(
+            manager
+                .list_databases(&sqlite_id)
+                .await
+                .expect("sqlite databases"),
+            vec!["main".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_and_workbook_methods_round_trip_through_manager() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config_path = ConnectionManager::config_path_in(temp.path());
+        let manager = ConnectionManager::load(config_path, Arc::new(MemoryCredentialStore::default()))
+            .expect("load manager");
+        let workbook = manager.workbook_create("Reports").expect("create workbook");
+        let query = manager
+            .workbook_save_query(&workbook.id, "Daily", "SELECT 1")
+            .expect("save query");
+        let tab = WorkspaceTab {
+            id: "tab-1".to_owned(),
+            title: "Query 1".to_owned(),
+            custom_title: None,
+            sql: "SELECT 1".to_owned(),
+            connection_id: None,
+            database_name: Some("main".to_owned()),
+            workbook_id: Some(workbook.id.clone()),
+            workbook_query_id: Some(query.id.clone()),
+            sort_order: 0,
+            is_active: true,
+            cursor_offset: None,
+            updated_at: 0,
+        };
+        manager
+            .workspace_save_tabs(std::slice::from_ref(&tab), Some(&tab.id))
+            .expect("save tabs");
+        let loaded = manager.workspace_load_tabs().expect("load tabs");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].workbook_query_id.as_deref(), Some(query.id.as_str()));
+        assert_eq!(
+            manager
+                .workbook_list_queries(&workbook.id)
+                .expect("list queries")
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod query;
 pub mod schema;
 pub mod update;
 pub mod value;
+pub mod workspace;
 
 pub use connection::{
     ConnectionConfig, ConnectionId, ConnectionInfo, ConnectionTestResult, DbDriver, SslMode,
@@ -19,3 +20,4 @@ pub use history::{HistoryStatus, QueryHistoryEntry};
 pub use schema::{ColumnMeta, NodeId, RelationInfo, SchemaNode, SchemaNodeKind};
 pub use update::{BatchUpdateRequest, BatchUpdateResult, RowUpdate, UpdateAssignment};
 pub use value::CellValue;
+pub use workspace::{Workbook, WorkbookQuery, WorkspaceTab};

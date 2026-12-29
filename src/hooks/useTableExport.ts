@@ -7,6 +7,7 @@ import { generateUuidV4 } from "../utils/uuid";
 
 export type RunTableExportArgs = {
   connectionId: ConnectionId;
+  databaseName?: string | null;
   tableName: string;
   format: ExportFormat;
   sql: string;
@@ -31,6 +32,7 @@ export async function runTableExport(args: RunTableExportArgs): Promise<void> {
   try {
     const result = await queryExport({
       connectionId: args.connectionId,
+      databaseName: args.databaseName ?? null,
       sql: args.sql,
       format: args.format,
       destinationPath: args.destinationPath,

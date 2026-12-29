@@ -15,9 +15,12 @@ type ManagerState<'a> = State<'a, Arc<ConnectionManager>>;
 pub async fn schema_get_roots(
     state: ManagerState<'_>,
     connection_id: ConnectionId,
+    database_name: Option<String>,
 ) -> Result<Vec<SchemaNode>, AppError> {
     let manager = Arc::clone(&state);
-    manager.schema_get_roots(&connection_id).await
+    manager
+        .schema_get_roots_in(&connection_id, database_name.as_deref())
+        .await
 }
 
 /// Lazily loads the immediate children of a schema tree node.
@@ -25,10 +28,13 @@ pub async fn schema_get_roots(
 pub async fn schema_get_children(
     state: ManagerState<'_>,
     connection_id: ConnectionId,
+    database_name: Option<String>,
     node_id: NodeId,
 ) -> Result<Vec<SchemaNode>, AppError> {
     let manager = Arc::clone(&state);
-    manager.schema_get_children(&connection_id, &node_id).await
+    manager
+        .schema_get_children_in(&connection_id, database_name.as_deref(), &node_id)
+        .await
 }
 
 /// Returns ordered column metadata for a table, view, or materialized view node.
@@ -36,10 +42,13 @@ pub async fn schema_get_children(
 pub async fn schema_get_columns(
     state: ManagerState<'_>,
     connection_id: ConnectionId,
+    database_name: Option<String>,
     node_id: NodeId,
 ) -> Result<Vec<ColumnMeta>, AppError> {
     let manager = Arc::clone(&state);
-    manager.schema_get_columns(&connection_id, &node_id).await
+    manager
+        .schema_get_columns_in(&connection_id, database_name.as_deref(), &node_id)
+        .await
 }
 
 /// Resolves a table/view by name and returns its column and primary-key metadata.
@@ -47,11 +56,12 @@ pub async fn schema_get_columns(
 pub async fn schema_get_relation_info(
     state: ManagerState<'_>,
     connection_id: ConnectionId,
+    database_name: Option<String>,
     schema: Option<String>,
     name: String,
 ) -> Result<RelationInfo, AppError> {
     let manager = Arc::clone(&state);
     manager
-        .schema_get_relation_info(&connection_id, schema, name)
+        .schema_get_relation_info_in(&connection_id, database_name.as_deref(), schema, name)
         .await
 }

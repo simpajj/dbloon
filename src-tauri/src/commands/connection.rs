@@ -70,7 +70,7 @@ pub async fn connect(
     manager.connect(&connection_id).await
 }
 
-/// Closes an active connection. Idempotent for unknown/already-closed IDs.
+/// Closes an active connection (all databases). Idempotent for unknown IDs.
 #[tauri::command]
 pub async fn disconnect(
     state: ManagerState<'_>,
@@ -78,4 +78,15 @@ pub async fn disconnect(
 ) -> Result<(), AppError> {
     let manager = Arc::clone(&state);
     run_blocking(move || manager.disconnect(&connection_id)).await
+}
+
+/// Lists selectable databases for a connection. PostgreSQL queries
+/// `pg_database`; SQLite returns `["main"]`.
+#[tauri::command]
+pub async fn list_databases(
+    state: ManagerState<'_>,
+    connection_id: ConnectionId,
+) -> Result<Vec<String>, AppError> {
+    let manager = Arc::clone(&state);
+    manager.list_databases(&connection_id).await
 }

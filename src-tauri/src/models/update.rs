@@ -32,6 +32,9 @@ pub struct RowUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct BatchUpdateRequest {
     pub connection_id: ConnectionId,
+    /// Target database for the update. `None` uses the connection default.
+    #[serde(default)]
+    pub database_name: Option<String>,
     pub schema: Option<String>,
     pub table: String,
     pub pk_columns: Vec<String>,

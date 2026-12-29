@@ -30,11 +30,13 @@ const EMPTY_COLUMNS: ColumnMeta[] = [];
 
 export function ExportTableModal({
   connectionId,
+  databaseName = null,
   node,
   schemaHint,
   onClose,
 }: {
   connectionId: ConnectionId;
+  databaseName?: string | null;
   node: SchemaTreeNode;
   schemaHint: string | null;
   onClose: () => void;
@@ -59,7 +61,7 @@ export function ExportTableModal({
     setLoadError(null);
     setRelation(null);
     setDialogError(null);
-    getRelationInfo(connectionId, schemaHint, node.name)
+    getRelationInfo(connectionId, schemaHint, node.name, databaseName)
       .then((info) => {
         if (cancelled) return;
         setRelation(info);
@@ -76,7 +78,7 @@ export function ExportTableModal({
     return () => {
       cancelled = true;
     };
-  }, [connectionId, schemaHint, node.name, reloadKey]);
+  }, [connectionId, databaseName, schemaHint, node.name, reloadKey]);
 
   const columns = relation?.columns ?? EMPTY_COLUMNS;
   const selectedColumns = useMemo(
@@ -151,6 +153,7 @@ export function ExportTableModal({
       }
       void runTableExport({
         connectionId,
+        databaseName,
         tableName: relation.name,
         format,
         sql: query.sql,

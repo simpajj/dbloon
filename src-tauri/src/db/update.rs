@@ -225,6 +225,7 @@ mod tests {
     fn request_with_rows(rows: Vec<RowUpdate>) -> BatchUpdateRequest {
         BatchUpdateRequest {
             connection_id: "conn".to_owned(),
+            database_name: None,
             schema: None,
             table: "items".to_owned(),
             pk_columns: vec!["id".to_owned()],

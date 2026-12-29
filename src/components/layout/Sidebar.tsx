@@ -5,6 +5,7 @@ import { Icon } from "../common/Icons";
 import { Modal } from "../common/Modal";
 import { Spinner } from "../common/Spinner";
 import { SchemaTree } from "../schema/SchemaTree";
+import { WorkbooksPanel } from "../workbooks/WorkbooksPanel";
 import { useQueryExecution } from "../../hooks/useQueryExecution";
 import { useConnectionsStore } from "../../stores/connections";
 import { useQueriesStore } from "../../stores/queries";
@@ -39,6 +40,19 @@ export function Sidebar() {
 
   const activeConfig = configs.find((config) => config.id === activeId) ?? null;
   const connected = !!session;
+
+  const [sidebarView, setSidebarView] = useState<"schema" | "workbooks">("schema");
+  const activeTab = useQueriesStore((state) =>
+    state.tabs.find((tab) => tab.id === state.activeTabId) ?? state.tabs[0],
+  );
+  const effectiveDatabase = (() => {
+    if (!activeConfig) return null;
+    if (activeConfig.driver === "sqlite") return "main";
+    if (activeTab?.connectionId === activeId && activeTab?.databaseName) {
+      return activeTab.databaseName;
+    }
+    return activeConfig.database;
+  })();
 
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
@@ -106,7 +120,9 @@ export function Sidebar() {
     const schema = useSchemaTreeStore.getState();
     const qualified = schema.getQualifiedName(activeId, node.id) ?? quoteIdentifier(node.name);
     const sql = `SELECT * FROM ${qualified} LIMIT 100;`;
-    const tabId = useQueriesStore.getState().createTab(activeId, sql);
+    const tabId = useQueriesStore
+      .getState()
+      .createTab(activeId, sql, { databaseName: effectiveDatabase });
     void execute(tabId, sql);
   };
 
@@ -258,21 +274,56 @@ export function Sidebar() {
         ) : null}
       </div>
 
-      <div className="flex h-7 shrink-0 items-center justify-between border-b border-border px-2.5">
-        <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-muted">
-          Schema
-        </span>
-        {connected && activeConfig ? (
-          <span className="max-w-[130px] truncate text-[10px] text-faint" title={activeConfig.name}>
+      <div className="flex h-7 shrink-0 items-center justify-between border-b border-border px-1.5">
+        <div
+          role="tablist"
+          aria-label="Sidebar view"
+          className="flex h-[21px] items-center rounded-[5px] border border-border bg-bg p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarView === "schema"}
+            className={`h-full rounded-[3px] px-2 text-[10px] font-medium ${
+              sidebarView === "schema"
+                ? "bg-[var(--active)] text-fg"
+                : "text-muted hover:text-fg"
+            }`}
+            onClick={() => setSidebarView("schema")}
+          >
+            Schema
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarView === "workbooks"}
+            className={`h-full rounded-[3px] px-2 text-[10px] font-medium ${
+              sidebarView === "workbooks"
+                ? "bg-[var(--active)] text-fg"
+                : "text-muted hover:text-fg"
+            }`}
+            onClick={() => setSidebarView("workbooks")}
+          >
+            Workbooks
+          </button>
+        </div>
+        {sidebarView === "schema" && connected && activeConfig ? (
+          <span
+            className="max-w-[130px] truncate px-1 text-[10px] text-faint"
+            title={activeConfig.name}
+          >
             {activeConfig.name || "Untitled"}
           </span>
         ) : null}
       </div>
 
-      {activeId ? (
+      {sidebarView === "workbooks" ? (
+        <WorkbooksPanel />
+      ) : activeId ? (
         <SchemaTree
           connectionId={activeId}
           connected={connected}
+          databaseName={effectiveDatabase}
           onOpenRelation={handleOpenRelation}
         />
       ) : (

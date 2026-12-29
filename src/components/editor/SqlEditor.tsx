@@ -9,6 +9,7 @@ import type { DbDriver } from "../../bindings";
 import { Icon } from "../common/Icons";
 import { Spinner } from "../common/Spinner";
 import { useConnectionsStore } from "../../stores/connections";
+import { useDatabases } from "../../hooks/useDatabases";
 import {
   buildAutocompleteSchema,
   useSchemaTreeStore,
@@ -18,6 +19,7 @@ import type { QueryTab } from "../../types/ui";
 import { createActionGate, RUN_REQUEST_EVENT } from "../../utils/appActions";
 import { EXPLAIN_REQUEST_EVENT } from "../../utils/explain";
 import { extractStatement } from "../../utils/sql";
+import { tabConnectionBadge } from "../../utils/tabs";
 
 const highlightStyle = HighlightStyle.define([
   { tag: tags.keyword, color: "var(--syntax-keyword)" },
@@ -86,6 +88,9 @@ export function SqlEditor({
   onExplainAnalyzeChange,
   onCancel,
   onSqlChange,
+  onDatabaseChange,
+  onSaveToWorkbook,
+  onSaveWorkbook,
 }: {
   tab: QueryTab;
   onExecute: (sql: string) => void;
@@ -93,6 +98,9 @@ export function SqlEditor({
   onExplainAnalyzeChange: (analyze: boolean) => void;
   onCancel: () => void;
   onSqlChange: (sql: string) => void;
+  onDatabaseChange: (databaseName: string) => void;
+  onSaveToWorkbook: () => void;
+  onSaveWorkbook: () => void;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -108,17 +116,42 @@ export function SqlEditor({
   runningRef.current = tab.running;
 
   const connectionId = tab.connectionId;
-  const driver: DbDriver = useConnectionsStore((state) => {
-    if (!connectionId) return "postgres";
-    return state.configs.find((config) => config.id === connectionId)?.driver ?? "postgres";
-  });
+  const connectionConfig = useConnectionsStore((state) =>
+    connectionId
+      ? state.configs.find((config) => config.id === connectionId)
+      : undefined,
+  );
+  const driver: DbDriver = connectionConfig?.driver ?? "postgres";
   const connected = useConnectionsStore((state) =>
     connectionId ? !!state.sessions[connectionId] : false,
   );
-  const connectionName = useConnectionsStore((state) => {
-    if (!connectionId) return "No connection";
-    return state.configs.find((config) => config.id === connectionId)?.name || "Untitled";
+  const connectionBadge = tabConnectionBadge(
+    connectionId,
+    connectionConfig?.name ?? null,
+    connected,
+  );
+  const connectionName = connectionBadge.label;
+  const effectiveDatabase =
+    driver === "sqlite"
+      ? "main"
+      : (tab.databaseName ??
+        (connectionConfig?.driver === "postgres"
+          ? connectionConfig.database
+          : null));
+  const {
+    databases,
+    loading: databasesLoading,
+    error: databasesError,
+  } = useDatabases({
+    connectionId,
+    driver,
+    connected,
+    effectiveDatabase,
   });
+  const workbookLinked = !!(tab.workbookId && tab.workbookQueryId);
+  const workbookDirty =
+    workbookLinked &&
+    (tab.workbookSavedSql === null || tab.workbookSavedSql !== tab.sql);
   const schemaTree = useSchemaTreeStore((state) =>
     connectionId ? state.trees[connectionId] : undefined,
   );
@@ -312,19 +345,87 @@ export function SqlEditor({
             <span className={tab.explainAnalyze ? "text-fg/80" : undefined}>ANALYZE</span>
           </label>
         ) : null}
+        <label
+          className="ml-1 flex items-center gap-1 text-[10px] text-faint"
+          title={
+            databasesError
+              ? `Could not load databases: ${databasesError.message}`
+              : "Database for this tab"
+          }
+        >
+          <span>DB</span>
+          <select
+            aria-label="Database"
+            className="input h-[22px] w-auto max-w-[150px] py-0 text-[10px]"
+            value={effectiveDatabase ?? ""}
+            disabled={
+              driver === "sqlite" ||
+              !connectionId ||
+              !connected ||
+              (databasesLoading && databases.length === 0)
+            }
+            onChange={(event) => onDatabaseChange(event.target.value)}
+          >
+            {effectiveDatabase === null ? (
+              <option value="">Default</option>
+            ) : null}
+            {databases.map((database) => (
+              <option key={database} value={database}>
+                {database}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="btn h-[22px] px-1.5 text-[10px]"
+          title="Save this tab's SQL to a workbook"
+          onClick={onSaveToWorkbook}
+        >
+          Save to Workbook…
+        </button>
+        {workbookLinked ? (
+          <button
+            type="button"
+            className="btn h-[22px] px-1.5 text-[10px]"
+            title={
+              workbookDirty
+                ? "Save changes to the linked workbook query (⌘S)"
+                : "Saved in workbook — save again (⌘S)"
+            }
+            onClick={onSaveWorkbook}
+          >
+            <span
+              className={`inline-block h-1.5 w-1.5 rounded-full ${
+                workbookDirty ? "bg-warn" : "bg-success"
+              }`}
+            />
+            {workbookDirty ? "Unsaved" : "Saved"}
+          </button>
+        ) : null}
         <span className="ml-1 hidden truncate text-[10px] text-faint lg:inline">
-          ⌘↵ run · ⌘⇧E explain · ⌘. cancel · ⌘K switch · ⌘T new tab · ⌘W close
+          ⌘↵ run · ⌘⇧E explain · ⌘. cancel · ⌘S save · ⌘K switch · ⌘T new tab
         </span>
         <span
-          className="ml-auto flex min-w-0 items-center gap-1.5 text-[10px] text-muted"
-          title={connectionName}
+          className={`ml-auto flex min-w-0 items-center gap-1.5 text-[10px] ${
+            connectionBadge.disconnected ? "text-warn" : "text-muted"
+          }`}
+          title={
+            connectionBadge.disconnected
+              ? `${connectionName} (disconnected — right-click the tab to reassign)`
+              : connectionName
+          }
         >
           <span
             className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
-              connected ? "bg-success" : "bg-faint"
+              connectionBadge.disconnected
+                ? "bg-warn"
+                : connected
+                  ? "bg-success"
+                  : "bg-faint"
             }`}
           />
-          <span className="max-w-[160px] truncate">{connectionName}</span>
+          <span className="max-w-[140px] truncate">{connectionName}</span>
         </span>
       </div>
       <div ref={parentRef} className="min-h-0 flex-1 overflow-hidden" />

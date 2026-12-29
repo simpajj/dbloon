@@ -44,7 +44,13 @@ export type ExportJobState = {
 export type QueryTab = {
   id: string;
   title: string;
+  customTitle: string | null;
   connectionId: ConnectionId | null;
+  databaseName: string | null;
+  workbookId: string | null;
+  workbookQueryId: string | null;
+  workbookSavedSql: string | null;
+  cursorOffset: number | null;
   sql: string;
   queryId: string | null;
   running: boolean;

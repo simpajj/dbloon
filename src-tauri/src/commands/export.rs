@@ -17,12 +17,20 @@ type ManagerState<'a> = State<'a, Arc<ConnectionManager>>;
 pub async fn query_export(
     state: ManagerState<'_>,
     connection_id: ConnectionId,
+    database_name: Option<String>,
     sql: String,
     format: ExportFormat,
     destination_path: String,
     query_id: QueryId,
 ) -> Result<QueryExportResult, AppError> {
     state
-        .export_query(connection_id, sql, format, destination_path, query_id)
+        .export_query_in_database(
+            connection_id,
+            database_name,
+            sql,
+            format,
+            destination_path,
+            query_id,
+        )
         .await
 }

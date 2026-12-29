@@ -234,10 +234,12 @@ function TreeRow({
 export function SchemaTree({
   connectionId,
   connected,
+  databaseName = null,
   onOpenRelation,
 }: {
   connectionId: ConnectionId;
   connected: boolean;
+  databaseName?: string | null;
   onOpenRelation: (node: SchemaTreeNode) => void;
 }) {
   const tree = useSchemaTreeStore((state) => state.trees[connectionId]);
@@ -303,10 +305,14 @@ export function SchemaTree({
 
   useEffect(() => {
     if (!connected) return;
-    if (!tree || tree.rootsState === "idle") {
-      void loadRoots(connectionId);
+    if (
+      !tree ||
+      tree.databaseName !== databaseName ||
+      tree.rootsState === "idle"
+    ) {
+      void loadRoots(connectionId, databaseName);
     }
-  }, [connected, connectionId, tree, loadRoots]);
+  }, [connected, connectionId, databaseName, tree, loadRoots]);
 
   const search = tree?.search ?? "";
   const searchActive = search.trim().length > 0;
@@ -344,7 +350,7 @@ export function SchemaTree({
           type="button"
           className="btn btn-ghost btn-icon"
           title="Refresh schema"
-          onClick={() => void refresh(connectionId)}
+          onClick={() => void refresh(connectionId, databaseName)}
         >
           <Icon name="refresh" />
         </button>
@@ -365,7 +371,7 @@ export function SchemaTree({
             <button
               type="button"
               className="btn mt-1.5 h-[19px] text-[10px]"
-              onClick={() => void refresh(connectionId)}
+              onClick={() => void refresh(connectionId, databaseName)}
             >
               Retry
             </button>
@@ -383,8 +389,12 @@ export function SchemaTree({
                 expandedMap={tree.expanded}
                 searchActive={searchActive}
                 columnErrors={tree.columnErrors}
-                onToggle={(nodeId) => void toggleNode(connectionId, nodeId)}
-                onRetry={(nodeId) => void retryNode(connectionId, nodeId)}
+                onToggle={(nodeId) =>
+                  void toggleNode(connectionId, nodeId, databaseName)
+                }
+                onRetry={(nodeId) =>
+                  void retryNode(connectionId, nodeId, databaseName)
+                }
                 onOpenRelation={onOpenRelation}
                 onExportRelation={openExport}
                 onContextMenu={openContextMenu}
@@ -431,8 +441,9 @@ export function SchemaTree({
 
       {exportTarget ? (
         <ExportTableModal
-          key={exportTarget.node.id}
+          key={`${databaseName ?? ""}:${exportTarget.node.id}`}
           connectionId={connectionId}
+          databaseName={databaseName}
           node={exportTarget.node}
           schemaHint={exportTarget.schema}
           onClose={() => setExportTarget(null)}

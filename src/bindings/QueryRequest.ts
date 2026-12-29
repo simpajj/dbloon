@@ -2,6 +2,11 @@
 
 export type QueryRequest = { queryId: string, connectionId: string, 
 /**
+ * Target database for this tab's query. `None` uses the connection's
+ * configured default database (or `"main"` for SQLite).
+ */
+databaseName: string | null, 
+/**
  * Exactly one SQL statement.
  */
 sql: string, 

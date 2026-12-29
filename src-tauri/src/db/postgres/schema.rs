@@ -9,6 +9,22 @@ use crate::db::schema::{
 use crate::error::{AppError, ErrorCode};
 use crate::models::{ColumnMeta, RelationInfo, SchemaNodeKind};
 
+/// Lists connectable, non-template databases on this PostgreSQL cluster.
+pub async fn list_databases(client: &Client) -> Result<Vec<String>, AppError> {
+    let rows = client
+        .query(
+            "SELECT datname
+             FROM pg_catalog.pg_database
+             WHERE datistemplate = false
+               AND datallowconn = true
+             ORDER BY datname",
+            &[],
+        )
+        .await
+        .map_err(map_schema_error)?;
+    Ok(rows.into_iter().map(|row| row.get(0)).collect())
+}
+
 pub async fn get_roots(client: &Client) -> Result<Vec<SchemaChild>, AppError> {
     let rows = client
         .query(

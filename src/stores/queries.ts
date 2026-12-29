@@ -7,6 +7,7 @@ import type {
   QueryEvent,
   QueryExportResult,
   QueryRequest,
+  WorkspaceTab,
 } from "../bindings";
 import type { QueryTab, ResultView } from "../types/ui";
 import type { ExplainPlan } from "../utils/explain";
@@ -21,14 +22,64 @@ import {
 let tabSequence = 0;
 let titleSequence = 0;
 
-function createTabData(connectionId: ConnectionId | null, sql = ""): QueryTab {
+type CreateTabOptions = {
+  databaseName?: string | null;
+  customTitle?: string | null;
+  workbookId?: string | null;
+  workbookQueryId?: string | null;
+  workbookSavedSql?: string | null;
+};
+
+function createTabData(
+  connectionId: ConnectionId | null,
+  sql = "",
+  options: CreateTabOptions = {},
+): QueryTab {
   tabSequence += 1;
   titleSequence += 1;
   return {
-    id: `tab-${tabSequence}`,
+    id: `tab-${generateUuidV4()}`,
     title: `Query ${titleSequence}`,
+    customTitle: options.customTitle ?? null,
     connectionId,
+    databaseName: options.databaseName ?? null,
+    workbookId: options.workbookId ?? null,
+    workbookQueryId: options.workbookQueryId ?? null,
+    workbookSavedSql: options.workbookSavedSql ?? null,
+    cursorOffset: null,
     sql,
+    queryId: null,
+    running: false,
+    canceling: false,
+    columns: [],
+    batches: [],
+    rowCount: 0,
+    stats: null,
+    error: null,
+    lastExecutedSql: null,
+    edits: {},
+    reviewOpen: false,
+    explain: null,
+    resultView: "results",
+    runKind: null,
+    explainAnalyze: true,
+    exportState: null,
+  };
+}
+
+function tabFromWorkspace(saved: WorkspaceTab): QueryTab {
+  return {
+    id: saved.id,
+    title: saved.title || "Query",
+    customTitle: saved.customTitle,
+    connectionId: saved.connectionId,
+    databaseName: saved.databaseName,
+    workbookId: saved.workbookId,
+    workbookQueryId: saved.workbookQueryId,
+    workbookSavedSql:
+      saved.workbookId && saved.workbookQueryId ? saved.sql : null,
+    cursorOffset: saved.cursorOffset,
+    sql: saved.sql,
     queryId: null,
     running: false,
     canceling: false,
@@ -57,11 +108,34 @@ export type QueriesState = {
   tabs: QueryTab[];
   activeTabId: string;
 
-  createTab: (connectionId: ConnectionId | null, sql?: string) => string;
+  createTab: (
+    connectionId: ConnectionId | null,
+    sql?: string,
+    options?: CreateTabOptions,
+  ) => string;
   closeTab: (tabId: string) => string;
   setActiveTab: (tabId: string) => void;
+  moveTab: (tabId: string, targetIndex: number) => void;
+  restoreTabs: (saved: WorkspaceTab[]) => void;
   updateSql: (tabId: string, sql: string) => void;
-  setTabConnection: (tabId: string, connectionId: ConnectionId | null) => void;
+  setCursorOffset: (tabId: string, cursorOffset: number | null) => void;
+  setTabCustomTitle: (tabId: string, customTitle: string | null) => void;
+  setTabConnection: (
+    tabId: string,
+    connectionId: ConnectionId | null,
+    databaseName?: string | null,
+  ) => void;
+  setTabDatabase: (tabId: string, databaseName: string | null) => void;
+  linkTabToWorkbook: (
+    tabId: string,
+    link: {
+      workbookId: string;
+      workbookQueryId: string;
+      savedSql: string;
+      customTitle?: string | null;
+    },
+  ) => void;
+  markWorkbookSaved: (tabId: string, workbookQueryId: string, savedSql: string) => void;
   syncConnection: (connectionId: ConnectionId | null) => void;
   clearTabError: (tabId: string) => void;
   setTabError: (tabId: string, error: AppError) => void;
@@ -116,8 +190,8 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
   tabs: [initialTab],
   activeTabId: initialTab.id,
 
-  createTab: (connectionId, sql = "") => {
-    const tab = createTabData(connectionId, sql);
+  createTab: (connectionId, sql = "", options = {}) => {
+    const tab = createTabData(connectionId, sql, options);
     set((state) => ({
       tabs: [...state.tabs, tab],
       activeTabId: tab.id,
@@ -132,7 +206,9 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     const closed = state.tabs[index];
     const remaining = state.tabs.filter((tab) => tab.id !== tabId);
     if (remaining.length === 0) {
-      const fresh = createTabData(closed.connectionId);
+      const fresh = createTabData(closed.connectionId, "", {
+        databaseName: closed.databaseName,
+      });
       set({ tabs: [fresh], activeTabId: fresh.id });
       return fresh.id;
     }
@@ -150,25 +226,122 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     set({ activeTabId: tabId });
   },
 
+  moveTab: (tabId, targetIndex) => {
+    set((state) => {
+      const index = state.tabs.findIndex((tab) => tab.id === tabId);
+      if (index === -1) return {};
+      const bounded = Math.max(0, Math.min(targetIndex, state.tabs.length - 1));
+      if (bounded === index) return {};
+      const tabs = [...state.tabs];
+      const [moved] = tabs.splice(index, 1);
+      tabs.splice(bounded, 0, moved);
+      return { tabs };
+    });
+  },
+
+  restoreTabs: (saved) => {
+    if (saved.length === 0) return;
+    let maxTitleSequence = 0;
+    for (const item of saved) {
+      const match = /^Query (\d+)$/.exec(item.title);
+      if (match) {
+        maxTitleSequence = Math.max(maxTitleSequence, Number(match[1]));
+      }
+    }
+    titleSequence = maxTitleSequence;
+    const tabs = saved.map(tabFromWorkspace);
+    const active = saved.find((item) => item.isActive);
+    const activeTabId =
+      (active && tabs.find((item) => item.id === active.id)?.id) ?? tabs[0].id;
+    set({ tabs, activeTabId });
+  },
+
   updateSql: (tabId, sql) => {
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) => (tab.sql === sql ? tab : { ...tab, sql })),
     }));
   },
 
-  setTabConnection: (tabId, connectionId) => {
+  setCursorOffset: (tabId, cursorOffset) => {
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) =>
-        tab.connectionId === connectionId ? tab : { ...tab, connectionId },
+        tab.cursorOffset === cursorOffset ? tab : { ...tab, cursorOffset },
       ),
     }));
   },
 
+  setTabCustomTitle: (tabId, customTitle) => {
+    const trimmed = customTitle?.trim();
+    const nextTitle = trimmed ? trimmed : null;
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.customTitle === nextTitle ? tab : { ...tab, customTitle: nextTitle },
+      ),
+    }));
+  },
+
+  setTabConnection: (tabId, connectionId, databaseName) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (tab.connectionId === connectionId) {
+          if (databaseName === undefined || tab.databaseName === databaseName) return tab;
+          return { ...tab, databaseName };
+        }
+        return {
+          ...tab,
+          connectionId,
+          databaseName: databaseName === undefined ? null : databaseName,
+        };
+      }),
+    }));
+  },
+
+  setTabDatabase: (tabId, databaseName) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.databaseName === databaseName ? tab : { ...tab, databaseName },
+      ),
+    }));
+  },
+
+  linkTabToWorkbook: (tabId, link) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => ({
+        ...tab,
+        workbookId: link.workbookId,
+        workbookQueryId: link.workbookQueryId,
+        workbookSavedSql: link.savedSql,
+        customTitle:
+          link.customTitle === undefined ? tab.customTitle : link.customTitle,
+      })),
+    }));
+  },
+
+  markWorkbookSaved: (tabId, workbookQueryId, savedSql) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (
+          tab.workbookQueryId === workbookQueryId &&
+          tab.workbookSavedSql === savedSql
+        ) {
+          return tab;
+        }
+        return {
+          ...tab,
+          workbookId: tab.workbookId,
+          workbookQueryId,
+          workbookSavedSql: savedSql,
+        };
+      }),
+    }));
+  },
+
   syncConnection: (connectionId) => {
+    if (!connectionId) return;
     set((state) => {
       let changed = false;
       const tabs = state.tabs.map((tab) => {
-        if (tab.running || tab.connectionId === connectionId) return tab;
+        if (tab.running || tab.connectionId !== null) return tab;
         changed = true;
         return { ...tab, connectionId };
       });
@@ -203,6 +376,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     const request: QueryRequest = {
       queryId,
       connectionId: tab.connectionId,
+      databaseName: tab.databaseName,
       sql,
       rowCap: null,
     };
@@ -237,6 +411,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     const request: QueryRequest = {
       queryId,
       connectionId: tab.connectionId,
+      databaseName: tab.databaseName,
       sql: explainSql,
       rowCap: null,
     };

@@ -35,3 +35,7 @@ export function connect(connectionId: ConnectionId): Promise<ConnectionInfo> {
 export function disconnect(connectionId: ConnectionId): Promise<void> {
   return invokeCommand<void>("disconnect", { connectionId });
 }
+
+export function listDatabases(connectionId: ConnectionId): Promise<string[]> {
+  return invokeCommand<string[]>("list_databases", { connectionId });
+}

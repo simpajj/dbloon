@@ -38,10 +38,14 @@ export async function chooseExportDestination(
 
 export function queryExport(args: {
   connectionId: ConnectionId;
+  databaseName?: string | null;
   sql: string;
   format: ExportFormat;
   destinationPath: string;
   queryId: string;
 }): Promise<QueryExportResult> {
-  return invokeCommand<QueryExportResult>("query_export", args);
+  return invokeCommand<QueryExportResult>("query_export", {
+    ...args,
+    databaseName: args.databaseName ?? null,
+  });
 }

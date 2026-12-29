@@ -7,31 +7,46 @@ import type {
 } from "../bindings";
 import { invokeCommand } from "./invoke";
 
-export function schemaGetRoots(connectionId: ConnectionId): Promise<SchemaNode[]> {
-  return invokeCommand<SchemaNode[]>("schema_get_roots", { connectionId });
+export function schemaGetRoots(
+  connectionId: ConnectionId,
+  databaseName: string | null = null,
+): Promise<SchemaNode[]> {
+  return invokeCommand<SchemaNode[]>("schema_get_roots", { connectionId, databaseName });
 }
 
 export function schemaGetChildren(
   connectionId: ConnectionId,
   nodeId: NodeId,
+  databaseName: string | null = null,
 ): Promise<SchemaNode[]> {
-  return invokeCommand<SchemaNode[]>("schema_get_children", { connectionId, nodeId });
+  return invokeCommand<SchemaNode[]>("schema_get_children", {
+    connectionId,
+    databaseName,
+    nodeId,
+  });
 }
 
 export function schemaGetColumns(
   connectionId: ConnectionId,
   nodeId: NodeId,
+  databaseName: string | null = null,
 ): Promise<ColumnMeta[]> {
-  return invokeCommand<ColumnMeta[]>("schema_get_columns", { connectionId, nodeId });
+  return invokeCommand<ColumnMeta[]>("schema_get_columns", {
+    connectionId,
+    databaseName,
+    nodeId,
+  });
 }
 
 export function schemaGetRelationInfo(
   connectionId: ConnectionId,
   schema: string | null,
   name: string,
+  databaseName: string | null = null,
 ): Promise<RelationInfo> {
   return invokeCommand<RelationInfo>("schema_get_relation_info", {
     connectionId,
+    databaseName,
     schema,
     name,
   });
