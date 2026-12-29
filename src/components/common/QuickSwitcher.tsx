@@ -7,13 +7,20 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
-import type { ConnectionConfig, QueryHistoryEntry } from "../../bindings";
+import type {
+  ConnectionConfig,
+  QueryHistoryEntry,
+  Workbook,
+  WorkbookQuery,
+} from "../../bindings";
 import { historyClear, historyDelete, historyList } from "../../api/history";
 import { normalizeAppError } from "../../api/invoke";
 import { useQueryExecution } from "../../hooks/useQueryExecution";
 import { useConnectionsStore } from "../../stores/connections";
 import { useQueriesStore } from "../../stores/queries";
 import { useSchemaTreeStore } from "../../stores/schemaTree";
+import { useWorkbooksStore } from "../../stores/workbooks";
+import { openWorkbookQueryInTab } from "../../utils/workbookTabs";
 import type { SchemaTreeNode } from "../../types/ui";
 import {
   buildRelationSelectSql,
@@ -30,10 +37,11 @@ const EMPTY_ROOTS: SchemaTreeNode[] = [];
 type QuickItem =
   | { kind: "relation"; key: string; relation: QuickRelation }
   | { kind: "connection"; key: string; config: ConnectionConfig; connected: boolean }
+  | { kind: "workbook"; key: string; workbook: Workbook; query: WorkbookQuery }
   | { kind: "history"; key: string; entry: QueryHistoryEntry };
 
 type QuickSection = {
-  id: "relations" | "connections" | "history";
+  id: "relations" | "connections" | "workbooks" | "history";
   label: string;
   items: QuickItem[];
   empty: string;
@@ -111,6 +119,13 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
   const tree = useSchemaTreeStore((state) =>
     activeConnectionId ? state.trees[activeConnectionId] : undefined,
   );
+  const workbooks = useWorkbooksStore((state) => state.workbooks);
+  const queriesByWorkbook = useWorkbooksStore(
+    (state) => state.queriesByWorkbook,
+  );
+  const workbooksLoaded = useWorkbooksStore((state) => state.loaded);
+  const workbooksLoading = useWorkbooksStore((state) => state.loading);
+  const loadWorkbooks = useWorkbooksStore((state) => state.load);
   const { execute } = useQueryExecution();
 
   const [query, setQuery] = useState("");
@@ -125,6 +140,10 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
+
+  useEffect(() => {
+    if (!workbooksLoaded && !workbooksLoading) void loadWorkbooks();
+  }, [workbooksLoaded, workbooksLoading, loadWorkbooks]);
 
   useEffect(() => {
     let cancelled = false;
@@ -194,6 +213,28 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
     [history, query],
   );
 
+  const workbookItems: QuickItem[] = [];
+  for (const workbook of workbooks) {
+    for (const savedQuery of queriesByWorkbook[workbook.id] ?? []) {
+      if (
+        matchesQuickQuery(
+          query,
+          savedQuery.title,
+          workbook.name,
+          savedQuery.sql,
+        )
+      ) {
+        workbookItems.push({
+          kind: "workbook",
+          key: `workbook:${savedQuery.id}`,
+          workbook,
+          query: savedQuery,
+        });
+      }
+    }
+  }
+  const filteredWorkbookItems = workbookItems.slice(0, 60);
+
   const relationItems: QuickItem[] = filteredRelations.map((relation) => ({
     kind: "relation",
     key: `relation:${relation.nodeId}`,
@@ -229,6 +270,15 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
       label: "Connections",
       items: connectionItems,
       empty: configs.length === 0 ? "No saved connections" : "No matching connections",
+    },
+    {
+      id: "workbooks",
+      label: "Workbooks",
+      items: filteredWorkbookItems,
+      empty:
+        workbooks.length === 0
+          ? "No saved workbook queries"
+          : "No matching workbook queries",
     },
     {
       id: "history",
@@ -348,6 +398,19 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
       onClose();
       return;
     }
+    if (item.kind === "workbook") {
+      if (pasteIntoActive) {
+        const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
+        if (active && !active.running) {
+          queries.updateSql(active.id, item.query.sql);
+          onClose();
+          return;
+        }
+      }
+      openWorkbookQueryInTab(item.workbook, item.query);
+      onClose();
+      return;
+    }
     if (item.kind === "connection") {
       const connectionId = item.config.id;
       setActive(connectionId);
@@ -452,7 +515,7 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
             className="min-w-0 flex-1 bg-transparent text-[13px] text-fg outline-none placeholder:text-faint"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Jump to a table, view, connection, or past query…"
+            placeholder="Jump to a table, view, connection, workbook query, or past query…"
             spellCheck={false}
             autoComplete="off"
           />
@@ -523,6 +586,26 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
                         ) : null}
                         <span className="shrink-0 rounded-[3px] border border-border bg-bg/50 px-1 text-[9px] uppercase tracking-wide text-muted">
                           {relationKindLabel(item.relation.kind)}
+                        </span>
+                      </div>
+                    );
+                  }
+                  if (item.kind === "workbook") {
+                    return (
+                      <div key={item.key} {...commonProps}>
+                        <span className="shrink-0 text-accent">
+                          <Icon name="folder" size={12} />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[11.5px] font-medium text-fg">
+                            {item.query.title}
+                          </div>
+                          <div className="mt-0.5 truncate text-[9.5px] text-faint">
+                            {item.workbook.name} · {item.query.sql.replace(/\s+/g, " ").trim()}
+                          </div>
+                        </div>
+                        <span className="shrink-0 rounded-[3px] border border-border bg-bg/50 px-1 text-[9px] uppercase tracking-wide text-muted">
+                          Workbook
                         </span>
                       </div>
                     );

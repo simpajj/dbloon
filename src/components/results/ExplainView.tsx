@@ -110,8 +110,7 @@ function NodeBadges({
   driver: ExplainPlan["driver"];
 }) {
   const scanLabel = scanBadgeLabel(node, driver);
-  const highCostLabel =
-    node.selfTimePct !== null && node.selfTimePct > 30 ? "Slow" : "High cost";
+  const highCostLabel = node.slow ? "Slow" : "High cost";
   const highCostTitle =
     node.selfTimePct !== null || node.selfCostPct !== null
       ? `Self time ${node.selfTimePct !== null ? formatPct(node.selfTimePct) : "n/a"} · self cost ${node.selfCostPct !== null ? formatPct(node.selfCostPct) : "n/a"} of root`

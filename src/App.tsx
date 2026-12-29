@@ -12,6 +12,7 @@ import {
   createActionGate,
   EXPORT_REQUEST_EVENT,
   listenForMenuActions,
+  QUICK_SWITCHER_REQUEST_EVENT,
   RUN_REQUEST_EVENT,
   TOGGLE_SIDEBAR_EVENT,
   type AppAction,
@@ -58,11 +59,11 @@ export function App() {
           connections.openCreateDialog();
           return;
         case "export-results":
-          if (dialogOpen) return;
+          if (dialogOpen || !active) return;
           window.dispatchEvent(new Event(EXPORT_REQUEST_EVENT));
           return;
         case "run-query":
-          if (dialogOpen) return;
+          if (dialogOpen || !active) return;
           window.dispatchEvent(new Event(RUN_REQUEST_EVENT));
           return;
         case "cancel-query":
@@ -71,7 +72,7 @@ export function App() {
           }
           return;
         case "explain-query":
-          if (dialogOpen) return;
+          if (dialogOpen || !active) return;
           window.dispatchEvent(new Event(EXPLAIN_REQUEST_EVENT));
           return;
         case "commit-edits":
@@ -130,6 +131,16 @@ export function App() {
       unlisten?.();
     };
   }, [runAction]);
+
+  useEffect(() => {
+    const onQuickSwitcherRequest = () => setQuickSwitcherOpen(true);
+    window.addEventListener(QUICK_SWITCHER_REQUEST_EVENT, onQuickSwitcherRequest);
+    return () =>
+      window.removeEventListener(
+        QUICK_SWITCHER_REQUEST_EVENT,
+        onQuickSwitcherRequest,
+      );
+  }, []);
 
   return (
     <>

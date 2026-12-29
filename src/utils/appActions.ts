@@ -8,6 +8,7 @@ export const MENU_ACTION_EVENT = "menu-action";
 export const RUN_REQUEST_EVENT = "dbloon:run-request";
 export const EXPORT_REQUEST_EVENT = "dbloon:export-request";
 export const TOGGLE_SIDEBAR_EVENT = "dbloon:toggle-sidebar";
+export const QUICK_SWITCHER_REQUEST_EVENT = "dbloon:quick-switcher-request";
 
 export const APP_ACTIONS = [
   "new-tab",

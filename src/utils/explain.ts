@@ -32,6 +32,8 @@ export type ExplainNode = {
   selfCostPct: number | null;
   rowEstimateRatio: number | null;
   rowMismatch: boolean;
+  /** True when the node exceeds the absolute and relative time thresholds. */
+  slow: boolean;
   highCost: boolean;
   scanKind: ExplainScanKind;
   /** Full SQLite EXPLAIN QUERY PLAN detail, or null for PostgreSQL nodes. */
@@ -144,6 +146,10 @@ function rowMismatchRatio(planRows: number | null, actualRows: number | null): n
   return ratio >= 1 ? ratio : 1 / ratio;
 }
 
+/** Minimum absolute time thresholds for flagging a node as slow. */
+const MIN_SLOW_SELF_TIME_MS = 1;
+const MIN_SLOW_ROOT_TIME_MS = 5;
+
 function finalizeNodeTree(root: ExplainNode): void {
   const rootTime = root.totalTimeMs;
   const rootCost = root.totalCost;
@@ -174,8 +180,18 @@ function finalizeNodeTree(root: ExplainNode): void {
     node.rowMismatch = node.rowEstimateRatio !== null && node.rowEstimateRatio > 10;
     node.scanKind = classifyScan(node.nodeType, node.detail);
 
-    const slowByTime = node.selfTimePct !== null && node.selfTimePct > 30;
-    const highByCost = node.selfCostPct !== null && node.selfCostPct > 30;
+    const hasTiming = node.selfTimePct !== null;
+    const slowByTime =
+      node.selfTimePct !== null &&
+      node.selfTimePct > 30 &&
+      node.selfTimeMs !== null &&
+      (node.selfTimeMs >= MIN_SLOW_SELF_TIME_MS ||
+        (rootTime !== null && rootTime >= MIN_SLOW_ROOT_TIME_MS));
+    // Cost estimates alone are too noisy for tiny analyzed queries; only use
+    // them for plan-only EXPLAIN output where runtime timings are unavailable.
+    const highByCost =
+      !hasTiming && node.selfCostPct !== null && node.selfCostPct > 30;
+    node.slow = slowByTime;
     node.highCost = slowByTime || highByCost;
 
     for (const child of node.children) visit(child);
@@ -239,6 +255,7 @@ function parsePostgresNode(raw: Record<string, unknown>, id: string): ExplainNod
     selfCostPct: null,
     rowEstimateRatio: null,
     rowMismatch: false,
+    slow: false,
     highCost: false,
     scanKind: classifyScan(nodeType, null),
     detail: null,
@@ -376,6 +393,7 @@ function createSqliteNode(row: SqliteExplainRow): ExplainNode {
     selfCostPct: null,
     rowEstimateRatio: null,
     rowMismatch: false,
+    slow: false,
     highCost: false,
     scanKind: classifyScan(nodeType, detail),
     detail,

@@ -40,7 +40,7 @@ export function QueryWorkspace() {
   const [saveTargetTabId, setSaveTargetTabId] = useState<string | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
 
-  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
+  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null;
 
   useEffect(() => {
     if (!contextMenu) return;

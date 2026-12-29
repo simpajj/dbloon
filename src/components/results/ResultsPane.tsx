@@ -75,8 +75,7 @@ function EmptyResults({
 export function ResultsPane() {
   const tab = useQueriesStore(
     useShallow((state) => {
-      const active =
-        state.tabs.find((item) => item.id === state.activeTabId) ?? state.tabs[0];
+      const active = state.tabs.find((item) => item.id === state.activeTabId);
       if (!active) return null;
       return {
         id: active.id,

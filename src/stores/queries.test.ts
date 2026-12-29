@@ -9,7 +9,7 @@ const text = (value: string): CellValue => ({ type: "text", value });
 
 describe("staged edits in the queries store", () => {
   beforeEach(() => {
-    useQueriesStore.setState({ tabs: [], activeTabId: "" });
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
   });
 
   it("stages, reverts, discards, and applies committed edits", () => {
@@ -73,7 +73,7 @@ describe("staged edits in the queries store", () => {
 
 describe("explain state in the queries store", () => {
   beforeEach(() => {
-    useQueriesStore.setState({ tabs: [], activeTabId: "" });
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
   });
 
   it("keeps result state while explaining and stores the parsed plan separately", () => {

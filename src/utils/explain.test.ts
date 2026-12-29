@@ -157,6 +157,50 @@ describe("parsePostgresPlan", () => {
     expect(idx.highCost).toBe(true);
   });
 
+  it("does not flag sub-millisecond nodes as slow even when they dominate a tiny plan", () => {
+    const result = parsePostgresPlan(
+      JSON.stringify([
+        {
+          Plan: {
+            "Node Type": "Hash Join",
+            "Startup Cost": 0.01,
+            "Total Cost": 1.1,
+            "Plan Rows": 1,
+            "Actual Rows": 1,
+            "Actual Total Time": 0.015,
+            "Actual Loops": 1,
+            Plans: [
+              {
+                "Node Type": "Seq Scan",
+                "Relation Name": "users",
+                "Startup Cost": 0,
+                "Total Cost": 1,
+                "Plan Rows": 1,
+                "Actual Rows": 1,
+                "Actual Total Time": 0.006,
+                "Actual Loops": 1,
+                Plans: [],
+              },
+            ],
+          },
+          "Planning Time": 0.004,
+          "Execution Time": 0.02,
+        },
+      ]),
+    );
+
+    expect(result.parsed).toBe(true);
+    const [root] = result.roots;
+    const child = root.children[0];
+    expect(root.selfTimeMs).toBeCloseTo(0.009);
+    expect(root.selfTimePct).toBeCloseTo(60);
+    expect(root.slow).toBe(false);
+    expect(root.highCost).toBe(false);
+    expect(child.selfTimePct).toBeCloseTo(40);
+    expect(child.slow).toBe(false);
+    expect(child.highCost).toBe(false);
+  });
+
   it("handles plan-only output without actual runtime fields", () => {
     const result = parsePostgresPlan(
       JSON.stringify([

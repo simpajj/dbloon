@@ -61,7 +61,7 @@ describe("query export hook functions", () => {
     mocks.choose.mockReset();
     mocks.queryExport.mockReset();
     mocks.queryCancel.mockReset();
-    useQueriesStore.setState({ tabs: [], activeTabId: "" });
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
   });
 
   it("opens the save dialog and tracks a successful export", async () => {

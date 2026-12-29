@@ -106,14 +106,14 @@ export type QueryExecutionStart = {
 
 export type QueriesState = {
   tabs: QueryTab[];
-  activeTabId: string;
+  activeTabId: string | null;
 
   createTab: (
     connectionId: ConnectionId | null,
     sql?: string,
     options?: CreateTabOptions,
   ) => string;
-  closeTab: (tabId: string) => string;
+  closeTab: (tabId: string) => string | null;
   setActiveTab: (tabId: string) => void;
   moveTab: (tabId: string, targetIndex: number) => void;
   restoreTabs: (saved: WorkspaceTab[]) => void;
@@ -173,8 +173,6 @@ export type QueriesState = {
   dismissExport: (tabId: string) => void;
 };
 
-const initialTab = createTabData(null);
-
 function mapTab(tabs: QueryTab[], tabId: string, updater: (tab: QueryTab) => QueryTab): QueryTab[] {
   let changed = false;
   const next = tabs.map((tab) => {
@@ -187,8 +185,8 @@ function mapTab(tabs: QueryTab[], tabId: string, updater: (tab: QueryTab) => Que
 }
 
 export const useQueriesStore = create<QueriesState>((set, get) => ({
-  tabs: [initialTab],
-  activeTabId: initialTab.id,
+  tabs: [],
+  activeTabId: null,
 
   createTab: (connectionId, sql = "", options = {}) => {
     const tab = createTabData(connectionId, sql, options);
@@ -203,17 +201,16 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     const state = get();
     const index = state.tabs.findIndex((tab) => tab.id === tabId);
     if (index === -1) return state.activeTabId;
-    const closed = state.tabs[index];
     const remaining = state.tabs.filter((tab) => tab.id !== tabId);
     if (remaining.length === 0) {
-      const fresh = createTabData(closed.connectionId, "", {
-        databaseName: closed.databaseName,
-      });
-      set({ tabs: [fresh], activeTabId: fresh.id });
-      return fresh.id;
+      set({ tabs: [], activeTabId: null });
+      return null;
     }
     let activeTabId = state.activeTabId;
-    if (state.activeTabId === tabId) {
+    if (
+      activeTabId === tabId ||
+      !remaining.some((tab) => tab.id === activeTabId)
+    ) {
       const neighbor = remaining[Math.min(index, remaining.length - 1)];
       activeTabId = neighbor.id;
     }
@@ -240,7 +237,11 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
   },
 
   restoreTabs: (saved) => {
-    if (saved.length === 0) return;
+    if (saved.length === 0) {
+      titleSequence = 0;
+      set({ tabs: [], activeTabId: null });
+      return;
+    }
     let maxTitleSequence = 0;
     for (const item of saved) {
       const match = /^Query (\d+)$/.exec(item.title);

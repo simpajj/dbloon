@@ -445,6 +445,26 @@ export function ResultsGrid({
   const canCopyIn = canCopy && bounds !== null && bounds.c1 === bounds.c2;
   const editCount = Object.keys(tab.edits).length;
 
+  const pkColumnIndices = useMemo(() => {
+    const indices = new Set<number>();
+    if (editability.target) {
+      for (const index of editability.target.pkResultIndices) {
+        indices.add(index);
+      }
+    } else if (editability.table?.pkColumns.length) {
+      const pkNames = new Set(
+        editability.table.pkColumns.map((name) => name.toLowerCase()),
+      );
+      columns.forEach((column, index) => {
+        if (pkNames.has(column.name.toLowerCase())) indices.add(index);
+      });
+    }
+    columns.forEach((column, index) => {
+      if (column.primaryKey) indices.add(index);
+    });
+    return indices;
+  }, [columns, editability.table, editability.target]);
+
   const widthFor = (index: number): number => {
     const width = colWidths[index];
     if (width !== undefined) return width;
@@ -1138,6 +1158,7 @@ export function ResultsGrid({
               {columns.map((column, colIndex) => {
                 const width = widthFor(colIndex);
                 const activeSort = sort && sort.col === colIndex ? sort.dir : null;
+                const isPk = pkColumnIndices.has(colIndex);
                 return (
                   <div
                     key={`${column.name}-${colIndex}`}
@@ -1149,14 +1170,22 @@ export function ResultsGrid({
                       type="button"
                       className="flex min-w-0 flex-1 items-center gap-1 text-left"
                       onClick={() => toggleSort(colIndex)}
-                      title={`Sort by ${column.name}${column.primaryKey ? " (primary key)" : ""}`}
+                      title={`Sort by ${column.name}${isPk ? " (primary key)" : ""}`}
                     >
                       <span className="min-w-0 truncate text-[11px] font-semibold">
                         {column.name}
                       </span>
+                      {isPk ? (
+                        <span
+                          className="shrink-0 rounded-[2px] border border-accent/25 bg-accent/10 px-0.5 font-mono text-[8px] font-semibold leading-[12px] text-accent/90"
+                          title="Primary key"
+                        >
+                          PK
+                        </span>
+                      ) : null}
                       <span
                         className="max-w-[84px] shrink-0 truncate rounded-[3px] border border-border bg-bg/60 px-1 font-mono text-[9px] leading-[13px] text-muted"
-                        title={`${column.typeName}${column.primaryKey ? " · primary key" : ""}${
+                        title={`${column.typeName}${isPk ? " · primary key" : ""}${
                           column.nullable === false ? " · not null" : ""
                         }`}
                       >

@@ -117,11 +117,11 @@ export function useWorkspacePersistence(): void {
     void (async () => {
       try {
         const saved = await workspaceLoadTabs();
-        if (!disposed && saved.length > 0) {
+        if (!disposed) {
           useQueriesStore.getState().restoreTabs(saved);
         }
       } catch {
-        // Start with a fresh tab if the workspace database cannot be read.
+        // Start with an empty workspace if the workspace database cannot be read.
       }
       if (disposed) return;
       ready = true;

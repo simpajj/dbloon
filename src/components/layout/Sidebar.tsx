@@ -43,7 +43,7 @@ export function Sidebar() {
 
   const [sidebarView, setSidebarView] = useState<"schema" | "workbooks">("schema");
   const activeTab = useQueriesStore((state) =>
-    state.tabs.find((tab) => tab.id === state.activeTabId) ?? state.tabs[0],
+    state.tabs.find((tab) => tab.id === state.activeTabId),
   );
   const effectiveDatabase = (() => {
     if (!activeConfig) return null;
@@ -128,14 +128,14 @@ export function Sidebar() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-panel">
-      <div className="flex h-8 shrink-0 items-center justify-between border-b border-border px-2.5">
-        <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-muted">
+      <div className="flex h-8 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-border px-2.5">
+        <span className="min-w-0 flex-1 truncate whitespace-nowrap text-[10px] font-semibold uppercase tracking-[0.08em] text-muted">
           Connections
         </span>
-        <div className="flex items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-0.5 overflow-hidden">
           <button
             type="button"
-            className="btn btn-ghost btn-icon"
+            className="btn btn-ghost btn-icon shrink-0"
             title="New connection"
             aria-label="New connection"
             onClick={openCreateDialog}
@@ -144,7 +144,7 @@ export function Sidebar() {
           </button>
           <button
             type="button"
-            className="btn btn-ghost btn-icon"
+            className="btn btn-ghost btn-icon shrink-0"
             title="Edit connection"
             aria-label="Edit connection"
             disabled={!activeConfig}
@@ -154,7 +154,7 @@ export function Sidebar() {
           </button>
           <button
             type="button"
-            className="btn btn-ghost btn-icon"
+            className="btn btn-ghost btn-icon shrink-0"
             title="Test connection"
             aria-label="Test connection"
             disabled={!activeConfig || testing}
@@ -164,7 +164,7 @@ export function Sidebar() {
           </button>
           <button
             type="button"
-            className="btn btn-ghost btn-icon hover:text-danger"
+            className="btn btn-ghost btn-icon shrink-0 hover:text-danger"
             title="Delete connection"
             aria-label="Delete connection"
             disabled={!activeConfig}

@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Sidebar } from "./Sidebar";
 import { QueryWorkspace } from "../editor/QueryWorkspace";
+import { EmptyWorkspace } from "../editor/EmptyWorkspace";
 import { ResultsPane } from "../results/ResultsPane";
+import { useQueriesStore } from "../../stores/queries";
 import { TOGGLE_SIDEBAR_EVENT } from "../../utils/appActions";
 
 const SIDEBAR_MIN = 200;
@@ -14,6 +16,7 @@ export function AppShell() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [editorHeight, setEditorHeight] = useState(260);
   const mainRef = useRef<HTMLElement>(null);
+  const hasOpenTabs = useQueriesStore((state) => state.tabs.length > 0);
 
   useEffect(() => {
     const onToggleSidebar = () => setSidebarOpen((open) => !open);
@@ -106,22 +109,28 @@ export function AppShell() {
           </>
         ) : null}
         <main ref={mainRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <section
-            className="flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden"
-            style={{ height: editorHeight }}
-          >
-            <QueryWorkspace />
-          </section>
-          <div
-            role="separator"
-            aria-orientation="horizontal"
-            aria-label="Resize results pane"
-            className="h-[3px] shrink-0 cursor-row-resize bg-border transition-colors hover:bg-accent/70"
-            onPointerDown={startEditorResize}
-          />
-          <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            <ResultsPane />
-          </section>
+          {hasOpenTabs ? (
+            <>
+              <section
+                className="flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden"
+                style={{ height: editorHeight }}
+              >
+                <QueryWorkspace />
+              </section>
+              <div
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Resize results pane"
+                className="h-[3px] shrink-0 cursor-row-resize bg-border transition-colors hover:bg-accent/70"
+                onPointerDown={startEditorResize}
+              />
+              <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                <ResultsPane />
+              </section>
+            </>
+          ) : (
+            <EmptyWorkspace />
+          )}
         </main>
       </div>
     </div>

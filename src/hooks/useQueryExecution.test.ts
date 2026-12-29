@@ -73,7 +73,7 @@ describe("runQueryExplain", () => {
   beforeEach(() => {
     mocks.invoke.mockReset();
     mocks.lastChannel = null;
-    useQueriesStore.setState({ tabs: [], activeTabId: "" });
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
     useConnectionsStore.setState({
       configs: [postgresConfig],
       activeConnectionId: "conn-1",

@@ -293,7 +293,7 @@ export function SqlEditor({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-border bg-panel px-2">
+      <div className="@container flex h-8 shrink-0 items-center gap-1.5 border-b border-border bg-panel px-2">
         <button
           type="button"
           className="btn btn-primary"
@@ -379,7 +379,7 @@ export function SqlEditor({
         <button
           type="button"
           className="btn h-[22px] px-1.5 text-[10px]"
-          title="Save this tab's SQL to a workbook"
+          title="Save this tab's SQL to a workbook (linked queries save with ⌘S)"
           onClick={onSaveToWorkbook}
         >
           Save to Workbook…
@@ -403,7 +403,7 @@ export function SqlEditor({
             {workbookDirty ? "Unsaved" : "Saved"}
           </button>
         ) : null}
-        <span className="ml-1 hidden truncate text-[10px] text-faint lg:inline">
+        <span className="ml-1 hidden min-w-0 truncate text-[10px] text-faint @5xl:block">
           ⌘↵ run · ⌘⇧E explain · ⌘. cancel · ⌘S save · ⌘K switch · ⌘T new tab
         </span>
         <span
