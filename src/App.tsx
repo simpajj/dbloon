@@ -1,16 +1,26 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ConnectionDialogHost } from "./components/connections/ConnectionDialog";
 import { AppShell } from "./components/layout/AppShell";
 import { QuickSwitcher } from "./components/common/QuickSwitcher";
 import { useQueryExecution } from "./hooks/useQueryExecution";
 import { useConnectionsStore } from "./stores/connections";
 import { useQueriesStore } from "./stores/queries";
+import {
+  actionForKeyboardEvent,
+  createActionGate,
+  EXPORT_REQUEST_EVENT,
+  listenForMenuActions,
+  RUN_REQUEST_EVENT,
+  TOGGLE_SIDEBAR_EVENT,
+  type AppAction,
+} from "./utils/appActions";
 import { EXPLAIN_REQUEST_EVENT } from "./utils/explain";
 
 export function App() {
   const activeConnectionId = useConnectionsStore((state) => state.activeConnectionId);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const { cancel } = useQueryExecution();
+  const actionGate = useMemo(() => createActionGate(), []);
 
   useEffect(() => {
     void useConnectionsStore.getState().load();
@@ -20,69 +30,100 @@ export function App() {
     useQueriesStore.getState().syncConnection(activeConnectionId);
   }, [activeConnectionId]);
 
+  const performAction = useCallback(
+    (action: AppAction) => {
+      const connections = useConnectionsStore.getState();
+      const dialogOpen = connections.dialog !== null;
+      const queries = useQueriesStore.getState();
+      const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
+
+      switch (action) {
+        case "new-tab":
+          if (dialogOpen) return;
+          queries.createTab(connections.activeConnectionId ?? null);
+          return;
+        case "close-tab":
+          if (dialogOpen || !active) return;
+          if (active.running) {
+            void cancel(active.id);
+          }
+          queries.closeTab(active.id);
+          return;
+        case "new-connection":
+          if (dialogOpen) return;
+          connections.openCreateDialog();
+          return;
+        case "export-results":
+          if (dialogOpen) return;
+          window.dispatchEvent(new Event(EXPORT_REQUEST_EVENT));
+          return;
+        case "run-query":
+          if (dialogOpen) return;
+          window.dispatchEvent(new Event(RUN_REQUEST_EVENT));
+          return;
+        case "cancel-query":
+          if (active?.running) {
+            void cancel(active.id);
+          }
+          return;
+        case "explain-query":
+          if (dialogOpen) return;
+          window.dispatchEvent(new Event(EXPLAIN_REQUEST_EVENT));
+          return;
+        case "commit-edits":
+          if (dialogOpen || !active) return;
+          if (Object.keys(active.edits).length > 0) {
+            queries.setReviewOpen(active.id, true);
+          }
+          return;
+        case "quick-switcher":
+          if (dialogOpen) return;
+          setQuickSwitcherOpen((open) => !open);
+          return;
+        case "toggle-sidebar":
+          window.dispatchEvent(new Event(TOGGLE_SIDEBAR_EVENT));
+          return;
+      }
+    },
+    [cancel],
+  );
+
+  const runAction = useCallback(
+    (action: AppAction) => {
+      if (!actionGate.allow(action)) return;
+      performAction(action);
+    },
+    [actionGate, performAction],
+  );
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
-      if (!mod || event.altKey) return;
-      const key = event.key.toLowerCase();
-
-      if (event.shiftKey) {
-        if (key !== "e") return;
-        if (useConnectionsStore.getState().dialog) return;
-        event.preventDefault();
-        event.stopPropagation();
-        window.dispatchEvent(new Event(EXPLAIN_REQUEST_EVENT));
-        return;
-      }
-
-      if (key === "k") {
-        if (useConnectionsStore.getState().dialog) return;
-        event.preventDefault();
-        event.stopPropagation();
-        setQuickSwitcherOpen((open) => !open);
-        return;
-      }
-
-      if (key === "t") {
-        if (useConnectionsStore.getState().dialog) return;
-        event.preventDefault();
-        event.stopPropagation();
-        const connectionId = useConnectionsStore.getState().activeConnectionId;
-        useQueriesStore.getState().createTab(connectionId ?? null);
-      } else if (key === "w") {
-        if (useConnectionsStore.getState().dialog) return;
-        event.preventDefault();
-        event.stopPropagation();
-        const queries = useQueriesStore.getState();
-        const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
-        if (!active) return;
-        if (active.running) {
-          void cancel(active.id);
-        }
-        queries.closeTab(active.id);
-      } else if (key === ".") {
-        event.preventDefault();
-        event.stopPropagation();
-        const queries = useQueriesStore.getState();
-        const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
-        if (active?.running) {
-          void cancel(active.id);
-        }
-      } else if (key === "s") {
-        if (useConnectionsStore.getState().dialog) return;
-        const queries = useQueriesStore.getState();
-        const active = queries.tabs.find((tab) => tab.id === queries.activeTabId);
-        if (!active) return;
-        if (Object.keys(active.edits).length > 0) {
-          event.preventDefault();
-          event.stopPropagation();
-          queries.setReviewOpen(active.id, true);
-        }
-      }
+      const action = actionForKeyboardEvent(event);
+      if (!action) return;
+      event.preventDefault();
+      event.stopPropagation();
+      runAction(action);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [cancel]);
+  }, [runAction]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listenForMenuActions(runAction)
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch(() => {
+        // Menu events are unavailable in browser/unit-test environments.
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [runAction]);
 
   return (
     <>

@@ -13,6 +13,7 @@ import type { EditabilityState } from "../../hooks/useEditability";
 import { useExport } from "../../hooks/useExport";
 import { useQueriesStore } from "../../stores/queries";
 import type { QueryTab } from "../../types/ui";
+import { EXPORT_REQUEST_EVENT } from "../../utils/appActions";
 import {
   compareCells,
   formatCellValue,
@@ -214,6 +215,22 @@ export function ResultsGrid({
   }, [editability.editable]);
 
   useEffect(() => {
+    const onExportRequest = () => {
+      if (
+        !tab.connectionId ||
+        !tab.lastExecutedSql ||
+        tab.running ||
+        tab.exportState?.running
+      ) {
+        return;
+      }
+      setExportMenuOpen(true);
+    };
+    window.addEventListener(EXPORT_REQUEST_EVENT, onExportRequest);
+    return () => window.removeEventListener(EXPORT_REQUEST_EVENT, onExportRequest);
+  }, [tab.connectionId, tab.lastExecutedSql, tab.running, tab.exportState?.running]);
+
+  useEffect(() => {
     if (!dragging) return;
     const onUp = () => setDragging(false);
     window.addEventListener("pointerup", onUp);
@@ -270,6 +287,32 @@ export function ResultsGrid({
     const edit = tab.edits[editKey(originalRow, col)];
     return edit ? edit.value : getCell(rows[originalRow], col);
   };
+
+  // Native macOS Edit > Copy and Cmd+C are handled by AppKit before keydown
+  // reaches the webview. Handle the resulting DOM copy event so grid
+  // selections still copy as TSV when the grid itself has focus.
+  useEffect(() => {
+    const onCopy = (event: ClipboardEvent) => {
+      const grid = parentRef.current;
+      if (!grid || document.activeElement !== grid) return;
+      if (!bounds || rowCount === 0) return;
+      const selected: CellValue[][] = [];
+      for (let r = bounds.r1; r <= bounds.r2; r += 1) {
+        const originalRow = sortedIndices[r];
+        if (originalRow === undefined) continue;
+        const slice: CellValue[] = [];
+        for (let c = bounds.c1; c <= bounds.c2; c += 1) {
+          slice.push(cellFor(originalRow, c));
+        }
+        selected.push(slice);
+      }
+      if (selected.length === 0) return;
+      event.clipboardData?.setData("text/plain", serializeRows(selected, "tsv"));
+      event.preventDefault();
+    };
+    document.addEventListener("copy", onCopy);
+    return () => document.removeEventListener("copy", onCopy);
+  });
 
   const openInspector = (displayRow: number, col: number) => {
     const originalRow = sortedIndices[displayRow];

@@ -4,19 +4,21 @@
 
 mod commands;
 pub mod credentials;
-pub mod history;
 pub mod db;
 pub mod error;
+pub mod history;
 pub mod ipc;
+mod menu;
 pub mod models;
 pub mod state;
 pub mod util;
+mod window_state;
 
 use std::sync::Arc;
 
 use credentials::KeyringCredentialStore;
 use state::ConnectionManager;
-use tauri::Manager;
+use tauri::{Manager, RunEvent, WindowEvent};
 
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -27,7 +29,36 @@ pub fn run() {
             let credentials = Arc::new(KeyringCredentialStore::default());
             let manager = ConnectionManager::load(config_path, credentials)?;
             app.manage(Arc::new(manager));
+
+            let window_state = Arc::new(window_state::WindowStateTracker::new(
+                window_state::WindowStateTracker::state_path_in(&config_dir),
+            ));
+            app.manage(Arc::clone(&window_state));
+            if let Some(window) = app.get_webview_window("main") {
+                window_state.restore(&window);
+            }
+
+            let menu = menu::build_menu(app.handle())?;
+            app.set_menu(menu)?;
             Ok(())
+        })
+        .on_menu_event(|app, event| {
+            menu::handle_menu_event(app, event.id().as_ref());
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let Some(tracker) =
+                window.try_state::<Arc<window_state::WindowStateTracker>>()
+            {
+                tracker.handle_window_event(window, event);
+            }
+            if matches!(event, WindowEvent::CloseRequested { .. }) {
+                if let Some(manager) = window.try_state::<Arc<ConnectionManager>>() {
+                    manager.shutdown();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::connection::list_connections,
@@ -49,8 +80,32 @@ pub fn run() {
             commands::update::execute_batch_update,
         ]);
 
-    if let Err(error) = builder.run(tauri::generate_context!()) {
-        eprintln!("dbloon failed to start: {error}");
-        std::process::exit(1);
-    }
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!("dbloon failed to start: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { .. } => {
+            if let Some(window) = app_handle.get_webview_window("main") {
+                if let Some(tracker) =
+                    app_handle.try_state::<Arc<window_state::WindowStateTracker>>()
+                {
+                    tracker.save(&window);
+                }
+            }
+            if let Some(manager) = app_handle.try_state::<Arc<ConnectionManager>>() {
+                manager.shutdown();
+            }
+        }
+        RunEvent::Exit => {
+            if let Some(manager) = app_handle.try_state::<Arc<ConnectionManager>>() {
+                manager.shutdown();
+            }
+        }
+        _ => {}
+    });
 }

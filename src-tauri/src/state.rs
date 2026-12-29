@@ -908,6 +908,33 @@ impl ConnectionManager {
         }
     }
 
+    /// Cancels every in-flight query and closes all live sessions. Called on
+    /// window close and application exit; safe to call more than once.
+    pub fn shutdown(&self) {
+        let queries: Vec<ActiveQuery> = {
+            let mut registry = self
+                .active_queries
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            registry.drain().map(|(_, query)| query).collect()
+        };
+        for query in &queries {
+            query.request_cancel_sync();
+        }
+
+        let sessions: Vec<Arc<ActiveSession>> = {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            active.drain().map(|(_, session)| session).collect()
+        };
+        for session in sessions {
+            session.healthy.store(false, Ordering::SeqCst);
+            close_session(session);
+        }
+    }
+
     /// Requests cancellation of an active query. Returns `true` if the query
     /// was found (including repeated cancellation requests), `false` if it is
     /// unknown or already finished. Idempotent and safe to race completion.
@@ -1577,6 +1604,52 @@ mod tests {
             follow_up.last(),
             Some(QueryEvent::Finished { stats, .. }) if !stats.canceled && !stats.truncated
         ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_active_queries_and_closes_sessions() {
+        let (_temp, manager, connection_id) = sqlite_query_manager().await;
+        let long_request = request(
+            &connection_id,
+            "WITH RECURSIVE cnt(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000000000) SELECT sum(x) FROM cnt",
+            None,
+        );
+        let query_id = long_request.query_id.clone();
+        let RunningQuery {
+            receiver: mut events,
+            driver,
+            ..
+        } = manager.start_query(long_request).expect("start long query");
+
+        assert!(manager.is_query_active(&query_id).expect("registry"));
+        assert!(manager.is_connected(&connection_id).expect("connected"));
+        manager.shutdown();
+        assert!(!manager.is_query_active(&query_id).expect("registry"));
+        assert!(!manager.is_connected(&connection_id).expect("connected"));
+        manager.shutdown();
+
+        let terminal = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                while let Some(event) = events.recv().await {
+                    if matches!(
+                        event,
+                        QueryEvent::Finished { .. } | QueryEvent::Failed { .. }
+                    ) {
+                        return event;
+                    }
+                }
+                panic!("query channel closed without a terminal event");
+            },
+        )
+        .await
+        .expect("shutdown cancellation timeout");
+        assert!(matches!(
+            terminal,
+            QueryEvent::Finished { stats, .. } if stats.canceled
+        ));
+        drop(events);
+        driver.await.expect("driver task");
     }
 
     #[tokio::test]

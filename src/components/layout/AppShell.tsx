@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } f
 import { Sidebar } from "./Sidebar";
 import { QueryWorkspace } from "../editor/QueryWorkspace";
 import { ResultsPane } from "../results/ResultsPane";
+import { TOGGLE_SIDEBAR_EVENT } from "../../utils/appActions";
 
 const SIDEBAR_MIN = 200;
 const SIDEBAR_MAX = 480;
@@ -10,8 +11,15 @@ const RESULTS_MIN = 130;
 
 export function AppShell() {
   const [sidebarWidth, setSidebarWidth] = useState(264);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [editorHeight, setEditorHeight] = useState(260);
   const mainRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const onToggleSidebar = () => setSidebarOpen((open) => !open);
+    window.addEventListener(TOGGLE_SIDEBAR_EVENT, onToggleSidebar);
+    return () => window.removeEventListener(TOGGLE_SIDEBAR_EVENT, onToggleSidebar);
+  }, []);
 
   useEffect(() => {
     const onResize = () => {
@@ -80,19 +88,23 @@ export function AppShell() {
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-bg text-fg">
       <div className="flex min-h-0 flex-1">
-        <aside
-          className="min-w-0 shrink-0 overflow-hidden"
-          style={{ width: sidebarWidth }}
-        >
-          <Sidebar />
-        </aside>
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize sidebar"
-          className="w-[3px] shrink-0 cursor-col-resize bg-border transition-colors hover:bg-accent/70"
-          onPointerDown={startSidebarResize}
-        />
+        {sidebarOpen ? (
+          <>
+            <aside
+              className="min-w-0 shrink-0 overflow-hidden"
+              style={{ width: sidebarWidth }}
+            >
+              <Sidebar />
+            </aside>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize sidebar"
+              className="w-[3px] shrink-0 cursor-col-resize bg-border transition-colors hover:bg-accent/70"
+              onPointerDown={startSidebarResize}
+            />
+          </>
+        ) : null}
         <main ref={mainRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
           <section
             className="flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden"

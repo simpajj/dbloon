@@ -15,6 +15,7 @@ import {
   type AutocompleteSchema,
 } from "../../stores/schemaTree";
 import type { QueryTab } from "../../types/ui";
+import { createActionGate, RUN_REQUEST_EVENT } from "../../utils/appActions";
 import { EXPLAIN_REQUEST_EVENT } from "../../utils/explain";
 import { extractStatement } from "../../utils/sql";
 
@@ -100,6 +101,7 @@ export function SqlEditor({
   const onExplainRef = useRef(onExplain);
   const onSqlChangeRef = useRef(onSqlChange);
   const runningRef = useRef(tab.running);
+  const requestGate = useRef(createActionGate()).current;
   onExecuteRef.current = onExecute;
   onExplainRef.current = onExplain;
   onSqlChangeRef.current = onSqlChange;
@@ -147,14 +149,26 @@ export function SqlEditor({
   };
 
   useEffect(() => {
+    const handleRunRequest = () => {
+      if (runningRef.current) return;
+      if (!requestGate.allow("run-query")) return;
+      const view = viewRef.current;
+      if (!view) return;
+      runFromView(view);
+    };
     const handleExplainRequest = () => {
       if (runningRef.current) return;
+      if (!requestGate.allow("explain-query")) return;
       const view = viewRef.current;
       if (!view) return;
       runExplainFromView(view);
     };
+    window.addEventListener(RUN_REQUEST_EVENT, handleRunRequest);
     window.addEventListener(EXPLAIN_REQUEST_EVENT, handleExplainRequest);
-    return () => window.removeEventListener(EXPLAIN_REQUEST_EVENT, handleExplainRequest);
+    return () => {
+      window.removeEventListener(RUN_REQUEST_EVENT, handleRunRequest);
+      window.removeEventListener(EXPLAIN_REQUEST_EVENT, handleExplainRequest);
+    };
     // The editor instance is mounted once per tab; callbacks are read via refs.
   }, []);
 
@@ -167,7 +181,9 @@ export function SqlEditor({
         {
           key: "Mod-Enter",
           run: (view) => {
-            runFromView(view);
+            if (requestGate.allow("run-query")) {
+              runFromView(view);
+            }
             return true;
           },
         },

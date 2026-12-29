@@ -17,7 +17,8 @@
         "width": 1280,
         "height": 800,
         "minWidth": 900,
-        "minHeight": 600
+        "minHeight": 600,
+        "center": true
       }
     ],
     "security": {
@@ -25,8 +26,20 @@
     }
   },
   "bundle": {
-    "active": false,
-    "targets": "all",
-    "icon": []
+    "active": true,
+    "targets": ["app", "dmg"],
+    "category": "public.app-category.developer-tools",
+    "shortDescription": "A lightweight native SQL client for PostgreSQL and SQLite",
+    "longDescription": "dbloon is a lightweight, macOS-only native SQL client for PostgreSQL and SQLite with safe inline cell editing, EXPLAIN plan visualization, query history, a quick switcher, and streaming CSV/JSON/JSONL export.",
+    "copyright": "Copyright © 2026 dbloon",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    }
   }
 }
