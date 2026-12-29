@@ -22,7 +22,7 @@ ts-rs = { version = "12.0.1", features = ["no-serde-warnings"] }
 uuid = { version = "1.0", features = ["v4", "serde"] }
 bytes = "1.12"
 
-tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
 tokio-postgres = { version = "0.7.19", features = ["runtime"] }
 futures-util = "0.3"
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
@@ -33,6 +33,7 @@ rustls-webpki = { version = "0.103.17", default-features = false, features = ["r
 
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks", "column_decltype"] }
 keyring = { version = "3.6.3", features = ["apple-native"] }
+tauri-plugin-dialog = "2"
 
 [dev-dependencies]
 tempfile = "3.20"

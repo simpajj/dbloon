@@ -4,6 +4,8 @@
 //! are exported to `src/bindings/` when tests run.
 
 pub mod connection;
+pub mod export;
+pub mod history;
 pub mod query;
 pub mod schema;
 pub mod update;
@@ -12,6 +14,8 @@ pub mod value;
 pub use connection::{
     ConnectionConfig, ConnectionId, ConnectionInfo, ConnectionTestResult, DbDriver, SslMode,
 };
+pub use export::{ExportFormat, QueryExportResult};
+pub use history::{HistoryStatus, QueryHistoryEntry};
 pub use schema::{ColumnMeta, NodeId, RelationInfo, SchemaNode, SchemaNodeKind};
 pub use update::{BatchUpdateRequest, BatchUpdateResult, RowUpdate, UpdateAssignment};
 pub use value::CellValue;

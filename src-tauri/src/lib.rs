@@ -4,6 +4,7 @@
 
 mod commands;
 pub mod credentials;
+pub mod history;
 pub mod db;
 pub mod error;
 pub mod ipc;
@@ -19,6 +20,7 @@ use tauri::Manager;
 
 pub fn run() {
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             let config_path = ConnectionManager::config_path_in(&config_dir);
@@ -36,6 +38,10 @@ pub fn run() {
             commands::connection::disconnect,
             commands::query::query_execute,
             commands::query::query_cancel,
+            commands::export::query_export,
+            commands::history::history_list,
+            commands::history::history_delete,
+            commands::history::history_clear,
             commands::schema::schema_get_roots,
             commands::schema::schema_get_children,
             commands::schema::schema_get_columns,

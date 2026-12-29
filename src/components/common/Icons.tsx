@@ -27,7 +27,9 @@ export type IconName =
   | "plug"
   | "unplug"
   | "lock"
-  | "explain";
+  | "explain"
+  | "download"
+  | "history";
 
 type IconProps = Omit<SVGProps<SVGSVGElement>, "name"> & {
   name: IconName;
@@ -226,6 +228,19 @@ export function Icon({ name, size = 12, ...props }: IconProps) {
           <rect x="7.2" y="4.8" width="3.4" height="2.4" rx="0.6" />
           <rect x="7.2" y="8.1" width="3.4" height="2.4" rx="0.6" />
           <path d="M4.8 2.7h1.3c0 3.5-.5 3.4-.5 3.4h1.6M5.6 6.1v3.2h1.6" />
+        </svg>
+      );
+    case "download":
+      return (
+        <svg {...common}>
+          <path d="M6 1.5v6M3.6 5.2L6 7.6l2.4-2.4M2 9.5h8" />
+        </svg>
+      );
+    case "history":
+      return (
+        <svg {...common}>
+          <path d="M2.2 4.2A4.2 4.2 0 116 10.1" />
+          <path d="M2 1.8v2.6h2.6M6 3.5V6l1.7 1.2" />
         </svg>
       );
   }

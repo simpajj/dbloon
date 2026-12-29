@@ -8,7 +8,9 @@ import {
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { CellValue, ColumnMeta, QueryBatch } from "../../bindings";
+import { EXPORT_FORMAT_LABELS } from "../../api/export";
 import type { EditabilityState } from "../../hooks/useEditability";
+import { useExport } from "../../hooks/useExport";
 import { useQueriesStore } from "../../stores/queries";
 import type { QueryTab } from "../../types/ui";
 import {
@@ -24,6 +26,7 @@ import {
   type CellEditorKind,
 } from "../../utils/edits";
 import { Icon } from "../common/Icons";
+import { Spinner } from "../common/Spinner";
 import { CellInspector } from "./CellInspector";
 import { InlineCellEditor } from "./InlineCellEditor";
 
@@ -31,6 +34,13 @@ const ROW_HEIGHT = 24;
 const HEADER_HEIGHT = 26;
 const ROW_NUM_WIDTH = 42;
 const NULL_CELL: CellValue = { type: "null" };
+const EXPORT_FORMATS = ["csv", "json", "jsonl"] as const;
+
+function pathBasename(path: string): string {
+  const normalized = path.replace(/\\/g, "/");
+  const index = normalized.lastIndexOf("/");
+  return index >= 0 ? normalized.slice(index + 1) : normalized;
+}
 
 type CellPoint = { row: number; col: number };
 type Selection = { anchor: CellPoint; focus: CellPoint };
@@ -113,7 +123,17 @@ export function ResultsGrid({
   editability,
 }: {
   tabId: string;
-  tab: Pick<QueryTab, "queryId" | "columns" | "batches" | "edits">;
+  tab: Pick<
+    QueryTab,
+    | "queryId"
+    | "columns"
+    | "batches"
+    | "edits"
+    | "connectionId"
+    | "lastExecutedSql"
+    | "exportState"
+    | "running"
+  >;
   editability: EditabilityState;
 }) {
   const columns = tab.columns;
@@ -125,9 +145,12 @@ export function ResultsGrid({
   const revertRowEdits = useQueriesStore((state) => state.revertRowEdits);
   const discardEdits = useQueriesStore((state) => state.discardEdits);
   const setReviewOpen = useQueriesStore((state) => state.setReviewOpen);
+  const dismissExport = useQueriesStore((state) => state.dismissExport);
+  const { runExport, cancelExport } = useExport();
 
   const parentRef = useRef<HTMLDivElement>(null);
   const feedbackTimer = useRef<number | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
 
   const [sort, setSort] = useState<SortState>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -141,6 +164,7 @@ export function ResultsGrid({
   } | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [editing, setEditing] = useState<InlineEditingState | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
 
   const columnsKey = useMemo(
     () => columns.map((column) => `${column.name}:${column.typeName}`).join("\u0001"),
@@ -154,7 +178,29 @@ export function ResultsGrid({
     setInspector(null);
     setCopyFeedback(null);
     setEditing(null);
+    setExportMenuOpen(false);
   }, [tab.queryId]);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (
+        exportMenuRef.current &&
+        !exportMenuRef.current.contains(event.target as Node)
+      ) {
+        setExportMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setExportMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [exportMenuOpen]);
 
   useEffect(() => {
     setColWidths(columns.map(defaultColumnWidth));
@@ -546,6 +592,132 @@ export function ResultsGrid({
               {format.toUpperCase()}
             </button>
           ))}
+          {tab.exportState ? (
+            tab.exportState.running ? (
+              <span className="flex shrink-0 items-center gap-1 whitespace-nowrap px-1 text-[10px] text-muted">
+                <Spinner />
+                <span>
+                  {tab.exportState.canceling
+                    ? "Canceling export…"
+                    : `Exporting ${EXPORT_FORMAT_LABELS[tab.exportState.format]}…`}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost h-[19px] px-1.5 text-[10px]"
+                  disabled={tab.exportState.canceling}
+                  title="Cancel export"
+                  onClick={() => void cancelExport(tabId)}
+                >
+                  Cancel
+                </button>
+              </span>
+            ) : tab.exportState.error ? (
+              <span
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap px-1 text-[10px] text-danger"
+                title={tab.exportState.error.message}
+              >
+                <Icon name="alert" size={10} />
+                <span className="max-w-[190px] truncate">
+                  Export failed: {tab.exportState.error.message}
+                </span>
+                <button
+                  type="button"
+                  className="flex h-4 w-4 items-center justify-center rounded-[3px] text-faint hover:bg-[var(--active)] hover:text-fg"
+                  title="Dismiss export status"
+                  aria-label="Dismiss export status"
+                  onClick={() => dismissExport(tabId)}
+                >
+                  <Icon name="x" size={9} />
+                </button>
+              </span>
+            ) : tab.exportState.result ? (
+              tab.exportState.result.canceled ? (
+                <span className="flex shrink-0 items-center gap-1 whitespace-nowrap px-1 text-[10px] text-warn">
+                  <Icon name="alert" size={10} />
+                  <span>Export canceled</span>
+                  <button
+                    type="button"
+                    className="flex h-4 w-4 items-center justify-center rounded-[3px] text-faint hover:bg-[var(--active)] hover:text-fg"
+                    title="Dismiss export status"
+                    aria-label="Dismiss export status"
+                    onClick={() => dismissExport(tabId)}
+                  >
+                    <Icon name="x" size={9} />
+                  </button>
+                </span>
+              ) : (
+                <span
+                  className="flex shrink-0 items-center gap-1 whitespace-nowrap px-1 text-[10px] text-success"
+                  title={tab.exportState.result.destinationPath}
+                >
+                  <Icon name="check" size={10} />
+                  <span className="max-w-[210px] truncate">
+                    Exported {tab.exportState.result.rowsExported}{" "}
+                    {tab.exportState.result.rowsExported === 1 ? "row" : "rows"} ·{" "}
+                    {pathBasename(tab.exportState.result.destinationPath)}
+                  </span>
+                  <button
+                    type="button"
+                    className="flex h-4 w-4 items-center justify-center rounded-[3px] text-faint hover:bg-[var(--active)] hover:text-fg"
+                    title="Dismiss export status"
+                    aria-label="Dismiss export status"
+                    onClick={() => dismissExport(tabId)}
+                  >
+                    <Icon name="x" size={9} />
+                  </button>
+                </span>
+              )
+            ) : null
+          ) : null}
+          <div ref={exportMenuRef} className="relative z-30 flex shrink-0 items-center">
+            <button
+              type="button"
+              className="btn btn-ghost h-[19px] px-1.5 text-[10px]"
+              disabled={
+                !tab.connectionId ||
+                !tab.lastExecutedSql ||
+                tab.running ||
+                !!tab.exportState?.running
+              }
+              title={
+                !tab.connectionId || !tab.lastExecutedSql
+                  ? "Run a query before exporting"
+                  : tab.running
+                    ? "Wait for the query to finish before exporting"
+                    : "Export query results to CSV, JSON, or JSON Lines"
+              }
+              aria-haspopup="menu"
+              aria-expanded={exportMenuOpen}
+              onClick={() => setExportMenuOpen((open) => !open)}
+            >
+              <Icon name="download" size={10} />
+              Export…
+            </button>
+            {exportMenuOpen ? (
+              <div
+                role="menu"
+                aria-label="Export format"
+                className="absolute right-0 top-full z-50 mt-1 w-[170px] rounded-[6px] border border-border-strong bg-panel p-1 shadow-[var(--shadow)]"
+              >
+                {EXPORT_FORMATS.map((format) => (
+                  <button
+                    key={format}
+                    type="button"
+                    role="menuitem"
+                    className="flex w-full items-center justify-between rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+                    title={`Export all rows as ${EXPORT_FORMAT_LABELS[format]}`}
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void runExport(tabId, format);
+                    }}
+                  >
+                    <span>{EXPORT_FORMAT_LABELS[format]}</span>
+                    <span className="font-mono text-[9px] text-faint">.{format}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
         </div>
       </div>
 

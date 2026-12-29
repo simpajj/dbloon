@@ -1,6 +1,7 @@
 //! PostgreSQL driver: `tokio-postgres` with pluggable rustls TLS.
 
 pub mod connect;
+pub mod export;
 pub mod query;
 pub mod schema;
 pub mod tls;

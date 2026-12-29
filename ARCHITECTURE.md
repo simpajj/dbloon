@@ -1,6 +1,6 @@
 # dbloon — Architecture Specification (Proposed)
 
-Status: **Approved — Phases 1–5B implemented (connection management, query engine, schema introspection, frontend UI, safe inline cell editing, EXPLAIN plan viewer).**
+Status: **Approved — Phases 1–5C implemented (connection management, query engine, schema introspection, frontend UI, safe inline cell editing, EXPLAIN plan viewer, query history, quick switcher, streaming export).**
 
 dbloon is a lightweight, macOS-only native SQL client for **PostgreSQL** and **SQLite**, built with Tauri v2 (Rust backend, React + TypeScript + Vite frontend).
 
@@ -23,7 +23,8 @@ dbloon is a lightweight, macOS-only native SQL client for **PostgreSQL** and **S
 src-tauri/src/
 ├── main.rs                      # Binary entry point; calls dbloon_lib::run()
 ├── lib.rs                       # Tauri builder, state management, command registration
-├── state.rs                     # ConnectionManager: saved metadata JSON + live sessions
+├── state.rs                     # ConnectionManager: saved metadata JSON + live sessions + export orchestration
+├── history.rs                   # Local app-private query history SQLite store (history.db)
 ├── credentials.rs               # CredentialStore trait + macOS Keychain (keyring) store
 ├── error.rs                     # AppError, ErrorCode, driver-error -> IPC error mapping
 │
@@ -33,19 +34,24 @@ src-tauri/src/
 │   ├── schema.rs                # SchemaNode, SchemaNodeKind, ColumnMeta, RelationInfo
 │   ├── value.rs                 # CellValue and constructors / decimal & base64 helpers
 │   ├── query.rs                 # QueryRequest, QueryBatch, QueryEvent, QueryStats, limits
-│   └── update.rs                # BatchUpdateRequest/RowUpdate/UpdateAssignment/Result (Phase 5A)
+│   ├── update.rs                # BatchUpdateRequest/RowUpdate/UpdateAssignment/Result (Phase 5A)
+│   ├── history.rs               # QueryHistoryEntry, HistoryStatus (Phase 5C)
+│   └── export.rs                # ExportFormat, QueryExportResult (Phase 5C)
 │
 ├── commands/                    # Thin Tauri command adapters only (no driver logic)
 │   ├── mod.rs
 │   ├── connection.rs            # list/save/delete/test/connect/disconnect (Phase 1)
 │   ├── schema.rs                # schema_get_roots / children / columns / relation_info (Phase 3/5A)
 │   ├── update.rs                # execute_batch_update (Phase 5A)
-│   └── query.rs                 # query_execute / query_cancel (Phase 2)
+│   ├── query.rs                 # query_execute / query_cancel (Phase 2)
+│   ├── history.rs               # history_list / history_delete / history_clear (Phase 5C)
+│   └── export.rs                # query_export (Phase 5C)
 │
 ├── db/
 │   ├── mod.rs                   # SessionHandle, driver-agnostic session interface, constants
 │   ├── cancel.rs                # CancelHandle, query registry entries, RAII cleanup guard
 │   ├── update.rs                # Request validation + parameterized UPDATE SQL builder (Phase 5A)
+│   ├── export.rs                # Streaming CSV/JSON/JSONL formatter + temp-file publish guard (Phase 5C)
 │   ├── postgres/
 │   │   ├── mod.rs
 │   │   ├── connect.rs           # Config building, connect, connection future supervision
@@ -55,7 +61,8 @@ src-tauri/src/
 │   │   ├── query.rs             # prepare, stream, batching, row cap, cancel handling
 │   │   ├── catalog.rs           # pg_type metadata cache / type resolution
 │   │   ├── value.rs             # OID-driven binary/text -> CellValue decoders
-│   │   └── update.rs            # BEGIN/UPDATE/COMMIT batch with text-format bind params (Phase 5A)
+│   │   ├── update.rs            # BEGIN/UPDATE/COMMIT batch with text-format bind params (Phase 5A)
+│   │   └── export.rs            # Async streaming export via query_raw/simple_query_raw (Phase 5C)
 │   └── sqlite/
 │       ├── mod.rs
 │       ├── connect.rs           # Open flags, busy timeout, spawn_blocking worker startup
@@ -63,7 +70,8 @@ src-tauri/src/
 │       ├── schema.rs            # sqlite_master / PRAGMA introspection
 │       ├── query.rs             # prepare, step loop, batching, row cap, interrupt handling
 │       ├── value.rs             # rusqlite ValueRef -> CellValue
-│       └── update.rs            # rusqlite transaction batch with bound params (Phase 5A)
+│       ├── update.rs            # rusqlite transaction batch with bound params (Phase 5A)
+│       └── export.rs            # Streaming step loop + buffered file writer (Phase 5C)
 │
 ├── ipc/
 │   ├── mod.rs
@@ -99,16 +107,19 @@ src/
 │   ├── connections.ts           # connection_* wrappers
 │   ├── schema.ts                # schema_* wrappers (including relation metadata)
 │   ├── query.ts                 # query_execute with Channel<QueryEvent> lifecycle, query_cancel
-│   └── update.ts                # execute_batch_update wrapper (Phase 5A)
+│   ├── update.ts                # execute_batch_update wrapper (Phase 5A)
+│   ├── history.ts               # history_list / history_delete / history_clear (Phase 5C)
+│   └── export.ts                # Native save dialog + query_export wrapper (Phase 5C)
 │
 ├── stores/
 │   ├── connections.ts           # Live sessions, connection form state
 │   ├── schemaTree.ts            # Lazy-loaded tree state + relation-info lookup cache
-│   └── queries.ts               # Query tabs, in-flight status, result state, staged edits, explain plans
+│   └── queries.ts               # Query tabs, in-flight status, result state, staged edits, explain plans, export state
 │
 ├── hooks/
 │   ├── useQueryExecution.ts     # Starts a query/explain, consumes events, invokes cancel
 │   ├── useEditability.ts        # Single-table SELECT + PK editability resolution
+│   ├── useExport.ts             # Save-dialog + query_export lifecycle/cancel (Phase 5C)
 │   └── useSchemaTree.ts         # Lazy expansion via schema_get_children / schema_get_columns
 │
 ├── components/
@@ -116,15 +127,16 @@ src/
 │   ├── connections/             # Connection dialog/list (no password persistence)
 │   ├── schema/                  # Schema tree and object details
 │   ├── editor/                  # SQL editor, selection/cursor statement extraction, Explain trigger
-│   ├── results/                 # Virtualized grid, inline editor, commit modal, inspector, explain tree
-│   └── common/                  # Buttons, dialogs, spinners, error banner
+│   ├── results/                 # Virtualized grid, inline editor, commit modal, inspector, explain tree, export toolbar
+│   └── common/                  # Buttons, dialogs, spinners, error banner, QuickSwitcher modal (Phase 5C)
 │
 ├── utils/
 │   ├── cell.ts                  # Lossless CellValue display/formatting (never Number(I64))
 │   ├── sql.ts                   # Quote identifiers, determine statement at cursor/selection
 │   ├── editability.ts           # Conservative single-table SELECT + PK mapping analysis
 │   ├── edits.ts                 # Staged edit helpers, cell validation, SQL diff preview
-│   └── explain.ts               # EXPLAIN SQL wrappers + PostgreSQL/SQLite plan parsers (Phase 5B)
+│   ├── explain.ts               # EXPLAIN SQL wrappers + PostgreSQL/SQLite plan parsers (Phase 5B)
+│   └── quickSwitcher.ts         # Loaded relation flattening, token matching, SQL snippets (Phase 5C)
 │
 └── types/
     └── ui.ts                    # UI-only types: SchemaTreeNode, QueryTab, ResultState, etc.
@@ -265,7 +277,7 @@ export type ConnectionTestResult = {
 };
 ```
 
-**Passwords are not part of `ConnectionConfig`.** Saved connection metadata (non-secret fields) is persisted as JSON in the Tauri app config directory (`connections.json`). PostgreSQL passwords are stored in the macOS Keychain via the `keyring` crate, keyed by the connection UUID, and are supplied separately to `save_connection` / `test_connection`; they are never returned to the frontend, logged, or written to the metadata JSON. A missing password is allowed (e.g. trust auth); an unsaved test can supply `passwordOverride`.
+**Passwords are not part of `ConnectionConfig`.** Saved connection metadata (non-secret fields) is persisted as JSON in the Tauri app config directory (`connections.json`). PostgreSQL passwords are stored in the macOS Keychain via the `keyring` crate, keyed by the connection UUID, and are supplied separately to `save_connection` / `test_connection`; they are never returned to the frontend, logged, or written to the metadata JSON. A missing password is allowed (e.g. trust auth); an unsaved test can supply `passwordOverride`. `KeyringCredentialStore` keeps a per-process in-memory cache keyed by connection UUID: a successful Keychain read seeds the cache (so connect/test/reconnect flows in one app run do not re-open the Keychain for that connection), and a successful save updates it directly (so connecting right after saving does not read the Keychain back). Deletes remove the cached entry. The cache is never persisted; each new app process reads the Keychain again on first use. On ad-hoc signed development builds macOS may still show its Keychain authorization dialog on that first read after a rebuild because the binary's code signature/ACL no longer matches the existing item; signed release builds prompt only until the user grants the app access (e.g. Always Allow).
 
 ### 4.2 Schema
 
@@ -636,6 +648,89 @@ pub struct BatchUpdateResult {
 
 `CellValue` values in `BatchUpdateRequest` are bound as driver parameters; they are never interpolated into SQL text. Each `RowUpdate` becomes one parameterized `UPDATE … SET … WHERE <pk> = …` statement with `assignments` parameters followed by `pk_values` parameters. The backend validates the request (non-empty table/rows/PK columns, unique columns per row, finite floats, parseable `i64`, valid base64 bytes) before starting a transaction.
 
+### 4.7 Query history and streaming export (Phase 5C)
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryStatus {
+    Success,
+    Canceled,
+    Failed,
+    Truncated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryHistoryEntry {
+    pub id: i64,
+    pub connection_id: ConnectionId,
+    pub connection_name: String,
+    pub driver: DbDriver,
+    pub sql: String,
+    pub executed_at: u64, // compatible JS number; Unix epoch milliseconds (UTC)
+    pub duration_ms: u64,
+    pub rows_returned: u64,
+    pub status: HistoryStatus,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportFormat {
+    Csv,
+    Json,
+    Jsonl,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryExportResult {
+    pub query_id: QueryId,
+    pub format: ExportFormat,
+    pub destination_path: String,
+    pub rows_exported: u64,
+    pub bytes_written: u64,
+    pub duration_ms: u64,
+    pub canceled: bool, // true when cancelled; partial file was removed
+}
+```
+
+```ts
+export type HistoryStatus = "success" | "canceled" | "failed" | "truncated";
+
+export type QueryHistoryEntry = {
+  id: number;
+  connectionId: ConnectionId;
+  connectionName: string;
+  driver: DbDriver;
+  sql: string;
+  executedAt: number; // Unix epoch milliseconds (UTC)
+  durationMs: number;
+  rowsReturned: number;
+  status: HistoryStatus;
+  errorMessage: string | null;
+};
+
+export type ExportFormat = "csv" | "json" | "jsonl";
+
+export type QueryExportResult = {
+  queryId: QueryId;
+  format: ExportFormat;
+  destinationPath: string;
+  rowsExported: number;
+  bytesWritten: number;
+  durationMs: number;
+  canceled: boolean;
+};
+```
+
+The local history database lives at `<app-config-dir>/history.db` (sibling of `connections.json`, never inside a user target database) and is created/opened by `ConnectionManager::load`. Its `query_history` table has columns `id`, `connection_id`, `connection_name`, `driver`, `sql`, `executed_at`, `duration_ms`, `rows_returned`, `status`, `error_message`, plus indexes on `(executed_at DESC, id DESC)` and `(connection_id, executed_at DESC, id DESC)`. Stored SQL is capped at 100,000 UTF-8 bytes (marker `\n-- [sql truncated]`), error messages at 8,000 bytes, and each insert prunes entries beyond the newest 5,000 ordered by `executed_at DESC, id DESC`. `HistoryStatus` matches the `status` CHECK values; `executed_at` is Unix epoch milliseconds.
+
 ## 5. Tauri commands
 
 All commands are registered in `lib.rs` with `tauri::generate_handler![...]`; no SQL plugin is registered. Command arguments are camelCase on the JS side.
@@ -739,6 +834,40 @@ pub async fn execute_batch_update(
     state: State<'_, AppState>,
     request: BatchUpdateRequest,
 ) -> Result<BatchUpdateResult, AppError>;
+
+// Local query history — Phase 5C (implemented) --------------------------------
+
+#[tauri::command]
+pub fn history_list(
+    state: State<'_, Arc<ConnectionManager>>,
+    search: Option<String>,
+    connection_id: Option<ConnectionId>,
+    limit: Option<u32>,
+) -> Result<Vec<QueryHistoryEntry>, AppError>;
+
+#[tauri::command]
+pub fn history_delete(
+    state: State<'_, Arc<ConnectionManager>>,
+    id: i64,
+) -> Result<bool, AppError>;
+
+#[tauri::command]
+pub fn history_clear(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: Option<ConnectionId>,
+) -> Result<u64, AppError>;
+
+// Streaming export — Phase 5C (implemented) -----------------------------------
+
+#[tauri::command]
+pub async fn query_export(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: ConnectionId,
+    sql: String,
+    format: ExportFormat,
+    destination_path: String,
+    query_id: QueryId,
+) -> Result<QueryExportResult, AppError>;
 ```
 
 ### 5.1 Command behavior
@@ -758,8 +887,12 @@ pub async fn execute_batch_update(
 | `query_execute` *(implemented)* | Validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), connection has an in-flight query (`connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
 | `query_cancel` *(implemented)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
 | `execute_batch_update` *(implemented Phase 5A)* | Validates `BatchUpdateRequest`, claims the connection's single execution slot (busy with query/schema/another update → `connectionBusy`), rejects read-only connections, and executes one parameterized `UPDATE` per staged row inside one transaction (`BEGIN`/`COMMIT` on PostgreSQL; `rusqlite::Transaction` on SQLite). Each `UPDATE` must affect **exactly 1 row**; 0 or >1 rows, any SQL error, or a commit failure rolls the entire transaction back and returns `AppError` (`queryFailed`). Returns `BatchUpdateResult { rowsUpdated: <decimal string> }`. |
+| `history_list` *(implemented Phase 5C)* | Returns `QueryHistoryEntry` rows newest-first (`executed_at DESC, id DESC`) from `<app-config-dir>/history.db`. Optional `search` is a case-insensitive substring match over `sql` and `connection_name` (SQL LIKE wildcards escaped literally); optional `connectionId` filters by connection; optional `limit` defaults to 200 and clamps to `1..=5000`. |
+| `history_delete` *(implemented Phase 5C)* | Deletes one history entry by numeric `id`; returns `true` if a row existed and was removed, `false` otherwise. |
+| `history_clear` *(implemented Phase 5C)* | Deletes all history, or only rows for optional `connectionId`; returns the number of removed entries. |
+| `query_export` *(implemented Phase 5C)* | Validates non-empty `queryId`, SQL, and destination path; claims the same per-connection single execution slot and registers `queryId` in `active_queries` (duplicate/active/schema-busy → `invalidRequest`/`connectionBusy`) so `query_cancel(queryId)` cancels it. Streams rows from the live driver directly to a sibling temporary file via a 64 KiB buffered writer, with no `DEFAULT_ROW_CAP`/`MAX_ROW_CAP` limit, then atomically renames to `destinationPath` on success. CSV/JSON/JSONL formatting preserves `CellValue` precision (see §6.9). Cancellation returns `QueryExportResult { canceled: true, bytesWritten: 0 }`; both cancellation and errors remove the temporary/partial file. SQL/prepare/stream errors return `AppError` (`queryFailed`); file I/O errors return `storageFailed`. |
 
-Tauri argument names on the JS side: `connectionId`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`. For optional passwords, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
+Tauri argument names on the JS side: `connectionId`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`, `format`, `destinationPath`, `search`, `limit`, `id`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
 
 Phase 5B adds no backend commands: the frontend wraps the extracted statement in driver-specific EXPLAIN syntax and sends it through the existing `query_execute` / `query_cancel` pipeline.
 
@@ -814,6 +947,44 @@ export const schemaGetRelationInfo = (
 
 export const executeBatchUpdate = (request: BatchUpdateRequest) =>
   invoke<BatchUpdateResult>("execute_batch_update", { request });
+
+// Phase 5C query history and streaming export wrappers
+
+export const historyList = (options?: {
+  search?: string | null;
+  connectionId?: ConnectionId | null;
+  limit?: number | null;
+}) =>
+  invoke<QueryHistoryEntry[]>("history_list", {
+    search: options?.search?.trim() || null,
+    connectionId: options?.connectionId ?? null,
+    limit: options?.limit ?? null,
+  });
+
+export const historyDelete = (id: number) =>
+  invoke<boolean>("history_delete", { id });
+
+export const historyClear = (connectionId: ConnectionId | null = null) =>
+  invoke<number>("history_clear", { connectionId });
+
+// Uses @tauri-apps/plugin-dialog save(); the plugin is registered in Rust and
+// the main-window capability grants "dialog:allow-save".
+export async function chooseExportDestination(format: ExportFormat): Promise<string | null> {
+  return save({
+    title: "Export Query Results",
+    defaultPath: `dbloon-export.${format}`,
+    filters: [{ name: ..., extensions: [format] }],
+    canCreateDirectories: true,
+  });
+}
+
+export const queryExport = (args: {
+  connectionId: ConnectionId;
+  sql: string;
+  format: ExportFormat;
+  destinationPath: string;
+  queryId: QueryId;
+}) => invoke<QueryExportResult>("query_export", args);
 ```
 
 `QueryBatch` is deliberately **not** sent as a JSON number array of rows; rows are `CellValue[][]`, so precision-safe encoding is enforced by construction on both sides.
@@ -918,6 +1089,30 @@ TLS is pluggable behind this factory so verification policy, root store, and cli
 
 **UI (`components/results/ExplainView.tsx`).** The bottom results pane shows a `Results | Explain` tab toggle whenever an explain run or plan is present; explain state and plans live on `QueryTab` separately from grid rows so running Explain preserves existing results. The compact collapsible tree renders badges for Seq Scan / SCAN TABLE (warning), Index Scan / SEARCH (positive), Slow/High cost, and row-estimate mismatch, plus per-node metrics. Selecting a node opens the detail inspector with costs/timing, buffers, filter/index conditions, index/relation metadata, and the node's raw JSON; the header shows driver/analyze mode, planning/execution durations, and expand/collapse-all controls. Explain errors use the existing error banner, and explain cancellation uses the existing cancel button/shortcut.
 
+### 6.8 Local query history (Phase 5C)
+
+`ConnectionManager::load` opens the app-private history database at `<app-config-dir>/history.db` (derived as a sibling of `connections.json`; it is never created inside a user's target database) and stores it behind a mutex; schema/index creation is idempotent. The `start_query` driver task records every accepted query after its terminal event with `status` = `success` / `canceled` / `truncated` / `failed`, `rows_returned`, `duration_ms`, connection id/name, driver, SQL, and `error_message` for failed runs (panel/channel-closed runs are not recorded). SQL longer than 100,000 UTF-8 bytes is truncated on a char boundary with a marker; error messages are capped at 8,000 bytes. Inserting a record prunes anything beyond the newest 5,000 entries (`executed_at DESC, id DESC`). History operations map SQLite failures to `storageFailed`. Query exports are not appended to query history.
+
+Frontend `api/history.ts` wraps the three commands. `components/common/QuickSwitcher.tsx` opens history through a 100 ms debounced `history_list` search (limit 50), offers per-row delete and section `Clear`, and displays history with connection name, driver, timestamp, status/error, and collapsed SQL. `QueryHistoryEntry.executed_at` is Unix epoch milliseconds exposed as a JS number via the ts-rs large-int configuration.
+
+### 6.9 Quick Switcher and streaming export (Phase 5C)
+
+**`Cmd+K` Quick Switcher.** `App.tsx` toggles `components/common/QuickSwitcher.tsx` on `⌘K`/`Ctrl+K` (ignored while the connection dialog is open). The modal is keyboard-navigable: `↑`/`↓` wraps through the flattened result list, `Enter` opens the selected item, `Option+Enter` pastes into the active tab where applicable, and `Esc`/overlay click closes it. Three sections are searched case-insensitively with token matching (`utils/quickSwitcher.ts::matchesQuickQuery`); identifier quote characters (`"`, backticks, brackets) are ignored for matching so unquoted dotted names such as `budget.categories` match the displayed quoted form `"budget"."categories"`:
+
+1. **Tables & Views** — flattened from the active connection's currently loaded schema tree (`collectLoadedRelations`), using quoted qualified names (schema/database qualifier). `Enter`/click opens a new tab and runs `SELECT * FROM <qualified> LIMIT 100;`; `Option+Enter` inserts the quoted qualified name into the active editor (new tab if the active tab is running).
+2. **Connections** — all saved configs with connected indicator; selecting switches the active connection and calls `connect` when not already connected.
+3. **Query History** — backend search results; `Enter`/click opens a new tab populated with the entry's SQL (using its saved connection when still present, otherwise the active connection); `Option+Enter` pastes the SQL into the active tab. History rows also expose delete and clear controls.
+
+**Streaming export.** `tauri-plugin-dialog` is registered in `lib.rs` and the main-window capability grants `dialog:allow-save`. The results toolbar (`ResultsGrid`) adds an `Export…` menu (CSV / JSON / JSON Lines). Selecting a format opens the native save dialog through `chooseExportDestination`, generates a fresh client-side `queryId`, starts `query_export`, and tracks lifecycle state in `QueryTab.exportState` (`running`, `canceling`, `error`, `result`). While running the toolbar shows a spinner + `Exporting …` + `Cancel`, which calls `query_cancel(queryId)`; completion shows exported rows/filename, cancel status, or the error, with dismiss controls.
+
+Backend `ConnectionManager::export_query` reuses the query-slot/active-query registry (`begin_query_slot`), so exports are mutually exclusive with queries/schema/updates on a connection and `query_cancel(query_id)` works through the existing cancellation handles. `db/export.rs::ExportFormatter` formats one row at a time into a reusable byte buffer; CSV/JSON/JSONL semantics are:
+
+- **CSV:** header row of column names; `NULL` is an empty unquoted field; empty strings are quoted `""` to stay distinct from `NULL`; fields containing comma, quote, CR, or LF are double-quoted with `"` escaped as `""`; `i64` exact decimal digits, `f64` Display text, `bool` `true`/`false`, `json` raw JSON text (CSV-escaped), `bytes` base64.
+- **JSON:** compact array of row objects keyed by column names; `NULL` → `null`; `i64` written as an exact unquoted decimal JSON number token (canonical values only, otherwise JSON string); `json` embedded as raw JSON text (blank becomes `null`); `bytes` as base64 JSON string; strings fully JSON-escaped; ends with a trailing newline. Empty results serialize as `[]\n`.
+- **JSONL:** one compact row object per line (same field encoding), newline-terminated.
+
+SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`, installs the same progress-handler cancellation guard, decodes rows with `decode_row`, and writes through `std::io::BufWriter` (64 KiB). PostgreSQL (`db/postgres/export.rs`) streams via `query_raw` (binary decoders) or `simple_query_raw` (text decoders, same OID classification as normal queries) and writes through `tokio::io::BufWriter` (64 KiB), draining/cancelling like the query path; no full result set is buffered and no row cap is applied. Both drivers write to a hidden sibling temp file `.<name>.dbloon-export-<pid>-<counter>.tmp` so the destination is only replaced on success via `rename`; `TempExportGuard` plus driver cleanup remove the temp file on error or cancellation. `QueryExportResult.bytes_written` counts bytes written to the final file (0 on cancellation). File I/O failures map to `storageFailed`; SQL/decoder failures use the existing `queryFailed` mapping.
+
 ## 7. Data-safety invariants to test
 
 - `CellValue` serialization tests: `INT8::MAX`/`MIN`, arbitrary-precision `NUMERIC`, SQLite `i64::MAX`/`MIN` must appear as JSON **strings** inside tagged cells, never JSON numbers.
@@ -934,14 +1129,17 @@ TLS is pluggable behind this factory so verification policy, root store, and cli
 - Editability tests: single-table SELECT + full PK detection, rejection of JOIN/GROUP BY/DISTINCT/UNION/CTE/aggregate/target-list subquery queries, composite PK coverage, view/no-PK read-only reasons, alias/star mapping, and SQLite case-insensitive catalog matching.
 - Staged-edit tests: edit add/overwrite/revert/discard/row-revert, BigInt integer validation, raw JSON/decimal preservation, and per-row diff/SQL preview parameter ordering.
 - Explain parser tests: EXPLAIN SQL wrapping (ANALYZE/BUFFERS vs plan-only PostgreSQL, SQLite EXPLAIN QUERY PLAN); PostgreSQL JSON tree normalization including complete self-time/time% and >10× row-mismatch flags; SQLite `id`/`parent` tree reconstruction and SCAN/SEARCH classification; malformed input fallback to raw plan text; explain state retained separately from grid results.
+- Query-history tests: `history.db` insert/list newest-first ordering, case-insensitive substring search with literal `%`/`_` escaping, connection filter, limit clamping, retention pruning beyond the cap, large-SQL truncation, delete/clear, and automatic recording of `query_execute` success/failure outcomes in the app config directory.
+- Streaming-export tests: SQLite CSV/JSON/JSONL output preserves `i64::MAX`/`i64::MIN` as exact decimal digits, `NULL` as empty unquoted CSV / JSON `null`, distinguishes empty strings from `NULL`, quotes/escapes commas/quotes/newlines, embeds raw JSON and base64 bytes, streams past `DEFAULT_ROW_CAP` without buffering the full result, cleans up partial temp files on runtime SQL errors and cancellation, and releases the connection slot; formatter/temp-guard unit tests cover JSON/JSONL/CSV edge cases.
+- Quick-switcher and export UI tests: loaded relation flattening with quoted qualified names, token matching, relation SELECT/paste snippets, export hook success/dialog-cancel/failure/cancel flows, and export status lifecycle in the queries store.
 
 ## 8. Out of scope for this initial contract
 
-- Keychain migration/export, query history, and saved SQL files (connection create/edit/delete/test UI is implemented in Phase 4; the Phase 1 backend persists non-secret metadata as JSON and saves passwords in the macOS Keychain).
+- Keychain migration/export and saved SQL files (connection create/edit/delete/test UI is implemented in Phase 4; the Phase 1 backend persists non-secret metadata as JSON and saves passwords in the macOS Keychain). Query history is local-only (no sync, export of history, or saved-query library), and the Quick Switcher searches only the currently loaded schema tree and local recent history.
 - Multi-statement script execution, parser-based statement splitting, and arbitrary user-supplied parameter binding from the editor UI. Phase 5A implements only safe inline cell edits for simple single-table `SELECT`s (no row insert/delete, no binary-cell editing, and no free-form DML builder). Phase 5B implements EXPLAIN viewing through the existing single-statement query pipeline (PostgreSQL JSON plans and SQLite EXPLAIN QUERY PLAN); server-side plan management, plan comparison/diffing, and cost-model rewriting remain out of scope.
 - Binary-format decoding of PostgreSQL types outside the strict decoder set (these use the text-format fallback to `CellValue::Text` in v1).
 - SQLite attached databases, WAL checkpoint management, and non-local filesystems; macOS-only packaging/signing.
-- Streaming `COPY`, notices/listeners, and server-side cursors.
+- Streaming `COPY`, notices/listeners, and server-side cursors. Phase 5C streaming export is client-side CSV/JSON/JSONL only (no scheduled/background export queue or resumable downloads).
 
 ## 9. Approval and phase status
 
@@ -955,3 +1153,5 @@ TLS is pluggable behind this factory so verification policy, root store, and cli
 - **Phase 5A implemented:** safe inline cell editing. Backend adds `RelationInfo` / `BatchUpdateRequest` models (ts-rs bindings regenerated), `schema_get_relation_info` with bound catalog lookups (PostgreSQL `pg_class`/`pg_attribute` via `pg_table_is_visible` or explicit schema; SQLite `sqlite_master` + `PRAGMA table_info` with `main` validation), shared `db/update.rs` validation/SQL builder, and `execute_batch_update` on `ConnectionManager` with a claimed single execution slot. PostgreSQL executes parameterized updates in one transaction using text-format bound parameters for server-inferred column types (exact `int8`/`numeric`/`json`/`null`/`bytea`); SQLite uses `rusqlite::Transaction` with bound `CellValue` parameters; both verify exactly 1 affected row per statement and roll back the entire batch on 0/>1 rows or any error. New SQLite integration tests cover multi-row atomic commit, rollback on stale PK/multi-match, relation metadata, and `i64` extremes; unit tests cover request validation and SQL generation (`cargo test`: 54 passing). Frontend adds `utils/editability.ts` (conservative single-table SELECT analyzer + PK/column mapping), `utils/edits.ts` (staged edit map operations, editor value validation, per-row update plan and exact SQL/parameter preview), `useTabEditability` with a shared per-connection relation-info cache, `QueryTab.edits`/`reviewOpen` Zustand actions, inline cell editor (`NULL` toggle, bool toggle, text/integer/float/decimal/raw JSON inputs; `bytes` read-only), amber modified-cell styling with cell/row revert and `Escape`/`Discard`, read-only toolbar tooltip reason, and `CommitReviewModal` with explicit review checkbox, warning banner, SQL+parameter diff, error display, and `Cmd+S` shortcut; on success committed values are applied to the grid and staged edits cleared (`vitest`: 48 passing). Phase 5A deviations/notes: editability parsing intentionally accepts only `*`/`qualifier.*`/simple column target items (expressions and aggregates are read-only); `numeric`/`decimal` cells are edited as exact raw decimal text rather than JS numbers; SQLite identifier matching is case-insensitive; the preview modal shows the exact parameterized SQL plus typed bound parameters rather than inlining literals; committed values are refreshed in the grid locally from the staged edits (the SELECT is not automatically re-executed); `schema_get_relation_info` is serialized through the existing per-connection schema queue/cache and invalidated on schema refresh/disconnect.
 - **Phase 5B implemented:** EXPLAIN ANALYZE visual plan viewer. Frontend adds `utils/explain.ts` (driver-specific EXPLAIN wrapping, PostgreSQL JSON plan normalization with self-time/time%/cost% and >10× row-estimate mismatch flags, SQLite `EXPLAIN QUERY PLAN` parent-link tree reconstruction with best-effort relation/alias/index parsing, malformed-output fallback to raw text), `components/results/ExplainView.tsx` (compact collapsible tree with Seq Scan/SCAN TABLE warning, Index Scan/SEARCH positive, Slow/High-cost, and row-mismatch badges; node detail inspector with buffers, filters/conditions, index/relation metadata, and raw JSON; expand/collapse-all; summary header), and Results | Explain tabs in `ResultsPane`. Editor adds an `Explain` toolbar button, PostgreSQL plan-only `ANALYZE` toggle, and `⌘⇧E` shortcut; explain runs reuse `query_execute`/`query_cancel` with cancellation and store explain state separately from grid results (`QueryTab.explain`/`resultView`/`runKind`/`explainAnalyze`). Unit tests cover SQL wrapping, PostgreSQL JSON normalization/self-time/mismatch/fallbacks, SQLite tree reconstruction, query-result parsing, and store explain lifecycle (`vitest`: 61 passing); `npx tsc --noEmit` and `npm run build` pass. Phase 5B deviations/notes: no Rust/IPC changes; the ANALYZE toggle applies to PostgreSQL only (SQLite `EXPLAIN QUERY PLAN` never executes the statement); SQLite has no runtime cost/buffer metrics so the inspector shows the full plan detail and raw JSON; if an unexpected plan shape is returned, the raw output is shown with a parse warning rather than an error.
 - **Phase 5B bug fix (Explain terminal-event race):** fast 1-row `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` runs could resolve the `query_execute` invoke before the buffered `Channel` `finished` event reached the webview, causing the hooks to synthesize a false `INTERNAL: Query ended without a terminal event.` error. Frontend `api/query.ts::queryExecute` now waits for the terminal channel event (1s bounded grace) after invoke resolution before resolving; `useQueryExecution.ts` exposes testable `runQueryExecute`/`runQueryExplain` functions and both rely on that terminal wait. Backend `ipc/query_bridge.rs` now tracks the forwarded terminal event, awaits the driver task, emits a synthetic `Failed` when a driver exits without a terminal event, and returns an `internal` error on channel-send failures or driver-task join errors instead of returning `Ok(())`. PostgreSQL JSON OID `114` decoding is covered in both binary and text paths (`db/postgres/value.rs`), plus new bridge tests for fast single-row results, missing terminal events, channel-send failures, and aborted drivers; frontend test covers `runQueryExplain` with `finished` delivered after invoke resolution. Verification: `cargo check --all-targets`, `cargo test` (60 passing), `npx tsc --noEmit`, `npx vitest run` (62 passing), and `npm run build` all pass.
+- **Phase 5C implemented:** local query history, `Cmd+K` Quick Switcher, and streaming CSV/JSON/JSONL export. Backend adds `models/history.rs` (`QueryHistoryEntry`, `HistoryStatus`) and `models/export.rs` (`ExportFormat`, `QueryExportResult`) with ts-rs bindings; `history.rs` maintains app-private `<app-config-dir>/history.db` (`query_history` schema, automatic recording from `start_query` including failed/canceled/truncated outcomes, 100 KB SQL cap, 8,000-byte error cap, 5,000-entry oldest-first prune on insert, search/filter/limit list, delete, clear); `commands/history.rs` exposes `history_list`/`history_delete`/`history_clear`; `commands/export.rs` exposes `query_export`; `tauri-plugin-dialog` (Rust + `@tauri-apps/plugin-dialog`, capability `dialog:allow-save`) provides the native save dialog; `db/export.rs` implements the shared streaming formatter + temp-file guard, and `db/sqlite/export.rs` / `db/postgres/export.rs` stream rows with 64 KiB buffered I/O (no row cap, full `CellValue` precision, cancellation via the shared active-query registry, temp cleanup + atomic rename). Frontend adds `QuickSwitcher.tsx` (`⌘K`, arrow/Enter/Esc, option-Enter paste, searchable Tables & Views from the loaded schema tree, Connections switch/connect, debounced Query History with open-in-new-tab/paste/delete/clear), `utils/quickSwitcher.ts`, `api/history.ts`, `api/export.ts`, `hooks/useExport.ts`, `QueryTab.exportState` lifecycle, and the results-toolbar `Export…` menu with progress/cancel/status controls. Rust tests cover history insert/search/filter/limit/prune/truncation/delete/clear, automatic query-history recording, streaming SQLite CSV/JSON/JSONL `i64::MAX`/`i64::MIN`/`NULL`/quoting/escaping/raw JSON/base64, export past `DEFAULT_ROW_CAP`, cleanup on runtime error/cancel, and slot release; frontend tests cover quick-switcher helpers and export lifecycle/cancel (`cargo test`: 81 passing; `npx vitest run`: 70 passing). Verification: `cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `npx tsc --noEmit`, `npx vitest run`, and `npm run build` all pass. Phase 5C deviations/notes: `executed_at` is Unix epoch milliseconds (u64/JS number); SQL LIKE wildcards in history search are escaped to match literally; cancellation/failure removes the hidden sibling temp file and never creates the destination (cancelled export returns `QueryExportResult { canceled: true, bytesWritten: 0 }`); exports are not appended to query history; JSON exports are arrays of row objects keyed by column names and JSONL is one object per line; `bytesWritten` counts the final file bytes (0 when cancelled); quick-switcher relation selection defaults to running `SELECT * FROM … LIMIT 100` in a new tab, while Option+Enter pastes the quoted name into the active tab; history selection defaults to opening a new tab with the SQL, while Option+Enter pastes into the active tab; Quick Switcher only searches the active connection's currently loaded schema tree; qualified schema/table matching strips SQL identifier quote characters so both `budget.categories` and `"budget"."categories"` match.
+- **Phase 5C follow-up fixes:** (1) Quick Switcher qualified-name search now strips SQL identifier quote characters from both the searchable haystack and query tokens, so `budget.categories`, `budget.cat`, and quoted variants all match `"budget"."categories"`. (2) `KeyringCredentialStore` now caches passwords in memory per connection UUID (seeded on successful reads and writes, invalidated on delete), so repeated connects/tests/reconnects within one app run do not re-open the Keychain and immediately connecting after saving a connection does not read the password back. Unit tests cover cache hits/writes/deletes/clones without touching the real Keychain; `cargo test`: 81 passing.

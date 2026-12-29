@@ -394,7 +394,7 @@ enum LoopEnd {
     Truncated,
 }
 
-fn decode_binary_row(row: &Row) -> Result<Vec<CellValue>, AppError> {
+pub(crate) fn decode_binary_row(row: &Row) -> Result<Vec<CellValue>, AppError> {
     let mut cells = Vec::with_capacity(row.len());
     for (index, column) in row.columns().iter().enumerate() {
         let raw: Option<RawBytes> = row.try_get(index).map_err(|error| {
@@ -411,7 +411,7 @@ fn decode_binary_row(row: &Row) -> Result<Vec<CellValue>, AppError> {
     Ok(cells)
 }
 
-fn decode_text_row(
+pub(crate) fn decode_text_row(
     row: &tokio_postgres::SimpleQueryRow,
     columns: &[Column],
 ) -> Result<Vec<CellValue>, AppError> {
@@ -434,11 +434,11 @@ fn decode_text_row(
     Ok(cells)
 }
 
-struct DrainResult {
-    healthy: bool,
+pub(crate) struct DrainResult {
+    pub healthy: bool,
 }
 
-async fn drain_stream<S, T>(mut stream: Pin<&mut S>) -> DrainResult
+pub(crate) async fn drain_stream<S, T>(mut stream: Pin<&mut S>) -> DrainResult
 where
     S: Stream<Item = Result<T, PgError>> + ?Sized,
 {
@@ -468,7 +468,7 @@ where
     DrainResult { healthy }
 }
 
-async fn trigger_pg_cancel(tls: &PgTlsFactory, cancel_token: &CancelToken) {
+pub(crate) async fn trigger_pg_cancel(tls: &PgTlsFactory, cancel_token: &CancelToken) {
     let _ = tokio::time::timeout(
         Duration::from_secs(DRAIN_TIMEOUT_SECS),
         tls.cancel_query(cancel_token),
@@ -476,7 +476,7 @@ async fn trigger_pg_cancel(tls: &PgTlsFactory, cancel_token: &CancelToken) {
     .await;
 }
 
-fn is_query_canceled(error: &PgError) -> bool {
+pub(crate) fn is_query_canceled(error: &PgError) -> bool {
     error
         .code()
         .is_some_and(|code| *code == SqlState::QUERY_CANCELED || code.code() == "57014")

@@ -4,7 +4,9 @@ import type {
   ColumnMeta,
   ConnectionConfig,
   ConnectionId,
+  ExportFormat,
   QueryBatch,
+  QueryExportResult,
   QueryStats,
   SchemaNode,
 } from "../bindings";
@@ -29,6 +31,16 @@ export type StagedEdit = {
   value: CellValue;
 };
 
+export type ExportJobState = {
+  queryId: string;
+  format: ExportFormat;
+  destinationPath: string;
+  running: boolean;
+  canceling: boolean;
+  error: AppError | null;
+  result: QueryExportResult | null;
+};
+
 export type QueryTab = {
   id: string;
   title: string;
@@ -49,6 +61,7 @@ export type QueryTab = {
   resultView: ResultView;
   runKind: QueryRunKind | null;
   explainAnalyze: boolean;
+  exportState: ExportJobState | null;
 };
 
 export type ConnectionDialogState = {

@@ -14,15 +14,18 @@ use uuid::Uuid;
 
 use crate::credentials::CredentialStore;
 use crate::db::cancel::{ActiveQuery, CancelFlag, CancelHandle};
+use crate::db::export::{temporary_export_path, TempExportGuard};
 use crate::db::postgres::connect::{open_postgres, probe_postgres};
 use crate::db::schema::{NodeKey, NodeRegistry};
 use crate::db::sqlite::connect::{open_sqlite, probe_sqlite};
 use crate::db::{ActiveConnection, DriverOutcome, PostgresSession, SqliteSession};
 use crate::error::AppError;
+use crate::history::{HistoryStore, NewHistoryEntry, HISTORY_FILE_NAME};
 use crate::models::query::{QueryEvent, QueryId, QueryRequest, QueryStats};
 use crate::models::{
     BatchUpdateRequest, BatchUpdateResult, ColumnMeta, ConnectionConfig, ConnectionId,
-    ConnectionInfo, ConnectionTestResult, DbDriver, RelationInfo, SchemaNode,
+    ConnectionInfo, ConnectionTestResult, DbDriver, ExportFormat, HistoryStatus,
+    QueryExportResult, QueryHistoryEntry, RelationInfo, SchemaNode,
 };
 
 const CONNECTIONS_FILE_VERSION: u32 = 1;
@@ -174,6 +177,7 @@ fn acquire_schema_op(session: &Arc<ActiveSession>) -> Result<SchemaOpGuard, AppE
 pub struct ConnectionManager {
     config_path: PathBuf,
     credentials: Arc<dyn CredentialStore>,
+    history: HistoryStore,
     metadata: Mutex<BTreeMap<ConnectionId, ConnectionConfig>>,
     active: Mutex<HashMap<ConnectionId, Arc<ActiveSession>>>,
     connecting: Mutex<HashSet<ConnectionId>>,
@@ -187,9 +191,11 @@ impl ConnectionManager {
         credentials: Arc<dyn CredentialStore>,
     ) -> Result<Self, AppError> {
         let metadata = load_metadata(&config_path)?;
+        let history = HistoryStore::open(&history_path_in(&config_path))?;
         Ok(Self {
             config_path,
             credentials,
+            history,
             metadata: Mutex::new(metadata),
             active: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
@@ -200,6 +206,26 @@ impl ConnectionManager {
     /// Default metadata file path inside a platform app config directory.
     pub fn config_path_in(config_dir: &Path) -> PathBuf {
         config_dir.join(CONNECTIONS_FILE_NAME)
+    }
+
+    /// Lists recorded query history, optionally filtered by search and connection.
+    pub fn history_list(
+        &self,
+        search: Option<&str>,
+        connection_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<QueryHistoryEntry>, AppError> {
+        self.history.list(search, connection_id, limit)
+    }
+
+    /// Deletes one history entry.
+    pub fn history_delete(&self, id: i64) -> Result<bool, AppError> {
+        self.history.delete(id)
+    }
+
+    /// Clears all history, or history for one connection.
+    pub fn history_clear(&self, connection_id: Option<&str>) -> Result<u64, AppError> {
+        self.history.clear(connection_id)
     }
 
     /// Returns all saved, non-secret connection configurations, sorted by name.
@@ -588,70 +614,15 @@ impl ConnectionManager {
         if request.query_id.trim().is_empty() {
             return Err(AppError::invalid_request("queryId must not be empty."));
         }
-
-        let session = self.active_session(&request.connection_id)?;
-
-        if !session.healthy.load(Ordering::SeqCst) {
-            return Err(AppError::new(
-                crate::error::ErrorCode::ConnectionFailed,
-                format!(
-                    "Connection '{}' is in an unhealthy state; disconnect and reconnect before querying.",
-                    request.connection_id
-                ),
-            ));
-        }
-
-        let cancel_requested: CancelFlag = Arc::new(AtomicBool::new(false));
-        let cancel_handle = match &session.connection {
-            ActiveConnection::Postgres(postgres) => CancelHandle::Postgres {
-                cancel_token: postgres.cancel_token.clone(),
-                tls: postgres.tls.clone(),
-            },
-            ActiveConnection::Sqlite(sqlite) => CancelHandle::Sqlite {
-                interrupt_handle: Arc::clone(&sqlite.interrupt_handle),
-            },
-        };
-
-        {
-            let mut registry = lock(&self.active_queries, "active queries")?;
-            if registry.contains_key(&request.query_id) {
-                return Err(AppError::invalid_request(format!(
-                    "Query '{}' is already active.",
-                    request.query_id
-                )));
-            }
-            let mut busy = lock(&session.busy_query, "connection query slot")?;
-            if busy.is_some() {
-                return Err(AppError::connection_busy(format!(
-                    "Connection '{}' already has an in-flight query.",
-                    request.connection_id
-                )));
-            }
-            if session.schema_in_flight.load(Ordering::SeqCst) {
-                return Err(AppError::connection_busy(format!(
-                    "Connection '{}' already has an in-flight schema operation.",
-                    request.connection_id
-                )));
-            }
-            *busy = Some(request.query_id.clone());
-            registry.insert(
-                request.query_id.clone(),
-                ActiveQuery {
-                    connection_id: request.connection_id.clone(),
-                    cancel_requested: Arc::clone(&cancel_requested),
-                    cancel_handle,
-                },
-            );
-        }
+        let (session, cancel_requested, guard) =
+            self.begin_query_slot(&request.connection_id, &request.query_id)?;
 
         let query_id = request.query_id.clone();
         let connection_id = request.connection_id.clone();
         let sql = request.sql.clone();
-        let guard = ActiveQueryGuard {
-            registry: Arc::clone(&self.active_queries),
-            session: Arc::clone(&session),
-            query_id: query_id.clone(),
-        };
+        let history_sql = sql.clone();
+        let history_connection_name = session.info.name.clone();
+        let history_driver = session.info.driver;
 
         let (sender, receiver) = mpsc::channel::<QueryEvent>(8);
         let manager = Arc::clone(self);
@@ -688,6 +659,25 @@ impl ConnectionManager {
             };
 
             let duration_ms = elapsed_ms(started);
+            let record_history =
+                |status: HistoryStatus, rows_returned: u64, error_message: Option<&str>| {
+                    let entry = NewHistoryEntry {
+                        connection_id: &connection_id,
+                        connection_name: &history_connection_name,
+                        driver: history_driver,
+                        sql: &history_sql,
+                        duration_ms,
+                        rows_returned,
+                        status,
+                        error_message,
+                    };
+                    if let Err(error) = manager.history.record(&entry) {
+                        eprintln!(
+                            "dbloon: failed to record query history: {}",
+                            error.message
+                        );
+                    }
+                };
             match outcome {
                 DriverOutcome::Finished {
                     canceled,
@@ -699,6 +689,14 @@ impl ConnectionManager {
                     if !connection_healthy {
                         driver_session.healthy.store(false, Ordering::SeqCst);
                     }
+                    let status = if canceled {
+                        HistoryStatus::Canceled
+                    } else if truncated {
+                        HistoryStatus::Truncated
+                    } else {
+                        HistoryStatus::Success
+                    };
+                    record_history(status, rows_returned, None);
                     let stats = QueryStats {
                         query_id: driver_query_id.clone(),
                         rows_returned,
@@ -716,6 +714,7 @@ impl ConnectionManager {
                         .await;
                 }
                 DriverOutcome::Failed(error) => {
+                    record_history(HistoryStatus::Failed, 0, Some(&error.message));
                     let _ = sender
                         .send(QueryEvent::Failed {
                             query_id: driver_query_id.clone(),
@@ -738,6 +737,175 @@ impl ConnectionManager {
             receiver,
             driver,
         })
+    }
+
+    /// Claims the connection's single execution slot and active-query registry
+    /// entry, returning an RAII guard that releases both on drop.
+    fn begin_query_slot(
+        &self,
+        connection_id: &str,
+        query_id: &str,
+    ) -> Result<(Arc<ActiveSession>, CancelFlag, ActiveQueryGuard), AppError> {
+        let session = self.active_session(connection_id)?;
+        if !session.healthy.load(Ordering::SeqCst) {
+            return Err(AppError::new(
+                crate::error::ErrorCode::ConnectionFailed,
+                format!(
+                    "Connection '{connection_id}' is in an unhealthy state; disconnect and reconnect before querying."
+                ),
+            ));
+        }
+
+        let cancel_requested: CancelFlag = Arc::new(AtomicBool::new(false));
+        let cancel_handle = match &session.connection {
+            ActiveConnection::Postgres(postgres) => CancelHandle::Postgres {
+                cancel_token: postgres.cancel_token.clone(),
+                tls: postgres.tls.clone(),
+            },
+            ActiveConnection::Sqlite(sqlite) => CancelHandle::Sqlite {
+                interrupt_handle: Arc::clone(&sqlite.interrupt_handle),
+            },
+        };
+
+        {
+            let mut registry = lock(&self.active_queries, "active queries")?;
+            if registry.contains_key(query_id) {
+                return Err(AppError::invalid_request(format!(
+                    "Query '{query_id}' is already active."
+                )));
+            }
+            let mut busy = lock(&session.busy_query, "connection query slot")?;
+            if busy.is_some() {
+                return Err(AppError::connection_busy(format!(
+                    "Connection '{connection_id}' already has an in-flight query."
+                )));
+            }
+            if session.schema_in_flight.load(Ordering::SeqCst) {
+                return Err(AppError::connection_busy(format!(
+                    "Connection '{connection_id}' already has an in-flight schema operation."
+                )));
+            }
+            *busy = Some(query_id.to_owned());
+            registry.insert(
+                query_id.to_owned(),
+                ActiveQuery {
+                    connection_id: connection_id.to_owned(),
+                    cancel_requested: Arc::clone(&cancel_requested),
+                    cancel_handle,
+                },
+            );
+        }
+
+        let guard = ActiveQueryGuard {
+            registry: Arc::clone(&self.active_queries),
+            session: Arc::clone(&session),
+            query_id: query_id.to_owned(),
+        };
+        Ok((session, cancel_requested, guard))
+    }
+
+    /// Streams a query result directly to disk in CSV / JSON / JSONL format.
+    /// The export is registered as an active query so `query_cancel(query_id)`
+    /// cancels it; partial files are never left behind on failure or cancel.
+    pub async fn export_query(
+        &self,
+        connection_id: ConnectionId,
+        sql: String,
+        format: ExportFormat,
+        destination_path: String,
+        query_id: QueryId,
+    ) -> Result<QueryExportResult, AppError> {
+        if query_id.trim().is_empty() {
+            return Err(AppError::invalid_request("queryId must not be empty."));
+        }
+        if destination_path.trim().is_empty() {
+            return Err(AppError::invalid_request(
+                "Export destination path must not be empty.",
+            ));
+        }
+        if sql.trim().is_empty() {
+            return Err(AppError::invalid_request(
+                "SQL must contain a statement.",
+            ));
+        }
+
+        let destination = PathBuf::from(&destination_path);
+        let temp_path = temporary_export_path(&destination)?;
+        let temp_guard = TempExportGuard::new(temp_path);
+        let started = Instant::now();
+        let (session, cancel_requested, guard) =
+            self.begin_query_slot(&connection_id, &query_id)?;
+
+        let result = match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::export::export_query(
+                    &postgres.client,
+                    &postgres.cancel_token,
+                    &postgres.tls,
+                    sql,
+                    format,
+                    temp_guard.path(),
+                    cancel_requested,
+                )
+                .await
+            }
+            ActiveConnection::Sqlite(sqlite) => {
+                crate::db::sqlite::export::export_query(
+                    Arc::clone(&sqlite.connection),
+                    Arc::clone(&sqlite.interrupt_handle),
+                    sql,
+                    format,
+                    temp_guard.path().to_path_buf(),
+                    cancel_requested,
+                )
+                .await
+            }
+        };
+        let duration_ms = elapsed_ms(started);
+
+        match result {
+            Ok(outcome) => {
+                if !outcome.connection_healthy {
+                    session.healthy.store(false, Ordering::SeqCst);
+                }
+                if outcome.canceled {
+                    drop(guard);
+                    drop(temp_guard);
+                    if !outcome.connection_healthy {
+                        self.invalidate_session(&connection_id, &session);
+                    }
+                    return Ok(QueryExportResult {
+                        query_id,
+                        format,
+                        destination_path,
+                        rows_exported: outcome.rows_exported,
+                        bytes_written: 0,
+                        duration_ms,
+                        canceled: true,
+                    });
+                }
+                let publish_result = temp_guard.publish(&destination);
+                drop(guard);
+                if !outcome.connection_healthy {
+                    self.invalidate_session(&connection_id, &session);
+                }
+                publish_result?;
+                Ok(QueryExportResult {
+                    query_id,
+                    format,
+                    destination_path,
+                    rows_exported: outcome.rows_exported,
+                    bytes_written: outcome.bytes_written,
+                    duration_ms,
+                    canceled: false,
+                })
+            }
+            Err(error) => {
+                drop(guard);
+                drop(temp_guard);
+                Err(error)
+            }
+        }
     }
 
     /// Requests cancellation of an active query. Returns `true` if the query
@@ -906,6 +1074,13 @@ impl Drop for ConnectingGuard<'_> {
         if let Ok(mut connecting) = self.manager.connecting.lock() {
             connecting.remove(&self.connection_id);
         }
+    }
+}
+
+fn history_path_in(config_path: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(HISTORY_FILE_NAME),
+        _ => PathBuf::from(HISTORY_FILE_NAME),
     }
 }
 
@@ -2181,6 +2356,140 @@ mod tests {
             follow_up.last(),
             Some(QueryEvent::Finished { stats, .. }) if !stats.canceled && !stats.truncated
         ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_queries_are_recorded_in_local_history() {
+        let (temp, manager, id) = sqlite_query_manager().await;
+        assert!(
+            temp.path().join("history.db").exists(),
+            "history.db lives in the app config directory"
+        );
+
+        manager
+            .execute_query_collect(request(&id, "CREATE TABLE notes (id INTEGER, body TEXT)", None))
+            .await
+            .expect("create table");
+        manager
+            .execute_query_collect(request(&id, "INSERT INTO notes VALUES (1, 'hello')", None))
+            .await
+            .expect("insert");
+        manager
+            .execute_query_collect(request(&id, "SELECT * FROM notes", None))
+            .await
+            .expect("select");
+        let failed = manager
+            .execute_query_collect(request(&id, "SELECT * FROM missing_table", None))
+            .await
+            .expect("failed query is still delivered as events");
+        assert!(matches!(failed.last(), Some(QueryEvent::Failed { .. })));
+
+        let entries = manager
+            .history_list(None, None, None)
+            .expect("list history");
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].sql, "SELECT * FROM missing_table");
+        assert_eq!(entries[0].status, HistoryStatus::Failed);
+        assert!(entries[0]
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("missing_table")));
+        assert_eq!(entries[0].connection_id, id);
+        assert_eq!(
+            entries[0].connection_name,
+            "Local test database"
+        );
+        assert_eq!(entries[0].driver, DbDriver::Sqlite);
+
+        assert_eq!(entries[1].sql, "SELECT * FROM notes");
+        assert_eq!(entries[1].status, HistoryStatus::Success);
+        assert_eq!(entries[1].rows_returned, 1);
+        assert_eq!(entries[1].error_message, None);
+
+        let searched = manager
+            .history_list(Some("notes"), Some(&id), Some(10))
+            .expect("search history");
+        assert!(searched.iter().any(|item| item.sql == "SELECT * FROM notes"));
+
+        let removed_id = entries[0].id;
+        assert!(manager.history_delete(removed_id).expect("delete"));
+        assert_eq!(manager.history_list(None, None, None).expect("list").len(), 3);
+        assert_eq!(manager.history_clear(Some(&id)).expect("clear"), 3);
+        assert!(manager.history_list(None, None, None).expect("list").is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_export_streams_past_row_cap_and_cleans_up_cancel() {
+        let (temp, manager, id) = sqlite_query_manager().await;
+        let destination = temp.path().join("many.csv");
+        let result = manager
+            .export_query(
+                id.clone(),
+                "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 10050) SELECT x FROM cnt".to_owned(),
+                ExportFormat::Csv,
+                destination.to_string_lossy().into_owned(),
+                Uuid::new_v4().to_string(),
+            )
+            .await
+            .expect("export csv");
+        assert!(!result.canceled);
+        assert_eq!(result.rows_exported, 10_050);
+        assert!(result.rows_exported > u64::from(crate::models::query::DEFAULT_ROW_CAP));
+        assert_eq!(result.bytes_written, std::fs::metadata(&destination).expect("meta").len());
+        let csv = std::fs::read_to_string(&destination).expect("read csv");
+        assert_eq!(csv.lines().count(), 10_051);
+        assert!(csv.starts_with("x\n1\n2\n"));
+
+        // A failing export removes its partial temp file and never creates the destination.
+        let failed_destination = temp.path().join("broken.csv");
+        let error = manager
+            .export_query(
+                id.clone(),
+                "SELECT * FROM does_not_exist".to_owned(),
+                ExportFormat::Csv,
+                failed_destination.to_string_lossy().into_owned(),
+                Uuid::new_v4().to_string(),
+            )
+            .await
+            .expect_err("invalid SQL export must fail");
+        assert_eq!(error.code, ErrorCode::QueryFailed);
+        assert!(!failed_destination.exists());
+
+        // Cancellation via query_cancel removes the partial file and releases the slot.
+        let cancelled_destination = temp.path().join("cancelled.jsonl");
+        let cancelled_path = cancelled_destination.to_string_lossy().into_owned();
+        let query_id = Uuid::new_v4().to_string();
+        let export_manager = Arc::clone(&manager);
+        let export_id = id.clone();
+        let export_query_id = query_id.clone();
+        let task = tokio::spawn(async move {
+            export_manager
+                .export_query(
+                    export_id,
+                    "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000000000) SELECT x FROM cnt".to_owned(),
+                    ExportFormat::Jsonl,
+                    cancelled_path,
+                    export_query_id,
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let found = manager.cancel_query(&query_id).await.expect("cancel");
+        assert!(found, "export must be registered as an active query");
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("export cancel timeout")
+            .expect("export task join")
+            .expect("export cancel result");
+        assert!(outcome.canceled);
+        assert!(!cancelled_destination.exists());
+
+        // The connection slot is released and the connection remains usable.
+        let follow_up = manager
+            .execute_query_collect(request(&id, "SELECT 1", None))
+            .await
+            .expect("follow up");
+        assert!(matches!(follow_up.last(), Some(QueryEvent::Finished { .. })));
     }
 
     #[test]

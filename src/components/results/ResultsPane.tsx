@@ -95,6 +95,7 @@ export function ResultsPane() {
         explain: active.explain,
         resultView: active.resultView,
         runKind: active.runKind,
+        exportState: active.exportState,
       };
     }),
   );

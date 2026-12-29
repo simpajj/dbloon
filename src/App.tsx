@@ -1,6 +1,7 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { ConnectionDialogHost } from "./components/connections/ConnectionDialog";
 import { AppShell } from "./components/layout/AppShell";
+import { QuickSwitcher } from "./components/common/QuickSwitcher";
 import { useQueryExecution } from "./hooks/useQueryExecution";
 import { useConnectionsStore } from "./stores/connections";
 import { useQueriesStore } from "./stores/queries";
@@ -8,6 +9,7 @@ import { EXPLAIN_REQUEST_EVENT } from "./utils/explain";
 
 export function App() {
   const activeConnectionId = useConnectionsStore((state) => state.activeConnectionId);
+  const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const { cancel } = useQueryExecution();
 
   useEffect(() => {
@@ -30,6 +32,14 @@ export function App() {
         event.preventDefault();
         event.stopPropagation();
         window.dispatchEvent(new Event(EXPLAIN_REQUEST_EVENT));
+        return;
+      }
+
+      if (key === "k") {
+        if (useConnectionsStore.getState().dialog) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setQuickSwitcherOpen((open) => !open);
         return;
       }
 
@@ -78,6 +88,9 @@ export function App() {
     <>
       <AppShell />
       <ConnectionDialogHost />
+      {quickSwitcherOpen ? (
+        <QuickSwitcher onClose={() => setQuickSwitcherOpen(false)} />
+      ) : null}
     </>
   );
 }

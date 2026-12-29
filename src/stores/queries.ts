@@ -3,7 +3,9 @@ import type {
   AppError,
   CellValue,
   ConnectionId,
+  ExportFormat,
   QueryEvent,
+  QueryExportResult,
   QueryRequest,
 } from "../bindings";
 import type { QueryTab, ResultView } from "../types/ui";
@@ -42,6 +44,7 @@ function createTabData(connectionId: ConnectionId | null, sql = ""): QueryTab {
     resultView: "results",
     runKind: null,
     explainAnalyze: true,
+    exportState: null,
   };
 }
 
@@ -84,6 +87,16 @@ export type QueriesState = {
   discardEdits: (tabId: string) => void;
   setReviewOpen: (tabId: string, open: boolean) => void;
   applyCommittedEdits: (tabId: string) => void;
+
+  beginExport: (
+    tabId: string,
+    job: { queryId: string; format: ExportFormat; destinationPath: string },
+  ) => void;
+  setExportCanceling: (tabId: string, canceling: boolean) => void;
+  completeExport: (tabId: string, queryId: string, result: QueryExportResult) => void;
+  failExport: (tabId: string, queryId: string, error: AppError) => void;
+  reportExportError: (tabId: string, format: ExportFormat, error: AppError) => void;
+  dismissExport: (tabId: string) => void;
 };
 
 const initialTab = createTabData(null);
@@ -210,6 +223,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         reviewOpen: false,
         explain: null,
         resultView: "results",
+        exportState: null,
       })),
     }));
     return { queryId, request };
@@ -398,6 +412,95 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
           reviewOpen: false,
         };
       }),
+    }));
+  },
+
+  beginExport: (tabId, job) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => ({
+        ...tab,
+        exportState: {
+          ...job,
+          running: true,
+          canceling: false,
+          error: null,
+          result: null,
+        },
+      })),
+    }));
+  },
+
+  setExportCanceling: (tabId, canceling) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.exportState === null || tab.exportState.canceling === canceling
+          ? tab
+          : {
+              ...tab,
+              exportState: { ...tab.exportState, canceling },
+            },
+      ),
+    }));
+  },
+
+  completeExport: (tabId, queryId, result) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (!tab.exportState || tab.exportState.queryId !== queryId) return tab;
+        return {
+          ...tab,
+          exportState: {
+            ...tab.exportState,
+            running: false,
+            canceling: false,
+            error: null,
+            result,
+          },
+        };
+      }),
+    }));
+  },
+
+  failExport: (tabId, queryId, error) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (!tab.exportState || tab.exportState.queryId !== queryId) return tab;
+        return {
+          ...tab,
+          exportState: {
+            ...tab.exportState,
+            running: false,
+            canceling: false,
+            error,
+            result: null,
+          },
+        };
+      }),
+    }));
+  },
+
+  reportExportError: (tabId, format, error) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => ({
+        ...tab,
+        exportState: {
+          queryId: "",
+          format,
+          destinationPath: "",
+          running: false,
+          canceling: false,
+          error,
+          result: null,
+        },
+      })),
+    }));
+  },
+
+  dismissExport: (tabId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.exportState === null ? tab : { ...tab, exportState: null },
+      ),
     }));
   },
 }));

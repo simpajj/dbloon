@@ -297,7 +297,7 @@ export function SqlEditor({
           </label>
         ) : null}
         <span className="ml-1 hidden truncate text-[10px] text-faint lg:inline">
-          ⌘↵ run · ⌘⇧E explain · ⌘. cancel · ⌘T new tab · ⌘W close
+          ⌘↵ run · ⌘⇧E explain · ⌘. cancel · ⌘K switch · ⌘T new tab · ⌘W close
         </span>
         <span
           className="ml-auto flex min-w-0 items-center gap-1.5 text-[10px] text-muted"
