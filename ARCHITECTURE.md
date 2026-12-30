@@ -32,7 +32,7 @@ src-tauri/src/
 ├── models/                      # Shared IPC models (single source of truth; ts-rs exported)
 │   ├── mod.rs
 │   ├── connection.rs            # ConnectionConfig, DbDriver, SslMode, ConnectionInfo, ...
-│   ├── schema.rs                # SchemaNode, SchemaNodeKind, ColumnMeta, RelationInfo
+│   ├── schema.rs                # SchemaNode, SchemaNodeKind, ColumnMeta, RelationInfo, ForeignKeyMeta
 │   ├── value.rs                 # CellValue and constructors / decimal & base64 helpers
 │   ├── query.rs                 # QueryRequest, QueryBatch, QueryEvent, QueryStats, limits
 │   ├── update.rs                # BatchUpdateRequest/RowUpdate/UpdateAssignment/Result
@@ -43,7 +43,7 @@ src-tauri/src/
 ├── commands/                    # Thin Tauri command adapters only (no driver logic)
 │   ├── mod.rs
 │   ├── connection.rs            # list/save/delete/test/connect/disconnect
-│   ├── schema.rs                # schema_get_roots / children / columns / relation_info
+│   ├── schema.rs                # schema_get_roots / children / columns / relation_info / foreign_keys
 │   ├── update.rs                # execute_batch_update
 │   ├── query.rs                 # query_execute / query_cancel
 │   ├── history.rs               # history_list / history_delete / history_clear
@@ -118,7 +118,7 @@ src/
 │
 ├── stores/
 │   ├── connections.ts           # Live sessions, connection form state
-│   ├── schemaTree.ts            # Lazy per-(connectionId, databaseName) tree/column cache, sidebar DB selection, relation-info cache
+│   ├── schemaTree.ts            # Lazy per-(connectionId, databaseName) tree/column cache, sidebar DB selection, relation-info + foreign-key caches
 │   ├── tableExports.ts          # Full-table export job/toast lifecycle
 │   ├── workbooks.ts             # Connection-independent workbooks + saved queries
 │   ├── readOnlyGuard.ts         # Pending read-only confirmation prompt state (Run Anyway / Cancel)
@@ -126,7 +126,8 @@ src/
 │
 ├── hooks/
 │   ├── useQueryExecution.ts     # Starts a query/explain, consumes events, invokes cancel
-│   ├── useEditability.ts        # Single-table SELECT + PK editability resolution
+│   ├── useEditability.ts        # Single-table SELECT + PK editability and result-column mapping
+│   ├── useForeignKeys.ts        # Cached foreign-key metadata lookup for the result source table
 │   ├── useExport.ts             # Save-dialog + query_export lifecycle/cancel
 │   ├── useTableExport.ts        # Full-table export start/cancel over query_export
 │   ├── useSchemaTree.ts         # Lazy expansion via schema_get_children / schema_get_columns
@@ -139,7 +140,7 @@ src/
 │   ├── schema/                  # Schema tree + sidebar database switcher, ExportTableModal, TableExportToasts
 │   ├── editor/                  # SQL editor, selection/cursor statement extraction, Explain trigger, database switcher
 │   ├── workbooks/               # Workbooks sidebar panel + Save to Workbook modal
-│   ├── results/                 # Virtualized grid, inline editor, commit modal, inspector, explain tree, export toolbar
+│   ├── results/                 # Virtualized grid, inline editor, commit modal, inspector, FK peek drawer, explain tree, export toolbar
 │   └── common/                  # Buttons, dialogs, spinners, error banner, QuickSwitcher modal
 │
 ├── utils/
@@ -148,6 +149,7 @@ src/
 │   ├── copySql.ts               # Dialect-aware SQL literal/INSERT/UPDATE/WHERE/IN formatters
 │   ├── sql.ts                   # Quote identifiers, determine statement at cursor/selection
 │   ├── editability.ts           # Conservative single-table SELECT + PK mapping analysis
+│   ├── foreignKeys.ts           # FK column lookup, target labels, lossless lookup SELECT builder
 │   ├── edits.ts                 # Staged edit helpers, cell validation, SQL diff preview
 │   ├── explain.ts               # EXPLAIN SQL wrappers + PostgreSQL/SQLite plan parsers
 │   ├── exportTable.ts           # Quoted export SELECT builder/validation + filename helper
@@ -359,7 +361,20 @@ pub struct ColumnMeta {
     pub nullable: Option<bool>,  // None when unknown (e.g. ad-hoc result columns)
     pub primary_key: bool,       // false when not applicable/unknown
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ForeignKeyMeta {
+    pub column: String,
+    pub referenced_schema: Option<String>, // Some for PostgreSQL; None for SQLite
+    pub referenced_table: String,
+    pub referenced_column: String,
+    pub constraint_name: Option<String>,   // PostgreSQL constraint name; None for SQLite
+}
 ```
+
+Composite foreign keys are flattened into one `ForeignKeyMeta` per source/target column pair in key order. PostgreSQL pairs `conkey`/`confkey` with `unnest(... ) WITH ORDINALITY`; SQLite reads `PRAGMA foreign_key_list("table")` and resolves omitted target columns to the parent table's primary key.
 
 ```ts
 export type NodeId = string;
@@ -391,6 +406,14 @@ export type ColumnMeta = {
   typeOid: number | null;
   nullable: boolean | null;
   primaryKey: boolean;
+};
+
+export type ForeignKeyMeta = {
+  column: string;
+  referencedSchema: string | null;
+  referencedTable: string;
+  referencedColumn: string;
+  constraintName: string | null;
 };
 ```
 
@@ -914,6 +937,17 @@ pub async fn schema_get_relation_info(
     name: String,
 ) -> Result<RelationInfo, AppError>;
 
+// Foreign-key metadata lookup -------------------------------------------------
+
+#[tauri::command]
+pub async fn schema_get_foreign_keys(
+    state: State<'_, AppState>,
+    connection_id: ConnectionId,
+    database_name: Option<String>,
+    schema: Option<String>,
+    table: String,
+) -> Result<Vec<ForeignKeyMeta>, AppError>;
+
 // Query execution --------------------------------------------------------------
 
 #[tauri::command]
@@ -1063,6 +1097,7 @@ pub fn workbook_reorder_queries(
 | `schema_get_children` *(implemented)* | Lazily loads immediate children of a node. Node must belong to `connection_id`; wrong kind/unknown ID → `invalidRequest` (or `schemaFailed` if the catalog query fails). Returns `connectionBusy` only if the session has an in-flight user query; concurrent schema operations wait on the session's schema mutex. |
 | `schema_get_columns` *(implemented)* | Returns ordered `ColumnMeta` for a table/view/materialized-view node. Other node kinds → `invalidRequest`. Returns `connectionBusy` only if the session has an in-flight user query; concurrent schema operations wait on the session's schema mutex. |
 | `schema_get_relation_info` *(implemented)* | Resolves a catalog relation by `schema` (optional for PostgreSQL search-path visibility; ignored/`main` for SQLite) and `name` with bound catalog parameters. Returns canonical `RelationInfo` with ordered columns and `primaryKey` flags, or `schemaFailed` if the relation does not exist. Returns `connectionBusy` only if the session has an in-flight user query; concurrent schema operations wait on the session's schema mutex. |
+| `schema_get_foreign_keys` *(implemented)* | Returns column-to-column `ForeignKeyMeta` rows for `schema`/`table` (schema optional for PostgreSQL search-path visibility, ignored/`main` for SQLite). PostgreSQL joins `pg_constraint` (`contype = 'f'`) with `pg_attribute`/`pg_class`/`pg_namespace` using bound catalog parameters and pairs composite `conkey`/`confkey` arrays by ordinality. SQLite queries `PRAGMA foreign_key_list("quoted_table")` with safely doubled identifier quotes, expands composite FKs in `(id, seq)` order, and resolves omitted target columns from the parent primary key. Uses the same schema mutex/busy semantics as other schema commands. |
 | `query_execute` *(implemented)* | Targets `request.databaseName` if set (lazily opening/reusing that database session), otherwise the connection's configured database; validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), another user query is already in flight (`connectionBusy`; a query arriving behind a brief schema lookup waits up to 5s before `connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
 | `query_cancel` *(implemented)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
 | `execute_batch_update` *(implemented)* | Validates `BatchUpdateRequest`, waits briefly (up to 5s) for an in-flight schema operation, then claims the session's single execution slot (busy with a query/update → `connectionBusy`), rejects read-only connections (`session.info.readOnly`, covering SQLite's driver flag and PostgreSQL's guardrail), and executes one parameterized `UPDATE` per staged row inside one transaction (`BEGIN`/`COMMIT` on PostgreSQL; `rusqlite::Transaction` on SQLite). Each `UPDATE` must affect **exactly 1 row**; 0 or >1 rows, any SQL error, or a commit failure rolls the entire transaction back and returns `AppError` (`queryFailed`). Returns `BatchUpdateResult { rowsUpdated: <decimal string> }`. |
@@ -1120,9 +1155,27 @@ export const queryCancel = (queryId: QueryId) =>
 
 export const schemaGetRelationInfo = (
   connectionId: ConnectionId,
+  databaseName: string | null,
   schema: string | null,
   name: string,
-) => invoke<RelationInfo>("schema_get_relation_info", { connectionId, schema, name });
+) => invoke<RelationInfo>("schema_get_relation_info", {
+  connectionId,
+  databaseName,
+  schema,
+  name,
+});
+
+export const schemaGetForeignKeys = (
+  connectionId: ConnectionId,
+  databaseName: string | null,
+  schema: string | null,
+  table: string,
+) => invoke<ForeignKeyMeta[]>("schema_get_foreign_keys", {
+  connectionId,
+  databaseName,
+  schema,
+  table,
+});
 
 export const executeBatchUpdate = (request: BatchUpdateRequest) =>
   invoke<BatchUpdateResult>("execute_batch_update", { request });
@@ -1326,17 +1379,25 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 **Sidebar database switcher (`components/layout/Sidebar.tsx`, `components/schema/SchemaTree.tsx`).** For connected PostgreSQL connections the Schema pane renders a compact database selector above `Filter schema…`, populated from `list_databases(connectionId)` through `hooks/useDatabases.ts` (the hook also exposes the raw backend list so a persisted selection that disappears on the server can fall back to the configured database or the first available DB). SQLite always shows a disabled static `main` option. The sidebar status line shows the currently inspected database (`PostgreSQL <version> · <selected_db>` / `SQLite <version> · main`), and the existing Refresh button refreshes both the database list and the selected database's schema tree (or the list retry action does the same). The selection is tracked in `stores/schemaTree.ts::selectedDatabaseByConnection` (defaulting to the connection's configured database, or `main` for SQLite) and persisted best-effort to webview `localStorage` under `dbloon.selectedDatabaseByConnection.v1`.
 
-**Per-`(connectionId, databaseName)` frontend cache (`stores/schemaTree.ts`).** Cached schema trees, expanded node state, per-relation column metadata, per-node column errors, and search filters live in `trees[schemaTreeKey(connectionId, databaseName)]` where the key is `connectionId + "\0" + databaseName`. Schema requests and epochs are queued per cache key, matching the backend's per-session single-schema-operation rule, and `relationInfoCache` keys include the database name (`(connectionId, databaseName, schema, relation)`). Switching the sidebar database selects that tree immediately: unloaded databases request `schema_get_roots(connectionId, database)` for that pair; cached databases render instantly without refetching. Each database keeps its own search filter, so switching clears an inapplicable filter (new trees start empty) or re-applies the cached tree's own filter cleanly. `refresh(connectionId, database)` resets and reloads only that database's tree and invalidates only its relation-info cache; `clearConnection(connectionId)` removes all cached trees and relation metadata for the connection while retaining the persisted database selection for reconnect.
+**Per-`(connectionId, databaseName)` frontend cache (`stores/schemaTree.ts`).** Cached schema trees, expanded node state, per-relation column metadata, per-node column errors, and search filters live in `trees[schemaTreeKey(connectionId, databaseName)]` where the key is `connectionId + "\0" + databaseName`. Schema requests and epochs are queued per cache key, matching the backend's per-session single-schema-operation rule, and `relationInfoCache` keys include the database name (`(connectionId, databaseName, schema, relation)`). Switching the sidebar database selects that tree immediately: unloaded databases request `schema_get_roots(connectionId, database)` for that pair; cached databases render instantly without refetching. Each database keeps its own search filter, so switching clears an inapplicable filter (new trees start empty) or re-applies the cached tree's own filter cleanly. `refresh(connectionId, database)` resets and reloads only that database's tree and invalidates only its relation-info and foreign-key caches for that database; `clearConnection(connectionId)` removes all cached trees, relation metadata, and foreign-key metadata for the connection while retaining the persisted database selection for reconnect. `foreignKeyCache` uses the same `(connectionId, databaseName, schema, table)` key and schema operation queue as `relationInfoCache`.
 
 **Cross-feature targeting.** The sidebar-selected database (`utils/databaseSelection.ts::selectedSidebarDatabase`) is the target for sidebar relation actions: double-click/quick-preview runs `SELECT * FROM … LIMIT 100` in a new tab with that `databaseName`, and `Export Table Data…` passes it through the modal to `schema_get_relation_info` / `query_export`. `Cmd+T` (and the New Query buttons) default new tabs to the sidebar-selected database. The Quick Switcher flattens all loaded database trees for the active connection, prefixes relation labels with the database when multiple databases are loaded, and opens a relation in its own database. SQL editor autocomplete looks up the cached tree for the active tab's `(connectionId, databaseName)` (resolved to the configured default / `main` when unset) and lazily loads that pair's roots when needed, so metadata from one tab database never leaks into another. On the Rust side, `disconnect`/`delete_connection`/`shutdown` close every lazy `(connection_id, database)` session for the connection and clear each session's schema node registry (`NodeRegistry::clear`) before dropping the session.
 
-### 6.14 Environment / production badges and read-only guardrails
+### 6.14 Foreign-key jump and inline peek
+
+**Metadata (`schema_get_foreign_keys`, `stores/schemaTree.ts`).** Foreign keys for the query's resolved source table are fetched lazily through `schema_get_foreign_keys(connectionId, databaseName, schema, table)` and cached per `(connectionId, databaseName, schema, table)` alongside relation/PK metadata in `foreignKeyCache`. The cache shares the per-database schema operation queue and is invalidated by per-database refresh or connection clear. `hooks/useForeignKeys.ts` loads metadata only after `useTabEditability` resolves the relation and result-column mapping (`utils/editability.ts::mapResultColumnsToTable`), so aliases/selected subsets map back to canonical source column names even for read-only connections, views, or tables without a primary key. `utils/foreignKeys.ts::findForeignKeyForColumn` matches Postgres identifiers exactly and SQLite identifiers case-insensitively; composite FK metadata is flattened per column pair.
+
+**Query generation (`utils/foreignKeys.ts`).** For a non-`NULL` cell whose mapped source column is a foreign key, `buildForeignKeyLookupSql` builds a single-row lookup with double-quoted schema/table/column identifiers and `utils/copySql.ts::formatSqlLiteral` for the value: `SELECT * FROM "ref_schema"."ref_table" WHERE "ref_column" = <lossless literal> LIMIT 1;`. Literal encoding keeps `i64` decimal strings (including `i64::MAX`/`i64::MIN`) out of `Number()`, escapes single quotes in strings/JSON by doubling, and uses dialect booleans/bytea/blob literals; `NULL` cells have no lookup.
+
+**Grid and peek UI (`components/results/ResultsGrid.tsx`, `ForeignKeyPeek.tsx`).** Cells with a non-`NULL` FK value show a subtle hover/selected arrow affordance in the grid; `Cmd+Click` or clicking the arrow opens the compact right-side inline peek drawer, and the cell right-click menu adds **Peek Referenced Row** and **Go to Referenced Row in New Tab** (dismissing the peek if needed). The peek drawer runs the generated lookup via `query_execute` with a fresh client-side `queryId` and `rowCap: 1`, shows loading/error/empty states, and renders the returned row as lossless key/value rows. It also fetches FK metadata for the referenced table (from the same cache) and supports nested peeking: FK-valued cells inside the drawer expose the same arrow/`Cmd+Click` navigation with a back button for the peek stack. **Open in New Tab** or the context-menu jump creates a new query tab bound to the same `(connectionId, databaseName)`, populated with the generated lookup SQL, and runs it immediately through `runQueryExecute`. Closing or navigating the drawer cancels any still-running peek query.
+
+### 6.15 Environment / production badges and read-only guardrails
 
 **Connection metadata and UI.** The connection dialog exposes an **Environment** selector (`None`, `Local`, `Staging`, `Production`) and a **Read-only guardrail** toggle. For PostgreSQL the toggle persists `readOnly`; for SQLite it maps to the existing driver-level `readOnly` flag (and forces `createIfMissing = false`). The sidebar connection switcher is a custom listbox that renders a subtle colored dot and pill next to tagged connections (production red/rose, staging amber, local emerald) plus a lock icon for read-only connections. Colors are derived from `environment` in `utils/environment.ts`; no color value is persisted.
 
 **Visual production indicators.** Query tabs bound to a `production` or `staging` connection show a compact `PROD` / `STAGING` pill. The active tab gets a subtle tinted top border using the environment color in place of the default accent line. The editor toolbar shows the same environment pill, adds a compact lock `READ-ONLY` badge when the guardrail is active, and applies a subtle tinted top border for production/staging tabs.
 
-**Editability and execution guardrails.** `useTabEditability` loads the target connection's `readOnly` flag (config or live session) and short-circuits before metadata lookup, returning `{ editable: false, reason: "Connection is marked read-only" }`; `editability.ts::resolveEditability` / `resolveTableEditability` accept the same `connectionReadOnly` flag. Before `runQueryExecute` (and `runQueryExplain` when PostgreSQL `ANALYZE` would execute the statement) sends SQL to a read-only connection, it checks `utils/sql.ts::isReadOnlySql`. Clearly read-only statements (`SELECT`, `SHOW`, `VALUES`, `TABLE`, read-only `WITH`, non-analyze `EXPLAIN`) run normally. Any non-read-only statement (including `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `TRUNCATE`, `CREATE`, `MERGE`, mutating CTEs, `PRAGMA` writes, and `EXPLAIN ANALYZE` over writes) triggers `stores/readOnlyGuard.ts::requestConfirmation`, which renders the app-wide `ReadOnlyConfirmationModalHost` showing the SQL and `Cancel` / `Run Anyway` actions. Cancel leaves the tab and connection untouched; Run Anyway proceeds through the normal single-statement execution path. `ReadOnlyConfirmationModalHost` is mounted in `App.tsx`, so sidebar/Quick Switcher/workbook execution paths are covered too. The backend keeps `SQLITE_OPEN_READ_ONLY` enforcement intact; the PostgreSQL session-level `default_transaction_read_only` setting rejects writes that bypass the UI (or are confirmed with Run Anyway).
+**Editability and execution guardrails.** `useTabEditability` loads the target connection's `readOnly` flag (config or live session) and returns `{ editable: false, reason: "Connection is marked read-only" }` while still resolving relation metadata so read-only result sets can use foreign-key navigation; `editability.ts::resolveEditability` / `resolveTableEditability` accept the same `connectionReadOnly` flag. Before `runQueryExecute` (and `runQueryExplain` when PostgreSQL `ANALYZE` would execute the statement) sends SQL to a read-only connection, it checks `utils/sql.ts::isReadOnlySql`. Clearly read-only statements (`SELECT`, `SHOW`, `VALUES`, `TABLE`, read-only `WITH`, non-analyze `EXPLAIN`) run normally. Any non-read-only statement (including `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `TRUNCATE`, `CREATE`, `MERGE`, mutating CTEs, `PRAGMA` writes, and `EXPLAIN ANALYZE` over writes) triggers `stores/readOnlyGuard.ts::requestConfirmation`, which renders the app-wide `ReadOnlyConfirmationModalHost` showing the SQL and `Cancel` / `Run Anyway` actions. Cancel leaves the tab and connection untouched; Run Anyway proceeds through the normal single-statement execution path. `ReadOnlyConfirmationModalHost` is mounted in `App.tsx`, so sidebar/Quick Switcher/workbook execution paths are covered too. The backend keeps `SQLITE_OPEN_READ_ONLY` enforcement intact; the PostgreSQL session-level `default_transaction_read_only` setting rejects writes that bypass the UI (or are confirmed with Run Anyway).
 
 ## 7. Data-safety invariants to test
 
@@ -1361,6 +1422,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 - Quick-switcher and export UI tests: loaded relation flattening with quoted qualified names, token matching, relation SELECT/paste snippets, export hook success/dialog-cancel/failure/cancel flows, and export status lifecycle in the queries store.
 - Full-table export tests: export SELECT builder quoting of schema/table/columns (including embedded quotes), column subsets, optional WHERE/ORDER BY/LIMIT appending and keyword stripping, semicolon/invalid-limit rejection, blank-limit all-rows behavior, and table-export hook success/failure/cancel tracking.
 - Copy-As SQL tests: lossless literal encoding (`i64::MAX`/`i64::MIN` exact decimals, raw `json`, `''` escaping, PostgreSQL vs SQLite `bool`/`bytes`), schema-qualified/placeholder table names, single-row and multi-row `INSERT`, primary-key and fallback `UPDATE`, exact-row `WHERE` with `IS NULL` and `OR`, and deduplicated `IN (...)` with `NULL` handling.
+- Foreign-key tests: SQLite integration tests verify `PRAGMA foreign_key_list` target table/columns (composite pairs, implicit target PK, quoted identifiers, case-insensitive table lookup); frontend tests cover FK column lookup/mapping, per-scope cache isolation/invalidation, and literal-safe lookup SQL generation including `i64::MAX`, escaped strings/identifiers, dialect booleans, and `NULL`.
 - macOS polish tests: menu action id ↔ serialization round-trips, menu event payload parsing, keyboard-to-action mapping, per-action duplicate suppression, window geometry clamping/recentering for disconnected monitors and corrupt-state rejection, and `ConnectionManager::shutdown` cancelling an active query and closing all sessions idempotently.
 
 ## 8. Out of scope
@@ -1373,7 +1435,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 ## 9. Current implementation
 
-- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite, streaming `QueryEvent` batches, per-connection cancellation, schema introspection, safe batch updates, local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
-- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing and schema autocomplete, a virtualized results grid with lossless cell formatting, connection management with environment badges and read-only guardrails, Keychain-backed credential prompts, lazy per-database schema browsing, inline cell editing with review and atomic commit, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, persistent tabs, workbooks, and a native macOS menu bar.
+- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite, streaming `QueryEvent` batches, per-connection cancellation, schema introspection, foreign-key metadata introspection, safe batch updates, local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
+- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing and schema autocomplete, a virtualized results grid with lossless cell formatting, connection management with environment badges and read-only guardrails, Keychain-backed credential prompts, lazy per-database schema browsing, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, persistent tabs, workbooks, and a native macOS menu bar.
 - **Desktop integration:** macOS menu actions and shortcuts, persisted window geometry, graceful shutdown that cancels active work, and `.app`/`.dmg` packaging documented in `PACKAGING.md`.
 - **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, schema introspection, batch updates, history, export, workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, editability and staged edits, Copy-as SQL, EXPLAIN parsing, quick switcher, export flows, tabs, and workbooks.

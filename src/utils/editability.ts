@@ -576,6 +576,96 @@ export function analyzeSelectForEditing(sql: string): SelectAnalysis {
   };
 }
 
+export type TableColumnMapping = {
+  sourceColumns: string[];
+  tableColumnsByIndex: ColumnMeta[];
+};
+
+export type TableColumnMappingResult =
+  | ({ ok: true } & TableColumnMapping)
+  | { ok: false; reason: string };
+
+/**
+ * Maps a simple SELECT's result columns by position to catalog columns in the
+ * target relation. Used for inline editing and foreign-key navigation (even
+ * when the relation is not editable, e.g. a view or a table without a PK).
+ */
+export function mapResultColumnsToTable(
+  select: SimpleSelect,
+  resultColumns: ColumnMeta[],
+  relation: RelationInfo,
+  driver: DbDriver,
+): TableColumnMappingResult {
+  const findColumn = (name: string): ColumnMeta | null => {
+    const exact = relation.columns.find((column) => column.name === name);
+    if (exact) return exact;
+    if (driver === "sqlite") {
+      const lower = name.toLowerCase();
+      return (
+        relation.columns.find((column) => column.name.toLowerCase() === lower) ?? null
+      );
+    }
+    return null;
+  };
+
+  const expectedQualifier = select.alias ?? select.table;
+  const qualifierMatches = (qualifier: string | null): boolean => {
+    if (qualifier === null) return true;
+    if (driver === "sqlite") {
+      return qualifier.toLowerCase() === expectedQualifier.toLowerCase();
+    }
+    return qualifier === expectedQualifier;
+  };
+
+  const sourceColumns: string[] = [];
+  const tableColumnsByIndex: ColumnMeta[] = [];
+  for (const item of select.items) {
+    if (!qualifierMatches(item.qualifier)) {
+      return {
+        ok: false,
+        reason: `Table qualifier '${item.qualifier}' does not match '${expectedQualifier}'.`,
+      };
+    }
+    if (item.kind === "star") {
+      for (const column of relation.columns) {
+        sourceColumns.push(column.name);
+        tableColumnsByIndex.push(column);
+      }
+      continue;
+    }
+    const column = findColumn(item.name);
+    if (!column) {
+      return {
+        ok: false,
+        reason: `Column '${item.name}' was not found on table '${relation.name}'.`,
+      };
+    }
+    sourceColumns.push(column.name);
+    tableColumnsByIndex.push(column);
+  }
+
+  if (sourceColumns.length !== resultColumns.length) {
+    return {
+      ok: false,
+      reason:
+        "Result columns could not be mapped to table columns; avoid expressions or column expansion mismatches.",
+    };
+  }
+
+  const seen = new Set<string>();
+  for (const column of sourceColumns) {
+    if (seen.has(column)) {
+      return {
+        ok: false,
+        reason: `Result set contains duplicate source column '${column}'; each table column may appear at most once for inline editing.`,
+      };
+    }
+    seen.add(column);
+  }
+
+  return { ok: true, sourceColumns, tableColumnsByIndex };
+}
+
 /**
  * Verifies the parsed SELECT against catalog metadata: the relation must be a
  * base table with a full primary key present in the result column mapping.
@@ -608,67 +698,12 @@ export function resolveTableEditability(
     );
   }
 
-  const findColumn = (name: string): ColumnMeta | null => {
-    const exact = relation.columns.find((column) => column.name === name);
-    if (exact) return exact;
-    if (driver === "sqlite") {
-      const lower = name.toLowerCase();
-      return (
-        relation.columns.find((column) => column.name.toLowerCase() === lower) ?? null
-      );
-    }
-    return null;
-  };
-
-  const expectedQualifier = select.alias ?? select.table;
-  const qualifierMatches = (qualifier: string | null): boolean => {
-    if (qualifier === null) return true;
-    if (driver === "sqlite") {
-      return qualifier.toLowerCase() === expectedQualifier.toLowerCase();
-    }
-    return qualifier === expectedQualifier;
-  };
-
-  const sourceColumns: string[] = [];
-  const tableColumnsByIndex: ColumnMeta[] = [];
-  for (const item of select.items) {
-    if (!qualifierMatches(item.qualifier)) {
-      return notEditable(
-        `Table qualifier '${item.qualifier}' does not match '${expectedQualifier}'.`,
-      );
-    }
-    if (item.kind === "star") {
-      for (const column of relation.columns) {
-        sourceColumns.push(column.name);
-        tableColumnsByIndex.push(column);
-      }
-      continue;
-    }
-    const column = findColumn(item.name);
-    if (!column) {
-      return notEditable(
-        `Column '${item.name}' was not found on table '${relation.name}'.`,
-      );
-    }
-    sourceColumns.push(column.name);
-    tableColumnsByIndex.push(column);
+  const mapping = mapResultColumnsToTable(select, resultColumns, relation, driver);
+  if (!mapping.ok) {
+    return notEditable(mapping.reason);
   }
-
-  if (sourceColumns.length !== resultColumns.length) {
-    return notEditable(
-      "Result columns could not be mapped to table columns; avoid expressions or column expansion mismatches.",
-    );
-  }
-
-  const seen = new Set<string>();
-  for (const column of sourceColumns) {
-    if (seen.has(column)) {
-      return notEditable(
-        `Result set contains duplicate source column '${column}'; each table column may appear at most once for inline editing.`,
-      );
-    }
-    seen.add(column);
-  }
+  const { sourceColumns, tableColumnsByIndex } = mapping;
+  const seen = new Set(sourceColumns);
 
   const missingPk = pkColumns.filter((column) => !seen.has(column));
   if (missingPk.length > 0) {

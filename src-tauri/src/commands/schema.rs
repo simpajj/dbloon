@@ -5,7 +5,9 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::error::AppError;
-use crate::models::{ColumnMeta, ConnectionId, NodeId, RelationInfo, SchemaNode};
+use crate::models::{
+    ColumnMeta, ConnectionId, ForeignKeyMeta, NodeId, RelationInfo, SchemaNode,
+};
 use crate::state::ConnectionManager;
 
 type ManagerState<'a> = State<'a, Arc<ConnectionManager>>;
@@ -63,5 +65,20 @@ pub async fn schema_get_relation_info(
     let manager = Arc::clone(&state);
     manager
         .schema_get_relation_info_in(&connection_id, database_name.as_deref(), schema, name)
+        .await
+}
+
+/// Returns column-to-column foreign-key mappings for a table or view.
+#[tauri::command]
+pub async fn schema_get_foreign_keys(
+    state: ManagerState<'_>,
+    connection_id: ConnectionId,
+    database_name: Option<String>,
+    schema: Option<String>,
+    table: String,
+) -> Result<Vec<ForeignKeyMeta>, AppError> {
+    let manager = Arc::clone(&state);
+    manager
+        .schema_get_foreign_keys_in(&connection_id, database_name.as_deref(), schema, table)
         .await
 }

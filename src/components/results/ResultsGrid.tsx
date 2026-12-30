@@ -8,10 +8,18 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import type { CellValue, ColumnMeta, DbDriver, QueryBatch } from "../../bindings";
+import type {
+  CellValue,
+  ColumnMeta,
+  DbDriver,
+  ForeignKeyMeta,
+  QueryBatch,
+} from "../../bindings";
 import { EXPORT_FORMAT_LABELS } from "../../api/export";
 import type { EditabilityState } from "../../hooks/useEditability";
 import { useExport } from "../../hooks/useExport";
+import { useTableForeignKeys } from "../../hooks/useForeignKeys";
+import { runQueryExecute } from "../../hooks/useQueryExecution";
 import { useQueriesStore } from "../../stores/queries";
 import type { QueryTab } from "../../types/ui";
 import { EXPORT_REQUEST_EVENT } from "../../utils/appActions";
@@ -35,9 +43,15 @@ import {
   editKey,
   type CellEditorKind,
 } from "../../utils/edits";
+import {
+  buildForeignKeyLookupSql,
+  formatForeignKeyTarget,
+  resolveResultForeignKeys,
+} from "../../utils/foreignKeys";
 import { Icon } from "../common/Icons";
 import { Spinner } from "../common/Spinner";
 import { CellInspector } from "./CellInspector";
+import { ForeignKeyPeek, type ForeignKeyPeekTarget } from "./ForeignKeyPeek";
 import { InlineCellEditor } from "./InlineCellEditor";
 
 const ROW_HEIGHT = 24;
@@ -253,6 +267,7 @@ export function ResultsGrid({
     | "batches"
     | "edits"
     | "connectionId"
+    | "databaseName"
     | "lastExecutedSql"
     | "exportState"
     | "running"
@@ -292,7 +307,13 @@ export function ResultsGrid({
   const [editing, setEditing] = useState<InlineEditingState | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [copyMenuOpen, setCopyMenuOpen] = useState(false);
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    displayRow: number | null;
+    col: number | null;
+  } | null>(null);
+  const [peekStack, setPeekStack] = useState<ForeignKeyPeekTarget[]>([]);
 
   const columnsKey = useMemo(
     () => columns.map((column) => `${column.name}:${column.typeName}`).join("\u0001"),
@@ -309,6 +330,7 @@ export function ResultsGrid({
     setExportMenuOpen(false);
     setCopyMenuOpen(false);
     setContextMenu(null);
+    setPeekStack([]);
   }, [tab.queryId]);
 
   useEffect(() => {
@@ -386,6 +408,7 @@ export function ResultsGrid({
     setEditing(null);
     setContextMenu(null);
     setCopyMenuOpen(false);
+    setPeekStack([]);
   }, [columnsKey, columns]);
 
   useEffect(() => {
@@ -444,6 +467,30 @@ export function ResultsGrid({
   const canCopy = bounds !== null && rowCount > 0 && selectedCount > 0;
   const canCopyIn = canCopy && bounds !== null && bounds.c1 === bounds.c2;
   const editCount = Object.keys(tab.edits).length;
+
+  const foreignKeyLookup = useTableForeignKeys({
+    connectionId: tab.connectionId,
+    databaseName: tab.databaseName,
+    schema: editability.relation?.schema ?? null,
+    table: editability.relation?.name ?? null,
+    running: tab.running,
+  });
+
+  const columnForeignKeys = useMemo(
+    () =>
+      resolveResultForeignKeys(
+        foreignKeyLookup.foreignKeys,
+        editability.sourceColumns,
+        columns.length,
+        driver,
+      ),
+    [
+      foreignKeyLookup.foreignKeys,
+      editability.sourceColumns,
+      columns.length,
+      driver,
+    ],
+  );
 
   const pkColumnIndices = useMemo(() => {
     const indices = new Set<number>();
@@ -514,10 +561,72 @@ export function ResultsGrid({
     return () => document.removeEventListener("copy", onCopy);
   });
 
+  const foreignKeyTargetForCell = (
+    displayRow: number,
+    col: number,
+  ): { foreignKey: ForeignKeyMeta; cell: CellValue } | null => {
+    const foreignKey = columnForeignKeys[col] ?? null;
+    if (!foreignKey) return null;
+    const originalRow = sortedIndices[displayRow];
+    const column = columns[col];
+    if (originalRow === undefined || !column) return null;
+    const cell = cellFor(originalRow, col);
+    if (cell.type === "null") return null;
+    return { foreignKey, cell };
+  };
+
+  const openPeekForTarget = (foreignKey: ForeignKeyMeta, cell: CellValue) => {
+    if (!tab.connectionId || cell.type === "null") return;
+    setInspector(null);
+    setEditing(null);
+    setPeekStack([
+      {
+        driver,
+        connectionId: tab.connectionId,
+        databaseName: tab.databaseName,
+        foreignKey,
+        value: cell,
+      },
+    ]);
+  };
+
+  const openReferencedRowInNewTab = (
+    target: ForeignKeyPeekTarget,
+    sql: string,
+  ) => {
+    setPeekStack([]);
+    const queries = useQueriesStore.getState();
+    const newTabId = queries.createTab(target.connectionId, sql, {
+      databaseName: target.databaseName,
+    });
+    void runQueryExecute(newTabId, sql);
+  };
+
+  const jumpToReferencedRow = (foreignKey: ForeignKeyMeta, cell: CellValue) => {
+    if (!tab.connectionId || cell.type === "null") return;
+    try {
+      const sql = buildForeignKeyLookupSql(driver, foreignKey, cell);
+      if (!sql) return;
+      openReferencedRowInNewTab(
+        {
+          driver,
+          connectionId: tab.connectionId,
+          databaseName: tab.databaseName,
+          foreignKey,
+          value: cell,
+        },
+        sql,
+      );
+    } catch {
+      // Non-finite floats cannot be encoded as SQL literals; leave the cell untouched.
+    }
+  };
+
   const openInspector = (displayRow: number, col: number) => {
     const originalRow = sortedIndices[displayRow];
     const column = columns[col];
     if (originalRow === undefined || !column) return;
+    setPeekStack([]);
     setInspector({
       cell: cellFor(originalRow, col),
       column,
@@ -544,6 +653,7 @@ export function ResultsGrid({
       focus: { row: displayRow, col },
     });
     setInspector(null);
+    setPeekStack([]);
     setEditing({ rowIndex: originalRow, colIndex: col, cell: effective, kind });
   };
 
@@ -683,12 +793,14 @@ export function ResultsGrid({
     }
   };
 
-  const openContextMenu = (x: number, y: number) => {
+  const openContextMenu = (x: number, y: number, cell?: CellPoint) => {
     const menuWidth = 232;
-    const menuHeight = 250;
+    const menuHeight = cell ? 320 : 250;
     setContextMenu({
       x: Math.max(4, Math.min(x, window.innerWidth - menuWidth - 4)),
       y: Math.max(4, Math.min(y, window.innerHeight - menuHeight - 4)),
+      displayRow: cell?.row ?? null,
+      col: cell?.col ?? null,
     });
   };
 
@@ -712,7 +824,7 @@ export function ResultsGrid({
       setSelection({ anchor: point, focus: point });
       setInspector(null);
     }
-    openContextMenu(event.clientX, event.clientY);
+    openContextMenu(event.clientX, event.clientY, { row: displayRow, col });
   };
 
   const toggleSort = (col: number) => {
@@ -771,6 +883,16 @@ export function ResultsGrid({
     col: number,
   ) => {
     if (event.button !== 0) return;
+    if (event.metaKey && !event.shiftKey && !event.altKey) {
+      const target = foreignKeyTargetForCell(displayRow, col);
+      if (target) {
+        event.preventDefault();
+        if (editing) setEditing(null);
+        parentRef.current?.focus({ preventScroll: true });
+        openPeekForTarget(target.foreignKey, target.cell);
+        return;
+      }
+    }
     event.preventDefault();
     if (editing) setEditing(null);
     parentRef.current?.focus({ preventScroll: true });
@@ -887,6 +1009,10 @@ export function ResultsGrid({
   const activeSortLabel = sort && columns[sort.col]
     ? `${columns[sort.col].name} ${sort.dir === "asc" ? "↑" : "↓"}`
     : null;
+  const contextForeignKeyTarget =
+    contextMenu && contextMenu.displayRow !== null && contextMenu.col !== null
+      ? foreignKeyTargetForCell(contextMenu.displayRow, contextMenu.col)
+      : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -1138,7 +1264,7 @@ export function ResultsGrid({
           onContextMenu={(event) => {
             if (!canCopy) return;
             event.preventDefault();
-            openContextMenu(event.clientX, event.clientY);
+            openContextMenu(event.clientX, event.clientY, selection?.focus);
           }}
           role="grid"
           aria-label="Query results"
@@ -1299,6 +1425,9 @@ export function ResultsGrid({
                       const tableColumn =
                         editability.target?.tableColumnsByIndex[colIndex] ?? null;
                       const editorKind = cellEditorKind(cell, tableColumn);
+                      const columnForeignKey = columnForeignKeys[colIndex] ?? null;
+                      const canPeekReferencedRow =
+                        columnForeignKey !== null && !isNull;
                       const fullDisplayText = isNull
                         ? "NULL"
                         : isEmptyText
@@ -1319,12 +1448,17 @@ export function ResultsGrid({
                         ? undefined
                         : [
                             valueTitle,
+                            canPeekReferencedRow && columnForeignKey
+                              ? `⌘-click to peek referenced row in ${formatForeignKeyTarget(columnForeignKey)}`
+                              : null,
                             editability.editable
                               ? editorKind === "bytes"
                                 ? "Binary values are read-only in this version"
                                 : "Double-click or press Enter to edit"
                               : `Read-only: ${editability.reason}`,
-                          ].join(" · ");
+                          ]
+                            .filter((part): part is string => part !== null)
+                            .join(" · ");
                       const cellClassName = [
                         "group/cell relative flex h-full shrink-0 cursor-default items-center border-r border-border/50 px-2 font-mono text-[11px]",
                         numeric ? "justify-end" : "",
@@ -1429,6 +1563,25 @@ export function ResultsGrid({
                                   <Icon name="refresh" size={9} />
                                 </button>
                               ) : null}
+                              {canPeekReferencedRow && columnForeignKey ? (
+                                <button
+                                  type="button"
+                                  className={`ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-accent/80 hover:bg-[var(--active)] hover:text-accent ${
+                                    selected
+                                      ? "opacity-100"
+                                      : "opacity-0 group-hover/cell:opacity-100"
+                                  }`}
+                                  title={`Peek referenced row in ${formatForeignKeyTarget(columnForeignKey)}`}
+                                  aria-label={`Peek referenced row for ${column.name}`}
+                                  onPointerDown={(event) => event.stopPropagation()}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    openPeekForTarget(columnForeignKey, cell);
+                                  }}
+                                >
+                                  <Icon name="arrowUpRight" size={9} />
+                                </button>
+                              ) : null}
                               {canInspect && (isLarge || selected) ? (
                                 <button
                                   type="button"
@@ -1467,17 +1620,64 @@ export function ResultsGrid({
             onClose={() => setInspector(null)}
           />
         ) : null}
+
+        {peekStack.length > 0 ? (
+          <ForeignKeyPeek
+            stack={peekStack}
+            onPeek={(target) => setPeekStack((previous) => [...previous, target])}
+            onBack={() => setPeekStack((previous) => previous.slice(0, -1))}
+            onClose={() => setPeekStack([])}
+            onOpenInNewTab={(target, sql) =>
+              openReferencedRowInNewTab(target, sql)
+            }
+          />
+        ) : null}
       </div>
 
       {contextMenu ? (
         <div
           ref={contextMenuRef}
           role="menu"
-          aria-label="Copy results"
+          aria-label="Result actions"
           className="fixed z-[70] w-[232px] rounded-[6px] border border-border-strong bg-panel p-1 shadow-[var(--shadow)]"
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onContextMenu={(event) => event.preventDefault()}
         >
+          {contextForeignKeyTarget ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+                onClick={() => {
+                  setContextMenu(null);
+                  openPeekForTarget(
+                    contextForeignKeyTarget.foreignKey,
+                    contextForeignKeyTarget.cell,
+                  );
+                }}
+              >
+                <Icon name="arrowUpRight" size={10} className="text-accent" />
+                <span>Peek Referenced Row</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+                onClick={() => {
+                  setContextMenu(null);
+                  jumpToReferencedRow(
+                    contextForeignKeyTarget.foreignKey,
+                    contextForeignKeyTarget.cell,
+                  );
+                }}
+              >
+                <Icon name="arrowUpRight" size={10} className="text-muted" />
+                <span>Go to Referenced Row in New Tab</span>
+              </button>
+              <div role="separator" className="my-1 h-px bg-border" />
+            </>
+          ) : null}
           <CopyMenuItems
             canCopy={canCopy}
             canCopyIn={canCopyIn}

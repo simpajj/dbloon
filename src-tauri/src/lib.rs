@@ -79,6 +79,7 @@ pub fn run() {
             commands::schema::schema_get_children,
             commands::schema::schema_get_columns,
             commands::schema::schema_get_relation_info,
+            commands::schema::schema_get_foreign_keys,
             commands::update::execute_batch_update,
             commands::workspace::workspace_load_tabs,
             commands::workspace::workspace_save_tabs,

@@ -1,6 +1,7 @@
 import type {
   ColumnMeta,
   ConnectionId,
+  ForeignKeyMeta,
   NodeId,
   RelationInfo,
   SchemaNode,
@@ -49,5 +50,19 @@ export function schemaGetRelationInfo(
     databaseName,
     schema,
     name,
+  });
+}
+
+export function schemaGetForeignKeys(
+  connectionId: ConnectionId,
+  schema: string | null,
+  table: string,
+  databaseName: string | null = null,
+): Promise<ForeignKeyMeta[]> {
+  return invokeCommand<ForeignKeyMeta[]>("schema_get_foreign_keys", {
+    connectionId,
+    databaseName,
+    schema,
+    table,
   });
 }

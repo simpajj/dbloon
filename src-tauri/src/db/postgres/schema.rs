@@ -7,7 +7,7 @@ use crate::db::schema::{
     SchemaFolderKind,
 };
 use crate::error::{AppError, ErrorCode};
-use crate::models::{ColumnMeta, RelationInfo, SchemaNodeKind};
+use crate::models::{ColumnMeta, ForeignKeyMeta, RelationInfo, SchemaNodeKind};
 
 /// Lists connectable, non-template databases on this PostgreSQL cluster.
 pub async fn list_databases(client: &Client) -> Result<Vec<String>, AppError> {
@@ -168,6 +168,116 @@ pub async fn get_relation_info(
         kind,
         columns,
     })
+}
+
+/// Returns column-to-column foreign-key mappings for a table or view.
+///
+/// Composite constraints are expanded with `unnest(conkey, confkey)` so each
+/// source column is paired with its matching referenced column by ordinality.
+pub async fn get_foreign_keys(
+    client: &Client,
+    schema: Option<&str>,
+    table: &str,
+) -> Result<Vec<ForeignKeyMeta>, AppError> {
+    let relation_oid = resolve_relation_oid(client, schema, table).await?;
+    let rows = client
+        .query(
+            "SELECT src_att.attname,
+                    ref_ns.nspname,
+                    ref_rel.relname,
+                    ref_att.attname,
+                    con.conname
+             FROM pg_catalog.pg_constraint con
+             CROSS JOIN LATERAL unnest(con.conkey, con.confkey)
+                 WITH ORDINALITY AS key_pair(src_attnum, ref_attnum, ordinality)
+             JOIN pg_catalog.pg_attribute src_att
+               ON src_att.attrelid = con.conrelid
+              AND src_att.attnum = key_pair.src_attnum
+             JOIN pg_catalog.pg_attribute ref_att
+               ON ref_att.attrelid = con.confrelid
+              AND ref_att.attnum = key_pair.ref_attnum
+             JOIN pg_catalog.pg_class ref_rel ON ref_rel.oid = con.confrelid
+             JOIN pg_catalog.pg_namespace ref_ns ON ref_ns.oid = ref_rel.relnamespace
+             WHERE con.conrelid = $1
+               AND con.contype = 'f'
+               AND src_att.attnum > 0
+               AND NOT src_att.attisdropped
+               AND ref_att.attnum > 0
+               AND NOT ref_att.attisdropped
+             ORDER BY con.conname, key_pair.ordinality",
+            &[&relation_oid],
+        )
+        .await
+        .map_err(map_schema_error)?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let column: String = row.get(0);
+            let referenced_schema: String = row.get(1);
+            let referenced_table: String = row.get(2);
+            let referenced_column: String = row.get(3);
+            let constraint_name: String = row.get(4);
+            ForeignKeyMeta {
+                column,
+                referenced_schema: Some(referenced_schema),
+                referenced_table,
+                referenced_column,
+                constraint_name: Some(constraint_name),
+            }
+        })
+        .collect())
+}
+
+async fn resolve_relation_oid(
+    client: &Client,
+    schema: Option<&str>,
+    table: &str,
+) -> Result<u32, AppError> {
+    let row = if let Some(schema) = schema {
+        client
+            .query_opt(
+                "SELECT c.oid
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = $1
+                   AND c.relname = $2
+                   AND c.relkind IN ('r', 'p', 'v', 'm')
+                 LIMIT 1",
+                &[&schema, &table],
+            )
+            .await
+            .map_err(map_schema_error)?
+    } else {
+        client
+            .query_opt(
+                "SELECT c.oid
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.relname = $1
+                   AND c.relkind IN ('r', 'p', 'v', 'm')
+                   AND pg_catalog.pg_table_is_visible(c.oid)
+                 ORDER BY n.nspname
+                 LIMIT 1",
+                &[&table],
+            )
+            .await
+            .map_err(map_schema_error)?
+    };
+
+    match row {
+        Some(row) => Ok(row.get(0)),
+        None => {
+            let display = match schema {
+                Some(schema) => format!("{schema}.{table}"),
+                None => table.to_owned(),
+            };
+            Err(AppError::new(
+                ErrorCode::SchemaFailed,
+                format!("Relation '{display}' was not found."),
+            ))
+        }
+    }
 }
 
 fn relation_folders(relation: &RelationKey, include_constraints: bool) -> Vec<SchemaChild> {

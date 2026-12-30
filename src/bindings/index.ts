@@ -14,6 +14,7 @@ export type { ConnectionTestResult } from "./ConnectionTestResult";
 export type { DbDriver } from "./DbDriver";
 export type { ErrorCode } from "./ErrorCode";
 export type { ExportFormat } from "./ExportFormat";
+export type { ForeignKeyMeta } from "./ForeignKeyMeta";
 export type { HistoryStatus } from "./HistoryStatus";
 export type { QueryBatch } from "./QueryBatch";
 export type { QueryExportResult } from "./QueryExportResult";

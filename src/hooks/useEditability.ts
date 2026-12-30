@@ -6,6 +6,7 @@ import { getRelationInfo } from "../stores/schemaTree";
 import {
   READ_ONLY_CONNECTION_REASON,
   analyzeSelectForEditing,
+  mapResultColumnsToTable,
   resolveTableEditability,
   type EditabilityTarget,
 } from "../utils/editability";
@@ -22,6 +23,10 @@ export type EditabilityState = {
   reason: string;
   target: EditabilityTarget | null;
   table: EditabilityTable | null;
+  /** Resolved catalog relation for the query's source table, if any. */
+  relation: RelationInfo | null;
+  /** Result column index -> source column names, when mapping succeeded. */
+  sourceColumns: string[] | null;
 };
 
 type LookupState = { key: string; info?: RelationInfo; error?: string } | null;
@@ -53,13 +58,13 @@ export function useTabEditability(params: {
   const analysis = useMemo(() => (sql ? analyzeSelectForEditing(sql) : null), [sql]);
   const tableKey =
     analysis?.ok && connectionId
-      ? `${connectionId}\u0000${analysis.select.schema ?? ""}\u0000${analysis.select.table}`
+      ? `${connectionId}\u0000${databaseName ?? ""}\u0000${analysis.select.schema ?? ""}\u0000${analysis.select.table}`
       : null;
   const [lookup, setLookup] = useState<LookupState>(null);
 
   useEffect(() => {
-    if (!analysis?.ok || !connectionId || running || connectionReadOnly) return;
-    const key = `${connectionId}\u0000${analysis.select.schema ?? ""}\u0000${analysis.select.table}`;
+    if (!analysis?.ok || !connectionId || running) return;
+    const key = `${connectionId}\u0000${databaseName ?? ""}\u0000${analysis.select.schema ?? ""}\u0000${analysis.select.table}`;
     let cancelled = false;
     getRelationInfo(
       connectionId,
@@ -78,9 +83,15 @@ export function useTabEditability(params: {
     return () => {
       cancelled = true;
     };
-  }, [analysis, connectionId, databaseName, running, connectionReadOnly]);
+  }, [analysis, connectionId, databaseName, running]);
 
   const activeLookup = lookup && lookup.key === tableKey ? lookup : null;
+  const relation = activeLookup?.info ?? null;
+  const mapping =
+    relation && analysis?.ok && columns.length > 0
+      ? mapResultColumnsToTable(analysis.select, columns, relation, driver)
+      : null;
+  const sourceColumns = mapping?.ok ? mapping.sourceColumns : null;
   const provisionalTable: EditabilityTable | null =
     analysis?.ok
       ? {
@@ -106,6 +117,8 @@ export function useTabEditability(params: {
       reason: READ_ONLY_CONNECTION_REASON,
       target: null,
       table: resolvedTable,
+      relation,
+      sourceColumns,
     };
   }
   if (!sql) {
@@ -115,6 +128,8 @@ export function useTabEditability(params: {
       reason: "No SELECT query has been executed.",
       target: null,
       table: null,
+      relation: null,
+      sourceColumns: null,
     };
   }
   if (!analysis) {
@@ -124,6 +139,8 @@ export function useTabEditability(params: {
       reason: "No SELECT query has been executed.",
       target: null,
       table: null,
+      relation: null,
+      sourceColumns: null,
     };
   }
   if (!analysis.ok) {
@@ -133,6 +150,8 @@ export function useTabEditability(params: {
       reason: analysis.reason,
       target: null,
       table: null,
+      relation: null,
+      sourceColumns: null,
     };
   }
   if (running) {
@@ -142,6 +161,8 @@ export function useTabEditability(params: {
       reason: "Waiting for the query to finish before checking editability…",
       target: null,
       table: resolvedTable,
+      relation,
+      sourceColumns,
     };
   }
   if (!connectionId) {
@@ -151,6 +172,8 @@ export function useTabEditability(params: {
       reason: "No connection is selected for this tab.",
       target: null,
       table: resolvedTable,
+      relation,
+      sourceColumns,
     };
   }
 
@@ -161,6 +184,8 @@ export function useTabEditability(params: {
       reason: "Verifying table primary key metadata…",
       target: null,
       table: resolvedTable,
+      relation,
+      sourceColumns,
     };
   }
   if (activeLookup.error) {
@@ -170,6 +195,8 @@ export function useTabEditability(params: {
       reason: `Could not verify table primary key: ${activeLookup.error}`,
       target: null,
       table: resolvedTable,
+      relation,
+      sourceColumns,
     };
   }
   if (!activeLookup.info) {
@@ -179,6 +206,8 @@ export function useTabEditability(params: {
       reason: "Verifying table primary key metadata…",
       target: null,
       table: resolvedTable,
+      relation,
+      sourceColumns,
     };
   }
 
@@ -196,6 +225,8 @@ export function useTabEditability(params: {
       reason: result.reason,
       target: null,
       table: resolvedTable,
+      relation,
+      sourceColumns,
     };
   }
   return {
@@ -204,5 +235,7 @@ export function useTabEditability(params: {
     reason: `Editable base table '${activeLookup.info.name}' · primary key: ${result.target.pkColumns.join(", ")}`,
     target: result.target,
     table: resolvedTable,
+    relation,
+    sourceColumns,
   };
 }

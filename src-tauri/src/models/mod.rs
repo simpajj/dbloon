@@ -18,7 +18,9 @@ pub use connection::{
 };
 pub use export::{ExportFormat, QueryExportResult};
 pub use history::{HistoryStatus, QueryHistoryEntry};
-pub use schema::{ColumnMeta, NodeId, RelationInfo, SchemaNode, SchemaNodeKind};
+pub use schema::{
+    ColumnMeta, ForeignKeyMeta, NodeId, RelationInfo, SchemaNode, SchemaNodeKind,
+};
 pub use update::{BatchUpdateRequest, BatchUpdateResult, RowUpdate, UpdateAssignment};
 pub use value::CellValue;
 pub use workspace::{Workbook, WorkbookQuery, WorkspaceTab};

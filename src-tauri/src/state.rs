@@ -24,9 +24,9 @@ use crate::history::{HistoryStore, NewHistoryEntry, HISTORY_FILE_NAME};
 use crate::models::query::{QueryEvent, QueryId, QueryRequest, QueryStats};
 use crate::models::{
     BatchUpdateRequest, BatchUpdateResult, ColumnMeta, ConnectionConfig, ConnectionId,
-    ConnectionInfo, ConnectionTestResult, DbDriver, ExportFormat, HistoryStatus,
-    QueryExportResult, QueryHistoryEntry, RelationInfo, SchemaNode, Workbook, WorkbookQuery,
-    WorkspaceTab,
+    ConnectionInfo, ConnectionTestResult, DbDriver, ExportFormat, ForeignKeyMeta,
+    HistoryStatus, QueryExportResult, QueryHistoryEntry, RelationInfo, SchemaNode, Workbook,
+    WorkbookQuery, WorkspaceTab,
 };
 use crate::workspace::{WorkspaceStore, WORKSPACE_FILE_NAME};
 
@@ -904,6 +904,52 @@ impl ConnectionManager {
                     Arc::clone(&sqlite.connection),
                     schema,
                     name,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Returns column-to-column foreign-key metadata for a table or view.
+    pub async fn schema_get_foreign_keys(
+        &self,
+        connection_id: &str,
+        schema: Option<String>,
+        table: String,
+    ) -> Result<Vec<ForeignKeyMeta>, AppError> {
+        self.schema_get_foreign_keys_in(connection_id, None, schema, table)
+            .await
+    }
+
+    /// Returns foreign-key metadata for a table/view in a specific database.
+    pub async fn schema_get_foreign_keys_in(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+        schema: Option<String>,
+        table: String,
+    ) -> Result<Vec<ForeignKeyMeta>, AppError> {
+        if table.trim().is_empty() {
+            return Err(AppError::invalid_request(
+                "Table name must not be empty.",
+            ));
+        }
+        let session = self.session_for(connection_id, database_name).await?;
+        let _guard = acquire_schema_op(&session).await?;
+        match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::schema::get_foreign_keys(
+                    &postgres.client,
+                    schema.as_deref(),
+                    &table,
+                )
+                .await
+            }
+            ActiveConnection::Sqlite(sqlite) => {
+                crate::db::sqlite::schema::get_foreign_keys(
+                    Arc::clone(&sqlite.connection),
+                    schema,
+                    table,
                 )
                 .await
             }
@@ -2836,6 +2882,63 @@ mod tests {
         assert_eq!(missing.code, ErrorCode::SchemaFailed);
         let bad_schema = manager
             .schema_get_relation_info(&id, Some("other".to_owned()), "items".to_owned())
+            .await
+            .expect_err("attached schema unsupported");
+        assert_eq!(bad_schema.code, ErrorCode::SchemaFailed);
+        let _ = manager.disconnect(&id);
+    }
+
+    #[tokio::test]
+    async fn sqlite_foreign_keys_report_referenced_tables_and_columns() {
+        let (_temp, manager, id) = sqlite_query_manager().await;
+        for sql in [
+            "CREATE TABLE parents (tenant_id INTEGER NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (tenant_id, id))",
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, parent_id INTEGER, tenant_id INTEGER, FOREIGN KEY (parent_id, tenant_id) REFERENCES parents(id, tenant_id))",
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id))",
+        ] {
+            let events = manager
+                .execute_query_collect(request(&id, sql, None))
+                .await
+                .expect("ddl");
+            assert!(matches!(
+                events.last(),
+                Some(QueryEvent::Finished { .. })
+            ));
+        }
+
+        let keys = manager
+            .schema_get_foreign_keys(&id, None, "ORDERS".to_owned())
+            .await
+            .expect("foreign keys");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].column, "parent_id");
+        assert_eq!(keys[0].referenced_schema, None);
+        assert_eq!(keys[0].referenced_table, "parents");
+        assert_eq!(keys[0].referenced_column, "id");
+        assert_eq!(keys[1].column, "tenant_id");
+        assert_eq!(keys[1].referenced_table, "parents");
+        assert_eq!(keys[1].referenced_column, "tenant_id");
+
+        let from_main = manager
+            .schema_get_foreign_keys_in(
+                &id,
+                Some("main"),
+                Some("main".to_owned()),
+                "notes".to_owned(),
+            )
+            .await
+            .expect("foreign keys with database and schema");
+        assert_eq!(from_main.len(), 1);
+        assert_eq!(from_main[0].referenced_table, "orders");
+        assert_eq!(from_main[0].referenced_column, "id");
+
+        let missing = manager
+            .schema_get_foreign_keys(&id, None, "missing".to_owned())
+            .await
+            .expect_err("missing relation");
+        assert_eq!(missing.code, ErrorCode::SchemaFailed);
+        let bad_schema = manager
+            .schema_get_foreign_keys(&id, Some("other".to_owned()), "orders".to_owned())
             .await
             .expect_err("attached schema unsupported");
         assert_eq!(bad_schema.code, ErrorCode::SchemaFailed);

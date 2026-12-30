@@ -3,6 +3,7 @@ import type {
   AppError,
   ColumnMeta,
   ConnectionId,
+  ForeignKeyMeta,
   NodeId,
   RelationInfo,
   SchemaNode,
@@ -417,10 +418,12 @@ export async function waitForSchemaOperations(
   }
 }
 
-// Relation lookup cache used by inline-edit safety checks and table exports.
-// Entries are keyed by `(connectionId, databaseName, schema, relation)` and
-// share the per-database schema operation queue.
+// Relation and foreign-key lookup caches used by inline-edit safety checks,
+// FK navigation, and table exports. Entries are keyed by
+// `(connectionId, databaseName, schema, relation)` and share the per-database
+// schema operation queue.
 const relationInfoCache = new Map<string, RelationInfo>();
+const foreignKeyCache = new Map<string, ForeignKeyMeta[]>();
 
 function relationCacheKey(
   connectionId: ConnectionId,
@@ -431,25 +434,34 @@ function relationCacheKey(
   return `${schemaTreeKey(connectionId, databaseName)}\u0000${schema ?? ""}\u0000${name}`;
 }
 
-export function invalidateRelationInfoCache(
+function invalidateCacheByScope<T>(
+  cache: Map<string, T>,
   connectionId?: ConnectionId,
   databaseName?: string | null,
 ): void {
   if (connectionId === undefined) {
-    relationInfoCache.clear();
+    cache.clear();
     return;
   }
   if (databaseName === undefined) {
     const prefix = `${connectionId}\u0000`;
-    for (const key of relationInfoCache.keys()) {
-      if (key.startsWith(prefix)) relationInfoCache.delete(key);
+    for (const key of cache.keys()) {
+      if (key.startsWith(prefix)) cache.delete(key);
     }
     return;
   }
   const prefix = `${schemaTreeKey(connectionId, databaseName)}\u0000`;
-  for (const key of relationInfoCache.keys()) {
-    if (key.startsWith(prefix)) relationInfoCache.delete(key);
+  for (const key of cache.keys()) {
+    if (key.startsWith(prefix)) cache.delete(key);
   }
+}
+
+export function invalidateRelationInfoCache(
+  connectionId?: ConnectionId,
+  databaseName?: string | null,
+): void {
+  invalidateCacheByScope(relationInfoCache, connectionId, databaseName);
+  invalidateCacheByScope(foreignKeyCache, connectionId, databaseName);
 }
 
 export async function getRelationInfo(
@@ -474,6 +486,30 @@ export async function getRelationInfo(
   );
   relationInfoCache.set(key, info);
   return info;
+}
+
+export async function getForeignKeys(
+  connectionId: ConnectionId,
+  schema: string | null,
+  table: string,
+  databaseName: string | null = null,
+): Promise<ForeignKeyMeta[]> {
+  const normalizedDatabase = normalizeDatabaseName(databaseName);
+  const key = relationCacheKey(connectionId, schema, table, normalizedDatabase);
+  const cached = foreignKeyCache.get(key);
+  if (cached) return cached;
+  const foreignKeys = await enqueueSchemaOperation(
+    schemaTreeKey(connectionId, normalizedDatabase),
+    () =>
+      api.schemaGetForeignKeys(
+        connectionId,
+        schema,
+        table,
+        normalizedDatabase,
+      ),
+  );
+  foreignKeyCache.set(key, foreignKeys);
+  return foreignKeys;
 }
 
 export const useSchemaTreeStore = create<SchemaTreeState>((set, get) => ({

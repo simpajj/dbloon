@@ -1,11 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ColumnMeta, RelationInfo, SchemaNode } from "../bindings";
+import type {
+  ColumnMeta,
+  ForeignKeyMeta,
+  RelationInfo,
+  SchemaNode,
+} from "../bindings";
 
 const mocks = vi.hoisted(() => ({
   schemaGetRoots: vi.fn(),
   schemaGetChildren: vi.fn(),
   schemaGetColumns: vi.fn(),
   schemaGetRelationInfo: vi.fn(),
+  schemaGetForeignKeys: vi.fn(),
 }));
 
 vi.mock("../api/schema", () => ({
@@ -13,11 +19,13 @@ vi.mock("../api/schema", () => ({
   schemaGetChildren: mocks.schemaGetChildren,
   schemaGetColumns: mocks.schemaGetColumns,
   schemaGetRelationInfo: mocks.schemaGetRelationInfo,
+  schemaGetForeignKeys: mocks.schemaGetForeignKeys,
 }));
 
 import {
   SELECTED_DATABASE_STORAGE_KEY,
   getConnectionSchemaTrees,
+  getForeignKeys,
   getRelationInfo,
   getSchemaTree,
   invalidateRelationInfoCache,
@@ -60,12 +68,23 @@ function relationInfo(name: string, columnName: string): RelationInfo {
   };
 }
 
+function foreignKey(columnName: string, referencedTable: string): ForeignKeyMeta {
+  return {
+    column: columnName,
+    referencedSchema: "public",
+    referencedTable,
+    referencedColumn: "id",
+    constraintName: `${columnName}_fkey`,
+  };
+}
+
 describe("per-(connectionId, database) schema tree store", () => {
   beforeEach(() => {
     mocks.schemaGetRoots.mockReset();
     mocks.schemaGetChildren.mockReset();
     mocks.schemaGetColumns.mockReset();
     mocks.schemaGetRelationInfo.mockReset();
+    mocks.schemaGetForeignKeys.mockReset();
     useSchemaTreeStore.setState({ trees: {}, selectedDatabaseByConnection: {} });
     invalidateRelationInfoCache();
   });
@@ -217,6 +236,56 @@ describe("per-(connectionId, database) schema tree store", () => {
     expect(mocks.schemaGetRelationInfo).toHaveBeenCalledTimes(3);
     await getRelationInfo("conn-iso", "public", "invoices", "analytics");
     expect(mocks.schemaGetRelationInfo).toHaveBeenCalledTimes(3);
+  });
+
+  it("caches foreign keys per connection, database, schema, and table", async () => {
+    mocks.schemaGetForeignKeys.mockImplementation(
+      async (
+        _connectionId: string,
+        _schema: string | null,
+        table: string,
+        databaseName: string | null,
+      ) => [foreignKey(`user_${table}`, `${databaseName}_users`)],
+    );
+
+    const billing = await getForeignKeys(
+      "conn-fk",
+      "public",
+      "invoices",
+      "billing",
+    );
+    expect(billing[0].referencedTable).toBe("billing_users");
+    expect(mocks.schemaGetForeignKeys).toHaveBeenCalledTimes(1);
+
+    // Cached per (connection, database, schema, table).
+    await getForeignKeys("conn-fk", "public", "invoices", "billing");
+    expect(mocks.schemaGetForeignKeys).toHaveBeenCalledTimes(1);
+
+    const analytics = await getForeignKeys(
+      "conn-fk",
+      "public",
+      "invoices",
+      "analytics",
+    );
+    expect(analytics[0].referencedTable).toBe("analytics_users");
+    expect(mocks.schemaGetForeignKeys).toHaveBeenCalledTimes(2);
+
+    const otherSchema = await getForeignKeys(
+      "conn-fk",
+      "audit",
+      "invoices",
+      "billing",
+    );
+    expect(otherSchema[0].referencedTable).toBe("billing_users");
+    expect(mocks.schemaGetForeignKeys).toHaveBeenCalledTimes(3);
+
+    // Refreshing one database invalidates FK metadata for that database only.
+    mocks.schemaGetRoots.mockResolvedValue([]);
+    await useSchemaTreeStore.getState().refresh("conn-fk", "billing");
+    await getForeignKeys("conn-fk", "public", "invoices", "billing");
+    expect(mocks.schemaGetForeignKeys).toHaveBeenCalledTimes(4);
+    await getForeignKeys("conn-fk", "public", "invoices", "analytics");
+    expect(mocks.schemaGetForeignKeys).toHaveBeenCalledTimes(4);
   });
 
   it("waits for queued schema lookups and relation-info calls on the same database", async () => {

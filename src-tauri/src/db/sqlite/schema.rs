@@ -12,7 +12,7 @@ use crate::db::schema::{
     SchemaChild,
 };
 use crate::error::{AppError, ErrorCode};
-use crate::models::{ColumnMeta, RelationInfo};
+use crate::models::{ColumnMeta, ForeignKeyMeta, RelationInfo};
 
 pub async fn get_roots(connection: Arc<Mutex<Connection>>) -> Result<Vec<SchemaChild>, AppError> {
     run_blocking(connection, |_connection| {
@@ -352,6 +352,117 @@ pub fn fetch_foreign_keys(
     Ok(keys)
 }
 
+/// Returns column-to-column foreign-key mappings for a SQLite table using
+/// `PRAGMA foreign_key_list` with a safely quoted identifier.
+pub async fn get_foreign_keys(
+    connection: Arc<Mutex<Connection>>,
+    schema: Option<String>,
+    table: String,
+) -> Result<Vec<ForeignKeyMeta>, AppError> {
+    run_blocking(connection, move |connection| {
+        foreign_keys_inner(connection, schema.as_deref(), &table)
+    })
+    .await
+}
+
+fn foreign_keys_inner(
+    connection: &Connection,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<Vec<ForeignKeyMeta>, AppError> {
+    if let Some(schema) = schema {
+        if !schema.eq_ignore_ascii_case("main") {
+            return Err(AppError::new(
+                ErrorCode::SchemaFailed,
+                format!("SQLite relation '{schema}.{name}' is not in the main database."),
+            ));
+        }
+    }
+    let relation = resolve_relation(connection, name)?;
+    let mut infos = fetch_foreign_keys(connection, &relation)?;
+    infos.sort_by_key(|info| (info.id, info.seq));
+
+    let mut foreign_keys = Vec::with_capacity(infos.len());
+    for info in infos {
+        let referenced_column = match info.to {
+            Some(column) if !column.is_empty() => column,
+            _ => default_referenced_column(connection, &info.table, info.seq)?,
+        };
+        foreign_keys.push(ForeignKeyMeta {
+            column: info.from,
+            referenced_schema: None,
+            referenced_table: info.table,
+            referenced_column,
+            constraint_name: None,
+        });
+    }
+    Ok(foreign_keys)
+}
+
+fn resolve_relation(connection: &Connection, name: &str) -> Result<RelationKey, AppError> {
+    let found = connection
+        .query_row(
+            "SELECT name, type
+             FROM sqlite_master
+             WHERE type IN ('table', 'view')
+               AND name = ?1 COLLATE NOCASE
+               AND name NOT LIKE 'sqlite_%'
+             LIMIT 1",
+            params![name],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(map_sqlite_schema_error)?;
+    let Some((actual_name, object_type)) = found else {
+        return Err(AppError::new(
+            ErrorCode::SchemaFailed,
+            format!("Relation '{name}' was not found."),
+        ));
+    };
+    let kind = if object_type == "table" {
+        RelationKind::Table
+    } else {
+        RelationKind::View
+    };
+    Ok(RelationKey {
+        schema: None,
+        name: actual_name,
+        kind,
+    })
+}
+
+/// SQLite omits `to` in `PRAGMA foreign_key_list` when the constraint
+/// references the parent table without naming columns; in that case the
+/// target is the parent's primary key at the same key position (or `rowid`).
+fn default_referenced_column(
+    connection: &Connection,
+    referenced_table: &str,
+    seq: i64,
+) -> Result<String, AppError> {
+    let sql = format!(
+        "PRAGMA table_info({})",
+        quote_identifier(referenced_table)
+    );
+    let mut statement = connection.prepare(&sql).map_err(map_sqlite_schema_error)?;
+    let mut pk_columns = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(5)?, row.get::<_, String>(1)?))
+        })
+        .map_err(map_sqlite_schema_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_schema_error)?;
+    pk_columns.retain(|(pk, _)| *pk > 0);
+    pk_columns.sort_by_key(|(pk, _)| *pk);
+    if pk_columns.is_empty() {
+        return Ok("rowid".to_owned());
+    }
+    let index = usize::try_from(seq).unwrap_or(0);
+    Ok(pk_columns
+        .get(index)
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| pk_columns[0].1.clone()))
+}
+
 fn ensure_relation(connection: &Connection, relation: &RelationKey) -> Result<(), AppError> {
     let expected_type = match relation.kind {
         RelationKind::Table => "table",
@@ -443,5 +554,62 @@ mod tests {
         assert_eq!(keys[0].from, "parent_id");
         assert_eq!(keys[0].to.as_deref(), Some("id"));
         assert_eq!(keys[0].on_delete, "CASCADE");
+    }
+
+    #[test]
+    fn foreign_key_meta_handles_composite_implicit_and_quoted_targets() {
+        let connection = Connection::open_in_memory().expect("open in-memory sqlite");
+        connection
+            .execute_batch(
+                r#"PRAGMA foreign_keys = ON;
+                 CREATE TABLE single_parents (id INTEGER PRIMARY KEY);
+                 CREATE TABLE parents (
+                     tenant_id INTEGER NOT NULL,
+                     id INTEGER NOT NULL,
+                     PRIMARY KEY (tenant_id, id)
+                 );
+                 CREATE TABLE "weird""parents" ("weird""id" INTEGER PRIMARY KEY);
+                 CREATE TABLE children (
+                     id INTEGER PRIMARY KEY,
+                     parent_id INTEGER,
+                     parent_tenant INTEGER,
+                     implicit_parent INTEGER REFERENCES single_parents,
+                     weird_parent INTEGER REFERENCES "weird""parents"("weird""id"),
+                     FOREIGN KEY (parent_id, parent_tenant) REFERENCES parents(id, tenant_id)
+                 );"#,
+            )
+            .expect("create tables");
+
+        let keys = foreign_keys_inner(&connection, Some("main"), "CHILDREN")
+            .expect("foreign key metadata");
+        assert_eq!(keys.len(), 4);
+
+        let by_column = |column: &str| {
+            keys.iter()
+                .find(|key| key.column == column)
+                .unwrap_or_else(|| panic!("missing foreign key for {column}"))
+        };
+
+        let implicit = by_column("implicit_parent");
+        assert_eq!(implicit.referenced_table, "single_parents");
+        assert_eq!(implicit.referenced_column, "id");
+        assert_eq!(implicit.referenced_schema, None);
+        assert_eq!(implicit.constraint_name, None);
+
+        let composite_id = by_column("parent_id");
+        assert_eq!(composite_id.referenced_table, "parents");
+        assert_eq!(composite_id.referenced_column, "id");
+
+        let composite_tenant = by_column("parent_tenant");
+        assert_eq!(composite_tenant.referenced_table, "parents");
+        assert_eq!(composite_tenant.referenced_column, "tenant_id");
+
+        let weird = by_column("weird_parent");
+        assert_eq!(weird.referenced_table, "weird\"parents");
+        assert_eq!(weird.referenced_column, "weird\"id");
+
+        let other_schema = foreign_keys_inner(&connection, Some("other"), "children")
+            .expect_err("non-main schema");
+        assert_eq!(other_schema.code, ErrorCode::SchemaFailed);
     }
 }

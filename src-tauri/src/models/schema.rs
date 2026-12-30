@@ -56,3 +56,19 @@ pub struct RelationInfo {
     pub kind: SchemaNodeKind,
     pub columns: Vec<ColumnMeta>,
 }
+
+/// One column-to-column mapping of a foreign-key constraint.
+///
+/// Composite foreign keys produce one entry per source/target column pair in
+/// key order. `referenced_schema` is `None` for SQLite; `constraint_name` is
+/// `None` when the database does not expose a constraint name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ForeignKeyMeta {
+    pub column: String,
+    pub referenced_schema: Option<String>,
+    pub referenced_table: String,
+    pub referenced_column: String,
+    pub constraint_name: Option<String>,
+}
