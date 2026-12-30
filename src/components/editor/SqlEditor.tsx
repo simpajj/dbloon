@@ -2,9 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { basicSetup } from "codemirror";
 import { Compartment, EditorSelection, EditorState, Prec } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
-import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { syntaxHighlighting } from "@codemirror/language";
 import { PostgreSQL, SQLite, sql, type SQLNamespace } from "@codemirror/lang-sql";
-import { tags } from "@lezer/highlight";
 import type { DbDriver } from "../../bindings";
 import { Icon } from "../common/Icons";
 import { Spinner } from "../common/Spinner";
@@ -32,58 +31,7 @@ import { formatSql } from "../../utils/formatSql";
 import { isConnectionReadOnly } from "../../utils/readOnlyGuard";
 import { extractStatement } from "../../utils/sql";
 import { tabConnectionBadge } from "../../utils/tabs";
-
-const highlightStyle = HighlightStyle.define([
-  { tag: tags.keyword, color: "var(--syntax-keyword)" },
-  { tag: [tags.string, tags.special(tags.string)], color: "var(--syntax-string)" },
-  { tag: [tags.number, tags.bool, tags.null], color: "var(--syntax-number)" },
-  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "var(--syntax-comment)", fontStyle: "italic" },
-  { tag: tags.operator, color: "var(--syntax-operator)" },
-  { tag: [tags.typeName, tags.className], color: "var(--syntax-type)" },
-  { tag: [tags.propertyName, tags.attributeName], color: "var(--syntax-property)" },
-  { tag: tags.variableName, color: "var(--syntax-variable)" },
-  { tag: tags.invalid, color: "var(--danger)" },
-]);
-
-function editorTheme() {
-  return EditorView.theme({
-    "&": {
-      backgroundColor: "var(--bg)",
-      color: "var(--fg)",
-      height: "100%",
-    },
-    ".cm-scroller": {
-      fontFamily: "var(--font-mono)",
-      fontSize: "12px",
-      lineHeight: "1.55",
-    },
-    ".cm-content": {
-      caretColor: "var(--fg)",
-      padding: "6px 0",
-    },
-    ".cm-gutters": {
-      backgroundColor: "var(--panel)",
-      color: "var(--faint)",
-      borderRight: "1px solid var(--border)",
-    },
-    ".cm-activeLine": {
-      backgroundColor: "var(--hover)",
-    },
-    ".cm-activeLineGutter": {
-      backgroundColor: "var(--hover)",
-    },
-    ".cm-cursor, .cm-dropCursor": {
-      borderLeftColor: "var(--fg)",
-    },
-    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
-      backgroundColor: "var(--selection)",
-    },
-    ".cm-matchingBracket": {
-      backgroundColor: "var(--selection)",
-      outline: "1px solid var(--selection-border)",
-    },
-  });
-}
+import { sqlEditorTheme, sqlHighlightStyle } from "./sqlEditorTheme";
 
 function buildLanguageExtension(driver: DbDriver, schema: AutocompleteSchema) {
   return sql({
@@ -304,13 +252,13 @@ export function SqlEditor({
       doc: tab.sql,
       extensions: [
         basicSetup,
-        editorTheme(),
+        sqlEditorTheme(),
         EditorView.lineWrapping,
         placeholder("Write SQL here…  ⌘↵ runs the selection or statement at the cursor"),
         EditorView.contentAttributes.of({ "aria-label": "SQL editor", spellcheck: "false" }),
         runKeymap,
         languageCompartment.of(languageExtensionRef.current),
-        syntaxHighlighting(highlightStyle),
+        syntaxHighlighting(sqlHighlightStyle),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             onSqlChangeRef.current(update.state.doc.toString());

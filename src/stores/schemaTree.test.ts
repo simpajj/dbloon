@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   schemaGetRoots: vi.fn(),
   schemaGetChildren: vi.fn(),
   schemaGetColumns: vi.fn(),
+  schemaGetDdl: vi.fn(),
   schemaGetRelationInfo: vi.fn(),
   schemaGetForeignKeys: vi.fn(),
 }));
@@ -18,6 +19,7 @@ vi.mock("../api/schema", () => ({
   schemaGetRoots: mocks.schemaGetRoots,
   schemaGetChildren: mocks.schemaGetChildren,
   schemaGetColumns: mocks.schemaGetColumns,
+  schemaGetDdl: mocks.schemaGetDdl,
   schemaGetRelationInfo: mocks.schemaGetRelationInfo,
   schemaGetForeignKeys: mocks.schemaGetForeignKeys,
 }));
@@ -25,6 +27,7 @@ vi.mock("../api/schema", () => ({
 import {
   SELECTED_DATABASE_STORAGE_KEY,
   getConnectionSchemaTrees,
+  getDdl,
   getForeignKeys,
   getRelationInfo,
   getSchemaTree,
@@ -83,6 +86,7 @@ describe("per-(connectionId, database) schema tree store", () => {
     mocks.schemaGetRoots.mockReset();
     mocks.schemaGetChildren.mockReset();
     mocks.schemaGetColumns.mockReset();
+    mocks.schemaGetDdl.mockReset();
     mocks.schemaGetRelationInfo.mockReset();
     mocks.schemaGetForeignKeys.mockReset();
     useSchemaTreeStore.setState({ trees: {}, selectedDatabaseByConnection: {} });
@@ -286,6 +290,29 @@ describe("per-(connectionId, database) schema tree store", () => {
     expect(mocks.schemaGetForeignKeys).toHaveBeenCalledTimes(4);
     await getForeignKeys("conn-fk", "public", "invoices", "analytics");
     expect(mocks.schemaGetForeignKeys).toHaveBeenCalledTimes(4);
+  });
+
+  it("forwards DDL lookups with the target database", async () => {
+    mocks.schemaGetDdl.mockImplementation(
+      async (_connectionId: string, nodeId: string, databaseName: string | null) =>
+        `-- ${nodeId} ${databaseName ?? "default"}`,
+    );
+
+    const billing = await getDdl("conn-ddl", "node-1", "billing");
+    expect(billing).toBe("-- node-1 billing");
+    expect(mocks.schemaGetDdl).toHaveBeenCalledWith(
+      "conn-ddl",
+      "node-1",
+      "billing",
+    );
+
+    const fallback = await getDdl("conn-ddl", "node-2", null);
+    expect(fallback).toBe("-- node-2 default");
+    expect(mocks.schemaGetDdl).toHaveBeenLastCalledWith(
+      "conn-ddl",
+      "node-2",
+      null,
+    );
   });
 
   it("waits for queued schema lookups and relation-info calls on the same database", async () => {

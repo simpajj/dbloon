@@ -53,6 +53,20 @@ pub async fn schema_get_columns(
         .await
 }
 
+/// Returns stored/reconstructed DDL for a table, view, materialized view, index, or trigger node.
+#[tauri::command]
+pub async fn schema_get_ddl(
+    state: ManagerState<'_>,
+    connection_id: ConnectionId,
+    database_name: Option<String>,
+    node_id: NodeId,
+) -> Result<String, AppError> {
+    let manager = Arc::clone(&state);
+    manager
+        .schema_get_ddl_in(&connection_id, database_name.as_deref(), &node_id)
+        .await
+}
+
 /// Resolves a table/view by name and returns its column and primary-key metadata.
 #[tauri::command]
 pub async fn schema_get_relation_info(

@@ -43,7 +43,7 @@ src-tauri/src/
 ├── commands/                    # Thin Tauri command adapters only (no driver logic)
 │   ├── mod.rs
 │   ├── connection.rs            # list/save/delete/test/connect/disconnect
-│   ├── schema.rs                # schema_get_roots / children / columns / relation_info / foreign_keys
+│   ├── schema.rs                # schema_get_roots / children / columns / ddl / relation_info / foreign_keys
 │   ├── update.rs                # execute_batch_update
 │   ├── query.rs                 # query_execute / query_cancel
 │   ├── history.rs               # history_list / history_delete / history_clear
@@ -139,7 +139,7 @@ src/
 ├── components/
 │   ├── layout/                  # App shell, split panes, tabs
 │   ├── connections/             # Connection dialog/list (no password persistence)
-│   ├── schema/                  # Schema tree + sidebar database switcher, ExportTableModal, TableExportToasts
+│   ├── schema/                  # Schema tree + sidebar database switcher, ExportTableModal, DdlViewerModal, TableExportToasts
 │   ├── editor/                  # SQL editor, selection/cursor statement extraction, Explain/Format triggers, parameter prompt modal, database switcher
 │   ├── workbooks/               # Workbooks sidebar panel + Save to Workbook modal
 │   ├── results/                 # Virtualized grid, quick-filter bar, inline editor, commit modal, inspector, FK peek drawer, explain tree, export toolbar
@@ -983,6 +983,14 @@ pub async fn schema_get_columns(
     node_id: NodeId,
 ) -> Result<Vec<ColumnMeta>, AppError>;
 
+#[tauri::command]
+pub async fn schema_get_ddl(
+    state: State<'_, AppState>,
+    connection_id: ConnectionId,
+    database_name: Option<String>,
+    node_id: NodeId,
+) -> Result<String, AppError>;
+
 // Inline-edit metadata lookup --------------------------------------------------
 
 #[tauri::command]
@@ -1153,6 +1161,7 @@ pub fn workbook_reorder_queries(
 | `schema_get_roots` *(implemented)* | Returns root `SchemaNode`s with `parentId: null`. Schema operations serialize via a per-session `tokio::sync::Mutex` and return `connectionBusy` only when a user query is in flight. |
 | `schema_get_children` *(implemented)* | Lazily loads immediate children of a node. Node must belong to `connection_id`; wrong kind/unknown ID → `invalidRequest` (or `schemaFailed` if the catalog query fails). Returns `connectionBusy` only if the session has an in-flight user query; concurrent schema operations wait on the session's schema mutex. |
 | `schema_get_columns` *(implemented)* | Returns ordered `ColumnMeta` for a table/view/materialized-view node. Other node kinds → `invalidRequest`. Returns `connectionBusy` only if the session has an in-flight user query; concurrent schema operations wait on the session's schema mutex. |
+| `schema_get_ddl` *(implemented)* | Returns DDL text for a table, view, materialized view, index, or trigger node validated through the per-session `NodeId` registry; unknown/wrong-kind IDs → `invalidRequest`. SQLite reads `sqlite_master.sql` for the matching `type` + `name` (returning `schemaFailed` when an object is missing or has no stored SQL, such as an autoindex). PostgreSQL reconstructs readable DDL from `pg_catalog`: tables via `format_type`, `pg_get_expr` defaults/generation expressions, `NOT NULL`, `pg_get_constraintdef` constraints, plus trailing non-constraint `pg_get_indexdef` index statements; views/materialized views via `CREATE [MATERIALIZED] VIEW ... AS` + `pg_get_viewdef(oid, true)`; indexes via `pg_get_indexdef(oid)`; triggers via `pg_get_triggerdef(oid, true)`. Supports optional `databaseName` routing and uses the same schema mutex/busy semantics as other schema commands. |
 | `schema_get_relation_info` *(implemented)* | Resolves a catalog relation by `schema` (optional for PostgreSQL search-path visibility; ignored/`main` for SQLite) and `name` with bound catalog parameters. Returns canonical `RelationInfo` with ordered columns and `primaryKey` flags, or `schemaFailed` if the relation does not exist. Returns `connectionBusy` only if the session has an in-flight user query; concurrent schema operations wait on the session's schema mutex. |
 | `schema_get_foreign_keys` *(implemented)* | Returns column-to-column `ForeignKeyMeta` rows for `schema`/`table` (schema optional for PostgreSQL search-path visibility, ignored/`main` for SQLite). PostgreSQL joins `pg_constraint` (`contype = 'f'`) with `pg_attribute`/`pg_class`/`pg_namespace` using bound catalog parameters and pairs composite `conkey`/`confkey` arrays by ordinality. SQLite queries `PRAGMA foreign_key_list("quoted_table")` with safely doubled identifier quotes, expands composite FKs in `(id, seq)` order, and resolves omitted target columns from the parent primary key. Uses the same schema mutex/busy semantics as other schema commands. |
 | `query_execute` *(implemented)* | Targets `request.databaseName` if set (lazily opening/reusing that database session), otherwise the connection's configured database; validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), another user query is already in flight (`connectionBusy`; a query arriving behind a brief schema lookup waits up to 5s before `connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
@@ -1195,6 +1204,12 @@ export const disconnect = (connectionId: ConnectionId) =>
 
 export const schemaGetChildren = (connectionId: ConnectionId, nodeId: NodeId) =>
   invoke<SchemaNode[]>("schema_get_children", { connectionId, nodeId });
+
+export const schemaGetDdl = (
+  connectionId: ConnectionId,
+  nodeId: NodeId,
+  databaseName: string | null = null,
+) => invoke<string>("schema_get_ddl", { connectionId, databaseName, nodeId });
 
 export async function queryExecute(
   request: QueryRequest,
@@ -1482,6 +1497,12 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 **Execution.** `QueryRequest.params` carries `QueryParam { name, value }` where `name` is the canonical token (`:name` or `$1`) and `value` is a lossless `CellValue`. `util/params.rs::prepare_query` validates the binding set and rewrites every placeholder occurrence to sequential driver slots in first-appearance order (`$1…` for PostgreSQL, `?1…` for SQLite); repeated `:name` occurrences share one slot. PostgreSQL binds values via `PgCellParam` (text-format `ToSql`) in `client.query_raw` extended protocol; SQLite binds `SqliteCellParam` via `rusqlite::params_from_iter`. Values are never string-interpolated. Parameterized PostgreSQL queries use extended-protocol binary results; unsupported output OIDs fall back to UTF-8 text decoding, while parameter-free queries keep the existing simple-query text fallback. `params: None` leaves SQL byte-for-byte untouched.
 
+### 6.19 DDL viewer ("View DDL…")
+
+**Schema tree entry point (`components/schema/SchemaTree.tsx`).** Right-clicking a `table`, `view`, `materializedView`, `index`, or `trigger` node opens the context menu with **View DDL…** (relations also keep `Export Table Data…` and `Query SELECT * LIMIT 100`; indexes/triggers show only View DDL…). Context-menu coordinates remain viewport-clamped and dismiss on outside click, `Esc`, resize, or scroll, and switching connection/database closes any open DDL viewer.
+
+**DDL modal (`components/schema/DdlViewerModal.tsx`, `stores/schemaTree.ts::getDdl`).** The modal requests `schema_get_ddl(connectionId, databaseName, nodeId)` through the per-`(connectionId, databaseName)` schema operation queue so the DDL lookup serializes with other schema RPCs and participates in the `waitForSchemaOperations` query barrier. Loading shows a spinner; failures (catalog lookup or `connectionBusy`) render the structured `ErrorBanner` with Retry. The loaded DDL is displayed in a syntax-highlighted, read-only CodeMirror 6 SQL editor using the same theme/highlighting as the query editor (PostgreSQL vs SQLite dialect chosen from the connection driver). Footer actions are **Copy SQL** (clipboard with inline Copied/failure feedback) and **Open in New Tab**, which creates a new query tab bound to the same `(connectionId, databaseName)` containing the DDL text (titled `<object> DDL`) for editing into a migration script, then closes the modal.
+
 ## 7. Data-safety invariants to test
 
 - `CellValue` serialization tests: `INT8::MAX`/`MIN`, arbitrary-precision `NUMERIC`, SQLite `i64::MAX`/`MIN` must appear as JSON **strings** inside tagged cells, never JSON numbers.
@@ -1503,6 +1524,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 - Query-history tests: `history.db` insert/list newest-first ordering, case-insensitive substring search with literal `%`/`_` escaping, connection filter, limit clamping, retention pruning beyond the cap, large-SQL truncation, delete/clear, and automatic recording of `query_execute` success/failure outcomes in the app config directory.
 - Streaming-export tests: SQLite CSV/JSON/JSONL output preserves `i64::MAX`/`i64::MIN` as exact decimal digits, `NULL` as empty unquoted CSV / JSON `null`, distinguishes empty strings from `NULL`, quotes/escapes commas/quotes/newlines, embeds raw JSON and base64 bytes, streams past `DEFAULT_ROW_CAP` without buffering the full result, cleans up partial temp files on runtime SQL errors and cancellation, and releases the connection slot; formatter/temp-guard unit tests cover JSON/JSONL/CSV edge cases.
 - Sidebar multi-database schema tests: per-`(connectionId, databaseName)` tree/column/relation-info cache isolation, instant switching back to cached trees without refetching, per-database search isolation, persisted `selectedDatabaseByConnection`, and database-qualified Quick Switcher relation labels.
+- DDL viewer tests: SQLite integration tests verify `schema_get_ddl` returns stored `CREATE TABLE`, `CREATE VIEW`, `CREATE INDEX`, and `CREATE TRIGGER` statements, routes optional `main` database selection, rejects unknown/wrong-kind node IDs with `invalidRequest`, and returns `connectionBusy` while a user query is active; frontend schema-store tests verify DDL lookups are forwarded with the target database.
 - Quick-switcher and export UI tests: loaded relation flattening with quoted qualified names, token matching, relation SELECT/paste snippets, export hook success/dialog-cancel/failure/cancel flows, and export status lifecycle in the queries store.
 - Full-table export tests: export SELECT builder quoting of schema/table/columns (including embedded quotes), column subsets, optional WHERE/ORDER BY/LIMIT appending and keyword stripping, semicolon/invalid-limit rejection, blank-limit all-rows behavior, and table-export hook success/failure/cancel tracking.
 - Copy-As SQL tests: lossless literal encoding (`i64::MAX`/`i64::MIN` exact decimals, raw `json`, `''` escaping, PostgreSQL vs SQLite `bool`/`bytes`), schema-qualified/placeholder table names, single-row and multi-row `INSERT`, primary-key and fallback `UPDATE`, exact-row `WHERE` with `IS NULL` and `OR`, and deduplicated `IN (...)` with `NULL` handling.
@@ -1520,7 +1542,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 ## 9. Current implementation
 
-- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, schema introspection, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
+- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, schema introspection, DDL reconstruction/viewing, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
 - **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting, connection management with environment badges and read-only guardrails, Keychain-backed credential prompts, lazy per-database schema browsing, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, a per-tab column quick-filter bar with cached-column suggestions, parameter prompt with per-tab last-used values, persistent tabs, workbooks, and a native macOS menu bar.
 - **Desktop integration:** macOS menu actions and shortcuts, persisted window geometry, graceful shutdown that cancels active work, and `.app`/`.dmg` packaging documented in `PACKAGING.md`.
 - **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, parameter binding/rewriting, schema introspection, mixed atomic batch INSERT/UPDATE/DELETE writes and rollback, read-only rejection, history, export, workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, parameter detection/input conversion, editability, quick-filter SQL rewriting/validation, staged edits/inserts/deletes, mixed SQL diff previews, Copy-as SQL, SQL formatting (PostgreSQL/SQLite dialects, dollar-quoted bodies, placeholders, graceful fallback), EXPLAIN parsing, quick switcher, export flows, tabs, and workbooks.

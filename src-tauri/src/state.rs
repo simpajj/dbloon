@@ -865,6 +865,51 @@ impl ConnectionManager {
         }
     }
 
+    /// Returns reconstructed/stored DDL for a schema tree object node.
+    pub async fn schema_get_ddl(
+        &self,
+        connection_id: &str,
+        node_id: &str,
+    ) -> Result<String, AppError> {
+        self.schema_get_ddl_in(connection_id, None, node_id).await
+    }
+
+    /// Returns DDL for a schema tree object node in a specific database.
+    pub async fn schema_get_ddl_in(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+        node_id: &str,
+    ) -> Result<String, AppError> {
+        let session = self.session_for(connection_id, database_name).await?;
+        let key = {
+            let registry = lock(&session.node_registry, "schema node registry")?;
+            match registry.resolve(node_id) {
+                Some(
+                    key @ (NodeKey::Relation(_)
+                    | NodeKey::Index { .. }
+                    | NodeKey::Trigger { .. }),
+                ) => Ok(key.clone()),
+                Some(_) => Err(AppError::invalid_request(
+                    "schema_get_ddl requires a table, view, materialized view, index, or trigger node.",
+                )),
+                None => Err(AppError::invalid_request(format!(
+                    "Schema node '{node_id}' is not valid for this connection."
+                ))),
+            }
+        }?;
+
+        let _guard = acquire_schema_op(&session).await?;
+        match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::schema::get_ddl(&postgres.client, &key).await
+            }
+            ActiveConnection::Sqlite(sqlite) => {
+                crate::db::sqlite::schema::get_ddl(Arc::clone(&sqlite.connection), key).await
+            }
+        }
+    }
+
     /// Resolves a table/view by name and returns its catalog column metadata.
     pub async fn schema_get_relation_info(
         &self,
@@ -2797,6 +2842,155 @@ mod tests {
             .await
             .expect("roots after busy");
         assert_eq!(roots_after.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_schema_get_ddl_returns_stored_ddl_and_validates_node_ids() {
+        let (_temp, manager, id) = sqlite_schema_manager().await;
+
+        let root = manager
+            .schema_get_roots(&id)
+            .await
+            .expect("roots")
+            .remove(0);
+        let root_children = manager
+            .schema_get_children(&id, &root.id)
+            .await
+            .expect("root children");
+        let tables_folder = node_named(&root_children, "Tables").clone();
+        let views_folder = node_named(&root_children, "Views").clone();
+        let table = node_named(
+            &manager
+                .schema_get_children(&id, &tables_folder.id)
+                .await
+                .expect("tables"),
+            "users",
+        )
+        .clone();
+        let view = node_named(
+            &manager
+                .schema_get_children(&id, &views_folder.id)
+                .await
+                .expect("views"),
+            "active_users",
+        )
+        .clone();
+        let table_folders = manager
+            .schema_get_children(&id, &table.id)
+            .await
+            .expect("table folders");
+        let columns_folder = node_named(&table_folders, "Columns").clone();
+        let indexes_folder = node_named(&table_folders, "Indexes").clone();
+        let triggers_folder = node_named(&table_folders, "Triggers").clone();
+        let column_nodes = manager
+            .schema_get_children(&id, &columns_folder.id)
+            .await
+            .expect("column nodes");
+        let index_node = node_named(
+            &manager
+                .schema_get_children(&id, &indexes_folder.id)
+                .await
+                .expect("index nodes"),
+            "idx_users_age",
+        )
+        .clone();
+        let trigger_node = node_named(
+            &manager
+                .schema_get_children(&id, &triggers_folder.id)
+                .await
+                .expect("trigger nodes"),
+            "trg_users_insert",
+        )
+        .clone();
+
+        let table_ddl = manager
+            .schema_get_ddl(&id, &table.id)
+            .await
+            .expect("table ddl");
+        assert!(table_ddl.contains("CREATE TABLE users"));
+        assert!(table_ddl.contains("email TEXT NOT NULL"));
+        assert_eq!(
+            table_ddl,
+            manager
+                .schema_get_ddl_in(&id, Some("main"), &table.id)
+                .await
+                .expect("table ddl in main")
+        );
+
+        let view_ddl = manager
+            .schema_get_ddl(&id, &view.id)
+            .await
+            .expect("view ddl");
+        assert!(view_ddl.contains("CREATE VIEW active_users AS SELECT id, email FROM users"));
+
+        let index_ddl = manager
+            .schema_get_ddl(&id, &index_node.id)
+            .await
+            .expect("index ddl");
+        assert_eq!(
+            index_ddl.trim(),
+            "CREATE INDEX idx_users_age ON users(age)"
+        );
+
+        let trigger_ddl = manager
+            .schema_get_ddl(&id, &trigger_node.id)
+            .await
+            .expect("trigger ddl");
+        assert!(trigger_ddl.contains("CREATE TRIGGER trg_users_insert AFTER INSERT ON users"));
+        assert!(trigger_ddl.contains(
+            "UPDATE users SET age = COALESCE(age, 0) WHERE id = NEW.id;"
+        ));
+
+        let invalid = manager
+            .schema_get_ddl(&id, "not-a-node")
+            .await
+            .expect_err("unknown node");
+        assert_eq!(invalid.code, ErrorCode::InvalidRequest);
+        for wrong_node in [
+            &root.id,
+            &tables_folder.id,
+            &columns_folder.id,
+            &column_nodes[0].id,
+        ] {
+            let error = manager
+                .schema_get_ddl(&id, wrong_node)
+                .await
+                .expect_err("wrong node kind for ddl");
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+        }
+        let missing_connection = manager
+            .schema_get_ddl("missing-connection", &table.id)
+            .await
+            .expect_err("missing connection ddl");
+        assert_eq!(missing_connection.code, ErrorCode::ConnectionNotFound);
+
+        let long_request = request(
+            &id,
+            "WITH RECURSIVE cnt(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000000000) SELECT sum(x) FROM cnt",
+            None,
+        );
+        let query_id = long_request.query_id.clone();
+        let RunningQuery {
+            receiver: mut events,
+            driver,
+            ..
+        } = manager.start_query(long_request).expect("start long query");
+        let busy = manager
+            .schema_get_ddl(&id, &table.id)
+            .await
+            .expect_err("busy ddl");
+        assert_eq!(busy.code, ErrorCode::ConnectionBusy);
+        assert!(manager.cancel_query(&query_id).await.expect("cancel"));
+        while let Some(event) = events.recv().await {
+            if matches!(
+                event,
+                QueryEvent::Finished { .. } | QueryEvent::Failed { .. }
+            ) {
+                break;
+            }
+        }
+        drop(events);
+        driver.await.expect("driver task");
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ export type IconName =
   | "lock"
   | "explain"
   | "format"
+  | "code"
   | "download"
   | "history"
   | "arrowUpRight"
@@ -237,6 +238,12 @@ export function Icon({ name, size = 12, ...props }: IconProps) {
       return (
         <svg {...common}>
           <path d="M1.8 2.4h8.4M3 4.8h6M1.8 7.2h8.4M3 9.6h6" />
+        </svg>
+      );
+    case "code":
+      return (
+        <svg {...common}>
+          <path d="M4.2 3.2L1.8 6l2.4 2.8M7.8 3.2L10.2 6l-2.4 2.8M6.7 2.4L5.3 9.6" />
         </svg>
       );
     case "download":

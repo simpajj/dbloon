@@ -14,6 +14,7 @@ import {
   useSchemaTreeStore,
 } from "../../stores/schemaTree";
 import type { SchemaTreeNode } from "../../types/ui";
+import { DdlViewerModal } from "./DdlViewerModal";
 import { ExportTableModal } from "./ExportTableModal";
 
 function iconForKind(kind: SchemaNodeKind): IconName {
@@ -49,6 +50,18 @@ const RELATION_KINDS: ReadonlySet<SchemaNodeKind> = new Set([
 
 function isRelation(node: SchemaTreeNode): boolean {
   return RELATION_KINDS.has(node.kind);
+}
+
+const DDL_KINDS: ReadonlySet<SchemaNodeKind> = new Set([
+  "table",
+  "view",
+  "materializedView",
+  "index",
+  "trigger",
+]);
+
+function isDdlNode(node: SchemaTreeNode): boolean {
+  return DDL_KINDS.has(node.kind);
 }
 
 type TreeRowProps = {
@@ -103,7 +116,7 @@ function TreeRow({
   };
 
   const handleContextMenu = (event: MouseEvent<HTMLDivElement>) => {
-    if (!relation) return;
+    if (!isDdlNode(node)) return;
     event.preventDefault();
     event.stopPropagation();
     onContextMenu(node, event.clientX, event.clientY);
@@ -277,6 +290,7 @@ export function SchemaTree({
     node: SchemaTreeNode;
     schema: string | null;
   } | null>(null);
+  const [ddlTarget, setDdlTarget] = useState<SchemaTreeNode | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -307,7 +321,8 @@ export function SchemaTree({
 
   const openContextMenu = (node: SchemaTreeNode, x: number, y: number) => {
     const menuWidth = 210;
-    const menuHeight = 80;
+    const itemCount = isRelation(node) ? 3 : 1;
+    const menuHeight = 10 + itemCount * 26;
     setContextMenu({
       node,
       x: Math.max(4, Math.min(x, window.innerWidth - menuWidth - 4)),
@@ -323,9 +338,15 @@ export function SchemaTree({
     setExportTarget({ node, schema });
   };
 
+  const openDdl = (node: SchemaTreeNode) => {
+    setContextMenu(null);
+    setDdlTarget(node);
+  };
+
   useEffect(() => {
     setContextMenu(null);
     setExportTarget(null);
+    setDdlTarget(null);
   }, [connectionId, databaseName]);
 
   useEffect(() => {
@@ -512,24 +533,37 @@ export function SchemaTree({
             type="button"
             role="menuitem"
             className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
-            onClick={() => openExport(contextMenu.node)}
+            onClick={() => openDdl(contextMenu.node)}
           >
-            <Icon name="download" size={10} />
-            <span>Export Table Data…</span>
+            <Icon name="code" size={10} />
+            <span>View DDL…</span>
           </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
-            onClick={() => {
-              const node = contextMenu.node;
-              setContextMenu(null);
-              onOpenRelation(node);
-            }}
-          >
-            <Icon name="play" size={9} />
-            <span>Query SELECT * LIMIT 100</span>
-          </button>
+          {isRelation(contextMenu.node) ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+                onClick={() => openExport(contextMenu.node)}
+              >
+                <Icon name="download" size={10} />
+                <span>Export Table Data…</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+                onClick={() => {
+                  const node = contextMenu.node;
+                  setContextMenu(null);
+                  onOpenRelation(node);
+                }}
+              >
+                <Icon name="play" size={9} />
+                <span>Query SELECT * LIMIT 100</span>
+              </button>
+            </>
+          ) : null}
         </div>
       ) : null}
 
@@ -541,6 +575,17 @@ export function SchemaTree({
           node={exportTarget.node}
           schemaHint={exportTarget.schema}
           onClose={() => setExportTarget(null)}
+        />
+      ) : null}
+
+      {ddlTarget ? (
+        <DdlViewerModal
+          key={`${databaseName ?? ""}:${ddlTarget.id}`}
+          connectionId={connectionId}
+          databaseName={databaseName}
+          driver={driver}
+          node={ddlTarget}
+          onClose={() => setDdlTarget(null)}
         />
       ) : null}
     </div>

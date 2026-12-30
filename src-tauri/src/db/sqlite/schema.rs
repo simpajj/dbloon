@@ -41,6 +41,63 @@ pub async fn get_columns(
     .await
 }
 
+/// Returns the stored DDL for a table, view, index, or trigger.
+pub async fn get_ddl(connection: Arc<Mutex<Connection>>, key: NodeKey) -> Result<String, AppError> {
+    run_blocking(connection, move |connection| ddl_inner(connection, &key)).await
+}
+
+fn ddl_inner(connection: &Connection, key: &NodeKey) -> Result<String, AppError> {
+    let (object_type, name) = match key {
+        NodeKey::Relation(relation) => {
+            ensure_relation(connection, relation)?;
+            let object_type = match relation.kind {
+                RelationKind::Table => "table",
+                RelationKind::View => "view",
+                RelationKind::MaterializedView => {
+                    return Err(AppError::new(
+                        ErrorCode::SchemaFailed,
+                        "SQLite does not support materialized views.",
+                    ));
+                }
+            };
+            (object_type, relation.name.as_str())
+        }
+        NodeKey::Index { relation, name } => {
+            ensure_relation(connection, relation)?;
+            ("index", name.as_str())
+        }
+        NodeKey::Trigger { relation, name } => {
+            ensure_relation(connection, relation)?;
+            ("trigger", name.as_str())
+        }
+        _ => {
+            return Err(AppError::invalid_request(
+                "schema_get_ddl requires a table, view, materialized view, index, or trigger node.",
+            ));
+        }
+    };
+
+    let sql = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = ?1 AND name = ?2 LIMIT 1",
+            params![object_type, name],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(map_sqlite_schema_error)?;
+
+    match sql {
+        Some(Some(sql)) if !sql.trim().is_empty() => Ok(sql),
+        Some(_) => Err(AppError::new(
+            ErrorCode::SchemaFailed,
+            format!("DDL is not available for SQLite {object_type} '{name}'."),
+        )),
+        None => Err(AppError::new(
+            ErrorCode::SchemaFailed,
+            format!("SQLite {object_type} '{name}' was not found."),
+        )),
+    }
+}
 
 /// Resolves a table or view by name and returns its catalog column metadata.
 pub async fn get_relation_info(

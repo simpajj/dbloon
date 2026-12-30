@@ -540,6 +540,18 @@ export async function getRelationInfo(
   return info;
 }
 
+export async function getDdl(
+  connectionId: ConnectionId,
+  nodeId: NodeId,
+  databaseName: string | null = null,
+): Promise<string> {
+  const normalizedDatabase = normalizeDatabaseName(databaseName);
+  return enqueueSchemaOperation(
+    schemaTreeKey(connectionId, normalizedDatabase),
+    () => api.schemaGetDdl(connectionId, nodeId, normalizedDatabase),
+  );
+}
+
 export async function getForeignKeys(
   connectionId: ConnectionId,
   schema: string | null,

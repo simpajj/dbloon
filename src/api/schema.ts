@@ -39,6 +39,18 @@ export function schemaGetColumns(
   });
 }
 
+export function schemaGetDdl(
+  connectionId: ConnectionId,
+  nodeId: NodeId,
+  databaseName: string | null = null,
+): Promise<string> {
+  return invokeCommand<string>("schema_get_ddl", {
+    connectionId,
+    databaseName,
+    nodeId,
+  });
+}
+
 export function schemaGetRelationInfo(
   connectionId: ConnectionId,
   schema: string | null,

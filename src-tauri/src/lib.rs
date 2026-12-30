@@ -78,6 +78,7 @@ pub fn run() {
             commands::schema::schema_get_roots,
             commands::schema::schema_get_children,
             commands::schema::schema_get_columns,
+            commands::schema::schema_get_ddl,
             commands::schema::schema_get_relation_info,
             commands::schema::schema_get_foreign_keys,
             commands::update::execute_batch_update,
