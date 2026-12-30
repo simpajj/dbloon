@@ -10,6 +10,7 @@ import type {
   QueryStats,
   SchemaNode,
 } from "../bindings";
+import type { LocalFilter } from "../utils/columnProfile";
 import type { ExplainPlan } from "../utils/explain";
 import type { JsonPathSegment } from "../utils/jsonPath";
 import type { DetectedParameter, ParameterInput } from "../utils/params";
@@ -92,6 +93,10 @@ export type QueryTab = {
   quickFilterBaseSql: string | null;
   /** Recent quick-filter expressions applied on this tab, newest first. */
   quickFilterHistory: string[];
+  /** Opt-in inline column profile bars under visible headers (default off). */
+  profileBars: boolean;
+  /** Instant client-side filters over loaded rows; never sent to the database. */
+  localFilters: LocalFilter[];
   edits: Record<string, StagedEdit>;
   stagedInserts: StagedInsertRow[];
   /** Original flat result-row indexes staged for DELETE. */

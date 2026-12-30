@@ -39,6 +39,16 @@ import {
   type SqlCoordinate,
 } from "../../utils/copySql";
 import {
+  createColumnProfileCache,
+  filterRowIndices,
+  filterValuesEqual,
+  getCachedColumnProfile,
+  profileCellArray,
+  profileColumn,
+  type ColumnProfile,
+  type ColumnProfileCache,
+} from "../../utils/columnProfile";
+import {
   cellEditorKind,
   countStagedChanges,
   editKey,
@@ -60,8 +70,13 @@ import {
 import { Icon } from "../common/Icons";
 import { Spinner } from "../common/Spinner";
 import { CellInspector } from "./CellInspector";
+import {
+  ColumnProfileBar,
+  ColumnProfilePopover,
+} from "./ColumnProfilePopover";
 import { ForeignKeyPeek, type ForeignKeyPeekTarget } from "./ForeignKeyPeek";
 import { InlineCellEditor } from "./InlineCellEditor";
+import { LocalFilterStrip } from "./LocalFilterStrip";
 
 const ROW_HEIGHT = 24;
 const HEADER_HEIGHT = 26;
@@ -309,6 +324,8 @@ export function ResultsGrid({
     | "lastExecutedSql"
     | "exportState"
     | "running"
+    | "profileBars"
+    | "localFilters"
   >;
   editability: EditabilityState;
   driver: DbDriver;
@@ -319,6 +336,8 @@ export function ResultsGrid({
   const rows = flat.rows;
   const stagedInserts = tab.stagedInserts;
   const stagedDeletes = tab.stagedDeletes;
+  const localFilters = tab.localFilters;
+  const profileBars = tab.profileBars;
 
   const stageEdit = useQueriesStore((state) => state.stageEdit);
   const revertEdit = useQueriesStore((state) => state.revertEdit);
@@ -334,6 +353,10 @@ export function ResultsGrid({
   const addVirtualColumn = useQueriesStore((state) => state.addVirtualColumn);
   const removeVirtualColumn = useQueriesStore((state) => state.removeVirtualColumn);
   const dismissExport = useQueriesStore((state) => state.dismissExport);
+  const setProfileBars = useQueriesStore((state) => state.setProfileBars);
+  const setLocalFilter = useQueriesStore((state) => state.setLocalFilter);
+  const removeLocalFilter = useQueriesStore((state) => state.removeLocalFilter);
+  const clearLocalFilters = useQueriesStore((state) => state.clearLocalFilters);
   const { runExport, cancelExport } = useExport();
 
   const parentRef = useRef<HTMLDivElement>(null);
@@ -341,6 +364,8 @@ export function ResultsGrid({
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const copyMenuRef = useRef<HTMLDivElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const profilePopoverRef = useRef<HTMLDivElement>(null);
+  const profileCacheRef = useRef<ColumnProfileCache>(createColumnProfileCache());
 
   const [sort, setSort] = useState<SortState>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -361,10 +386,29 @@ export function ResultsGrid({
   } | null>(null);
   const [peekStack, setPeekStack] = useState<ForeignKeyPeekTarget[]>([]);
   const [selectedRowHeader, setSelectedRowHeader] = useState<number | null>(null);
+  const [profilePopover, setProfilePopover] = useState<{
+    colIndex: number;
+    left: number;
+    top: number;
+  } | null>(null);
+  const [visibleColRange, setVisibleColRange] = useState<{
+    start: number;
+    end: number;
+  }>({ start: 0, end: -1 });
 
   const columnsKey = useMemo(
     () => columns.map((column) => `${column.name}:${column.typeName}`).join("\u0001"),
     [columns],
+  );
+  const virtualColumnsKey = useMemo(
+    () =>
+      virtualColumns
+        .map(
+          (virtualColumn) =>
+            `${virtualColumn.id}:${virtualColumn.sourceColumnIndex}:${JSON.stringify(virtualColumn.path)}`,
+        )
+        .join("\u0001"),
+    [virtualColumns],
   );
 
   const gridColumns = useMemo<GridColumn[]>(() => {
@@ -400,6 +444,7 @@ export function ResultsGrid({
     setContextMenu(null);
     setPeekStack([]);
     setSelectedRowHeader(null);
+    setProfilePopover(null);
   }, [tab.queryId]);
 
   useEffect(() => {
@@ -471,6 +516,49 @@ export function ResultsGrid({
   }, [contextMenu]);
 
   useEffect(() => {
+    if (!profilePopover) return;
+    const onMouseDown = (event: MouseEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest("[data-column-profile-trigger]")
+      ) {
+        return;
+      }
+      if (
+        profilePopoverRef.current &&
+        !profilePopoverRef.current.contains(target as Node)
+      ) {
+        setProfilePopover(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setProfilePopover(null);
+    };
+    const close = () => setProfilePopover(null);
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        profilePopoverRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setProfilePopover(null);
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [profilePopover]);
+
+  useEffect(() => {
     setColWidths(gridColumns.map((gridColumn) => defaultColumnWidth(gridColumn.column)));
     setSelection(null);
     setInspector(null);
@@ -528,10 +616,16 @@ export function ResultsGrid({
     );
   }, [rows, flat.version, tab.edits, virtualColumns]);
 
+  const filteredIndices = useMemo(
+    () =>
+      localFilters.length > 0 ? filterRowIndices(rows, localFilters) : null,
+    [rows, flat.version, localFilters],
+  );
+
   const sortedIndices = useMemo(() => {
-    const count = rows.length;
-    const indices = new Array<number>(count);
-    for (let i = 0; i < count; i += 1) indices[i] = i;
+    const indices = filteredIndices
+      ? filteredIndices.slice()
+      : Array.from({ length: rows.length }, (_value, index) => index);
     if (!sort) return indices;
     const { col, dir } = sort;
     const cellForSort = (originalRow: number): CellValue => {
@@ -544,7 +638,7 @@ export function ResultsGrid({
       return cmp !== 0 ? cmp : ia - ib;
     });
     return indices;
-  }, [rows, flat.version, sort, columns.length, virtualCells]);
+  }, [rows, flat.version, filteredIndices, sort, columns.length, virtualCells]);
 
   const rowRefs = useMemo<RowRef[]>(() => {
     const refs: RowRef[] = sortedIndices.map((originalRow) => ({
@@ -632,6 +726,53 @@ export function ResultsGrid({
   const totalWidth =
     ROW_NUM_WIDTH +
     gridColumns.reduce((sum, _column, index) => sum + widthFor(index), 0);
+
+  useEffect(() => {
+    if (!profileBars || gridColumns.length === 0) {
+      setVisibleColRange((previous) =>
+        previous.start === 0 && previous.end === -1
+          ? previous
+          : { start: 0, end: -1 },
+      );
+      return;
+    }
+    const element = parentRef.current;
+    if (!element) return;
+    const update = () => {
+      const scrollLeft = element.scrollLeft;
+      const left = scrollLeft + ROW_NUM_WIDTH;
+      const right = scrollLeft + element.clientWidth;
+      let x = ROW_NUM_WIDTH;
+      let start = -1;
+      let end = -1;
+      for (let index = 0; index < gridColumns.length; index += 1) {
+        const width = colWidths[index] ?? defaultColumnWidth(gridColumns[index].column);
+        if (x + width > left && x < right) {
+          if (start === -1) start = index;
+          end = index;
+        }
+        x += width;
+      }
+      setVisibleColRange((previous) =>
+        previous.start === start && previous.end === end
+          ? previous
+          : { start, end },
+      );
+    };
+    update();
+    element.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(update);
+      observer.observe(element);
+    }
+    return () => {
+      element.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+      observer?.disconnect();
+    };
+  }, [profileBars, gridColumns, colWidths]);
 
   const rowVirtualizer = useVirtualizer({
     count: rowCount,
@@ -1343,6 +1484,55 @@ export function ResultsGrid({
     }
   };
 
+  const resultVersion = `${tab.queryId ?? "none"}:${flat.version}:${columnsKey}:${virtualColumnsKey}`;
+  const profileAt = (colIndex: number): ColumnProfile | null => {
+    const gridColumn = gridColumns[colIndex];
+    if (!gridColumn) return null;
+    return getCachedColumnProfile(
+      profileCacheRef.current,
+      resultVersion,
+      colIndex,
+      () =>
+        gridColumn.kind === "base"
+          ? profileColumn(gridColumn.column, rows, gridColumn.index)
+          : profileCellArray(
+              gridColumn.column,
+              virtualCells[gridColumn.index - columns.length] ?? [],
+            ),
+    );
+  };
+  const inlineProfiles = new Map<number, ColumnProfile>();
+  if (
+    profileBars &&
+    visibleColRange.start >= 0 &&
+    visibleColRange.end >= visibleColRange.start
+  ) {
+    const end = Math.min(visibleColRange.end, gridColumns.length - 1);
+    for (let colIndex = Math.max(0, visibleColRange.start); colIndex <= end; colIndex += 1) {
+      const profile = profileAt(colIndex);
+      if (profile) inlineProfiles.set(colIndex, profile);
+    }
+  }
+  const openProfileColumn = profilePopover
+    ? gridColumns[profilePopover.colIndex] ?? null
+    : null;
+  const openProfile = profilePopover ? profileAt(profilePopover.colIndex) : null;
+  const toggleProfilePopover = (colIndex: number, trigger: HTMLElement) => {
+    if (profilePopover?.colIndex === colIndex) {
+      setProfilePopover(null);
+      return;
+    }
+    const rect = trigger.getBoundingClientRect();
+    const width = 296;
+    setProfilePopover({
+      colIndex,
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+      top: Math.min(rect.bottom + 4, Math.max(8, window.innerHeight - 380)),
+    });
+  };
+  const filteredBaseCount = filteredIndices
+    ? filteredIndices.length
+    : rows.length;
   const virtualItems = rowVirtualizer.getVirtualItems();
   const activeSortLabel =
     sort && gridColumns[sort.col]
@@ -1450,6 +1640,24 @@ export function ResultsGrid({
               Read-only
             </span>
           )}
+          <button
+            type="button"
+            className={`btn h-[19px] px-1.5 text-[10px] ${
+              profileBars
+                ? "border-accent/40 bg-accent/10 text-accent hover:bg-accent/15"
+                : "btn-ghost"
+            }`}
+            aria-pressed={profileBars}
+            title={
+              profileBars
+                ? "Hide inline column profile bars"
+                : "Show inline column profile bars for visible columns (computed lazily)"
+            }
+            onClick={() => setProfileBars(tabId, !profileBars)}
+          >
+            <Icon name="stats" size={10} />
+            Profile
+          </button>
           <div ref={copyMenuRef} className="relative z-30 flex shrink-0 items-center">
             <button
               type="button"
@@ -1621,6 +1829,14 @@ export function ResultsGrid({
         </div>
       </div>
 
+      <LocalFilterStrip
+        filters={localFilters}
+        totalRows={rows.length}
+        filteredRows={filteredBaseCount}
+        onRemove={(columnIndex) => removeLocalFilter(tabId, columnIndex)}
+        onClear={() => clearLocalFilters(tabId)}
+      />
+
       <div className="relative min-h-0 flex-1">
         <div
           ref={parentRef}
@@ -1666,7 +1882,7 @@ export function ResultsGrid({
                   return (
                     <div
                       key={`virtual-${virtualColumn.id}`}
-                      className="relative flex shrink-0 items-center border-r border-border bg-panel px-1.5"
+                      className="group/header relative flex shrink-0 items-center border-r border-border bg-panel px-1.5"
                       style={{ width, height: HEADER_HEIGHT }}
                       role="columnheader"
                       title={`Virtual column · JSON path: ${pathLabel} · ${sqlPath}`}
@@ -1694,6 +1910,24 @@ export function ResultsGrid({
                       </button>
                       <button
                         type="button"
+                        data-column-profile-trigger
+                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-faint hover:bg-[var(--active)] hover:text-fg focus-visible:opacity-100 ${
+                          profilePopover?.colIndex === colIndex
+                            ? "text-accent opacity-100"
+                            : "opacity-0 group-hover/header:opacity-100"
+                        }`}
+                        title={`Profile ${virtualColumn.name}`}
+                        aria-label={`Profile column ${virtualColumn.name}`}
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          toggleProfilePopover(colIndex, event.currentTarget);
+                        }}
+                      >
+                        <Icon name="stats" size={10} />
+                      </button>
+                      <button
+                        type="button"
                         className="flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-faint hover:bg-[var(--active)] hover:text-fg"
                         title="Remove virtual column"
                         aria-label={`Remove virtual column ${virtualColumn.name}`}
@@ -1704,6 +1938,9 @@ export function ResultsGrid({
                       >
                         <Icon name="x" size={8} />
                       </button>
+                      {profileBars && inlineProfiles.has(colIndex) ? (
+                        <ColumnProfileBar profile={inlineProfiles.get(colIndex)!} />
+                      ) : null}
                       <span
                         className="absolute right-0 top-0 h-full w-[5px] cursor-col-resize hover:bg-accent/60"
                         title="Drag to resize column; double-click to reset"
@@ -1722,7 +1959,7 @@ export function ResultsGrid({
                 return (
                   <div
                     key={`${column.name}-${colIndex}`}
-                    className="relative flex shrink-0 items-center border-r border-border px-1.5"
+                    className="group/header relative flex shrink-0 items-center border-r border-border px-1.5"
                     style={{ width, height: HEADER_HEIGHT }}
                     role="columnheader"
                   >
@@ -1757,6 +1994,27 @@ export function ResultsGrid({
                         </span>
                       ) : null}
                     </button>
+                    <button
+                      type="button"
+                      data-column-profile-trigger
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-faint hover:bg-[var(--active)] hover:text-fg focus-visible:opacity-100 ${
+                        profilePopover?.colIndex === colIndex
+                          ? "text-accent opacity-100"
+                          : "opacity-0 group-hover/header:opacity-100"
+                      }`}
+                      title={`Profile ${column.name}`}
+                      aria-label={`Profile column ${column.name}`}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        toggleProfilePopover(colIndex, event.currentTarget);
+                      }}
+                    >
+                      <Icon name="stats" size={10} />
+                    </button>
+                    {profileBars && inlineProfiles.has(colIndex) ? (
+                      <ColumnProfileBar profile={inlineProfiles.get(colIndex)!} />
+                    ) : null}
                     <span
                       className="absolute right-0 top-0 h-full w-[5px] cursor-col-resize hover:bg-accent/60"
                       title="Drag to resize column; double-click to reset"
@@ -2253,6 +2511,38 @@ export function ResultsGrid({
           />
         ) : null}
       </div>
+
+      {profilePopover && openProfileColumn && openProfile ? (
+        <ColumnProfilePopover
+          panelRef={profilePopoverRef}
+          column={openProfileColumn.column}
+          profile={openProfile}
+          activeFilter={
+            localFilters.find(
+              (filter) => filter.columnIndex === profilePopover.colIndex,
+            ) ?? null
+          }
+          canFilter={openProfileColumn.kind === "base"}
+          left={profilePopover.left}
+          top={profilePopover.top}
+          onFilter={(value) => {
+            if (openProfileColumn.kind !== "base") return;
+            const existing = localFilters.find(
+              (filter) => filter.columnIndex === profilePopover.colIndex,
+            );
+            if (existing && filterValuesEqual(existing.value, value)) {
+              removeLocalFilter(tabId, profilePopover.colIndex);
+            } else {
+              setLocalFilter(tabId, {
+                columnIndex: profilePopover.colIndex,
+                columnName: openProfileColumn.column.name,
+                value,
+              });
+            }
+          }}
+          onClose={() => setProfilePopover(null)}
+        />
+      ) : null}
 
       {contextMenu ? (
         <div

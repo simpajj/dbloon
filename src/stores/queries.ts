@@ -19,6 +19,7 @@ import type {
 } from "../types/ui";
 import type { ParameterInput } from "../utils/params";
 import type { ExplainPlan } from "../utils/explain";
+import { filterValuesEqual, type LocalFilter } from "../utils/columnProfile";
 import { formatJsonPathLabel, type JsonPathSegment } from "../utils/jsonPath";
 import { generateUuidV4 } from "../utils/uuid";
 import {
@@ -74,6 +75,8 @@ function createTabData(
     quickFilter: "",
     quickFilterBaseSql: null,
     quickFilterHistory: [],
+    profileBars: false,
+    localFilters: [],
     edits: {},
     stagedInserts: [],
     stagedDeletes: [],
@@ -114,6 +117,8 @@ function tabFromWorkspace(saved: WorkspaceTab): QueryTab {
     quickFilter: "",
     quickFilterBaseSql: null,
     quickFilterHistory: [],
+    profileBars: false,
+    localFilters: [],
     edits: {},
     stagedInserts: [],
     stagedDeletes: [],
@@ -185,6 +190,10 @@ export type QueriesState = {
     },
   ) => void;
   clearQuickFilter: (tabId: string) => void;
+  setProfileBars: (tabId: string, enabled: boolean) => void;
+  setLocalFilter: (tabId: string, filter: LocalFilter) => void;
+  removeLocalFilter: (tabId: string, columnIndex: number) => void;
+  clearLocalFilters: (tabId: string) => void;
   addVirtualColumn: (tabId: string, input: AddVirtualColumnInput) => string | null;
   removeVirtualColumn: (tabId: string, virtualColumnId: string) => void;
 
@@ -482,6 +491,59 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     }));
   },
 
+  setProfileBars: (tabId, enabled) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.profileBars === enabled ? tab : { ...tab, profileBars: enabled },
+      ),
+    }));
+  },
+
+  setLocalFilter: (tabId, filter) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        const existing = tab.localFilters.findIndex(
+          (item) => item.columnIndex === filter.columnIndex,
+        );
+        const next = tab.localFilters.slice();
+        if (existing === -1) {
+          next.push(filter);
+        } else {
+          const current = next[existing];
+          if (
+            current.columnName === filter.columnName &&
+            filterValuesEqual(current.value, filter.value)
+          ) {
+            return tab;
+          }
+          next[existing] = filter;
+        }
+        return { ...tab, localFilters: next };
+      }),
+    }));
+  },
+
+  removeLocalFilter: (tabId, columnIndex) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        const localFilters = tab.localFilters.filter(
+          (filter) => filter.columnIndex !== columnIndex,
+        );
+        return localFilters.length === tab.localFilters.length
+          ? tab
+          : { ...tab, localFilters };
+      }),
+    }));
+  },
+
+  clearLocalFilters: (tabId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.localFilters.length === 0 ? tab : { ...tab, localFilters: [] },
+      ),
+    }));
+  },
+
   addVirtualColumn: (tabId, input) => {
     const tab = get().tabs.find((item) => item.id === tabId);
     if (!tab) return null;
@@ -584,6 +646,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         stats: null,
         error: null,
         lastExecutedSql: sql,
+        localFilters: [],
         edits: {},
         stagedInserts: [],
         stagedDeletes: [],

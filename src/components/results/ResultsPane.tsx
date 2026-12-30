@@ -96,6 +96,8 @@ export function ResultsPane() {
         quickFilter: active.quickFilter,
         quickFilterBaseSql: active.quickFilterBaseSql,
         quickFilterHistory: active.quickFilterHistory,
+        profileBars: active.profileBars,
+        localFilters: active.localFilters,
         edits: active.edits,
         stagedInserts: active.stagedInserts,
         stagedDeletes: active.stagedDeletes,

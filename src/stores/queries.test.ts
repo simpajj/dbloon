@@ -331,6 +331,57 @@ describe("per-tab quick-filter state in the queries store", () => {
   });
 });
 
+describe("column profiling toggle and local filters in the queries store", () => {
+  beforeEach(() => {
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
+  });
+
+  it("toggles inline profile bars per tab and manages local filters until a new query", () => {
+    const first = useQueriesStore.getState().createTab("conn-1");
+    const second = useQueriesStore.getState().createTab("conn-1");
+    let tabs = useQueriesStore.getState().tabs;
+    expect(tabs.find((tab) => tab.id === first)?.profileBars).toBe(false);
+
+    useQueriesStore.getState().setProfileBars(first, true);
+    tabs = useQueriesStore.getState().tabs;
+    expect(tabs.find((tab) => tab.id === first)?.profileBars).toBe(true);
+    expect(tabs.find((tab) => tab.id === second)?.profileBars).toBe(false);
+
+    useQueriesStore.getState().setLocalFilter(first, {
+      columnIndex: 0,
+      columnName: "status",
+      value: text("failed"),
+    });
+    useQueriesStore.getState().setLocalFilter(first, {
+      columnIndex: 1,
+      columnName: "region",
+      value: { type: "null" },
+    });
+    // Replacing a filter on the same column keeps one chip for that column.
+    useQueriesStore.getState().setLocalFilter(first, {
+      columnIndex: 0,
+      columnName: "status",
+      value: text("active"),
+    });
+    tabs = useQueriesStore.getState().tabs;
+    expect(tabs.find((tab) => tab.id === first)?.localFilters).toEqual([
+      { columnIndex: 0, columnName: "status", value: text("active") },
+      { columnIndex: 1, columnName: "region", value: { type: "null" } },
+    ]);
+
+    useQueriesStore.getState().removeLocalFilter(first, 0);
+    tabs = useQueriesStore.getState().tabs;
+    expect(tabs.find((tab) => tab.id === first)?.localFilters).toHaveLength(1);
+
+    const started = useQueriesStore.getState().beginQuery(first, "SELECT 1");
+    expect(started).not.toBeNull();
+    tabs = useQueriesStore.getState().tabs;
+    expect(tabs.find((tab) => tab.id === first)?.localFilters).toEqual([]);
+    // The per-tab opt-in toggle stays on across runs in the same tab.
+    expect(tabs.find((tab) => tab.id === first)?.profileBars).toBe(true);
+  });
+});
+
 describe("virtual columns in the queries store", () => {
   beforeEach(() => {
     useQueriesStore.setState({ tabs: [], activeTabId: null });
