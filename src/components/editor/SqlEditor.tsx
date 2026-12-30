@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { basicSetup } from "codemirror";
-import { Compartment, EditorState, Prec } from "@codemirror/state";
+import { Compartment, EditorSelection, EditorState, Prec } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { PostgreSQL, SQLite, sql, type SQLNamespace } from "@codemirror/lang-sql";
@@ -17,13 +17,18 @@ import {
   type AutocompleteSchema,
 } from "../../stores/schemaTree";
 import type { QueryTab } from "../../types/ui";
-import { createActionGate, RUN_REQUEST_EVENT } from "../../utils/appActions";
+import {
+  createActionGate,
+  FORMAT_REQUEST_EVENT,
+  RUN_REQUEST_EVENT,
+} from "../../utils/appActions";
 import {
   connectionEnvironment,
   environmentPresentation,
   isAlertEnvironment,
 } from "../../utils/environment";
 import { EXPLAIN_REQUEST_EVENT } from "../../utils/explain";
+import { formatSql } from "../../utils/formatSql";
 import { isConnectionReadOnly } from "../../utils/readOnlyGuard";
 import { extractStatement } from "../../utils/sql";
 import { tabConnectionBadge } from "../../utils/tabs";
@@ -117,6 +122,7 @@ export function SqlEditor({
   const onSqlChangeRef = useRef(onSqlChange);
   const runningRef = useRef(tab.running);
   const requestGate = useRef(createActionGate()).current;
+  const [formatError, setFormatError] = useState<string | null>(null);
   onExecuteRef.current = onExecute;
   onExplainRef.current = onExplain;
   onSqlChangeRef.current = onSqlChange;
@@ -129,6 +135,8 @@ export function SqlEditor({
       : undefined,
   );
   const driver: DbDriver = connectionConfig?.driver ?? "postgres";
+  const driverRef = useRef(driver);
+  driverRef.current = driver;
   const connected = useConnectionsStore((state) =>
     connectionId ? !!state.sessions[connectionId] : false,
   );
@@ -205,6 +213,28 @@ export function SqlEditor({
     onExplainRef.current(extractFromView(view));
   };
 
+  const formatFromView = (view: EditorView) => {
+    const selection = view.state.selection.main;
+    const hasSelection = !selection.empty;
+    const from = hasSelection ? selection.from : 0;
+    const to = hasSelection ? selection.to : view.state.doc.length;
+    const source = view.state.doc.sliceString(from, to);
+    if (source.trim().length === 0) return;
+    const result = formatSql(source, driverRef.current);
+    if (result.error !== null) {
+      setFormatError(result.error);
+      return;
+    }
+    setFormatError(null);
+    if (result.sql === source) return;
+    view.dispatch({
+      changes: { from, to, insert: result.sql },
+      ...(hasSelection
+        ? { selection: EditorSelection.range(from, from + result.sql.length) }
+        : {}),
+    });
+  };
+
   useEffect(() => {
     const handleRunRequest = () => {
       if (runningRef.current) return;
@@ -220,14 +250,28 @@ export function SqlEditor({
       if (!view) return;
       runExplainFromView(view);
     };
+    const handleFormatRequest = () => {
+      if (!requestGate.allow("format-sql")) return;
+      const view = viewRef.current;
+      if (!view) return;
+      formatFromView(view);
+    };
     window.addEventListener(RUN_REQUEST_EVENT, handleRunRequest);
     window.addEventListener(EXPLAIN_REQUEST_EVENT, handleExplainRequest);
+    window.addEventListener(FORMAT_REQUEST_EVENT, handleFormatRequest);
     return () => {
       window.removeEventListener(RUN_REQUEST_EVENT, handleRunRequest);
       window.removeEventListener(EXPLAIN_REQUEST_EVENT, handleExplainRequest);
+      window.removeEventListener(FORMAT_REQUEST_EVENT, handleFormatRequest);
     };
     // The editor instance is mounted once per tab; callbacks are read via refs.
   }, []);
+
+  useEffect(() => {
+    if (!formatError) return;
+    const timer = window.setTimeout(() => setFormatError(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [formatError]);
 
   useEffect(() => {
     const parent = parentRef.current;
@@ -240,6 +284,15 @@ export function SqlEditor({
           run: (view) => {
             if (requestGate.allow("run-query")) {
               runFromView(view);
+            }
+            return true;
+          },
+        },
+        {
+          key: "Shift-Mod-f",
+          run: (view) => {
+            if (requestGate.allow("format-sql")) {
+              formatFromView(view);
             }
             return true;
           },
@@ -315,8 +368,25 @@ export function SqlEditor({
     runExplainFromView(view);
   };
 
+  const handleFormatClick = () => {
+    const view = viewRef.current;
+    if (view) {
+      formatFromView(view);
+      return;
+    }
+    const result = formatSql(tab.sql, driver);
+    if (result.error !== null) {
+      setFormatError(result.error);
+      return;
+    }
+    setFormatError(null);
+    if (result.sql !== tab.sql) {
+      onSqlChange(result.sql);
+    }
+  };
+
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="relative flex h-full min-h-0 flex-col">
       <div
         className={`@container flex h-8 shrink-0 items-center gap-1.5 border-b border-border bg-panel px-2 ${
           alertEnvironment ? environmentView.toolbarTopBorderClass : ""
@@ -353,6 +423,15 @@ export function SqlEditor({
         >
           <Icon name="explain" size={11} />
           Explain
+        </button>
+        <button
+          type="button"
+          className="btn"
+          title="Format selection or entire SQL (⌘⇧F)"
+          onClick={handleFormatClick}
+        >
+          <Icon name="format" size={11} />
+          Format
         </button>
         {driver === "postgres" ? (
           <label
@@ -432,7 +511,7 @@ export function SqlEditor({
           </button>
         ) : null}
         <span className="ml-1 hidden min-w-0 truncate text-[10px] text-faint @5xl:block">
-          ⌘↵ run · ⌘⇧E explain · ⌘. cancel · ⌘S save · ⌘K switch · ⌘T new tab
+          ⌘↵ run · ⌘⇧E explain · ⌘⇧F format · ⌘. cancel · ⌘S save · ⌘K switch · ⌘T new tab
         </span>
         <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1.5">
           {alertEnvironment ? (
@@ -475,6 +554,26 @@ export function SqlEditor({
           </span>
         </div>
       </div>
+      {formatError ? (
+        <div className="pointer-events-none absolute inset-x-2 top-10 z-30 flex justify-end">
+          <div
+            role="alert"
+            className="pointer-events-auto flex max-w-[420px] items-start gap-2 rounded-[6px] border border-danger/45 bg-panel px-2.5 py-1.5 text-[10.5px] text-danger shadow-[var(--shadow)]"
+          >
+            <Icon name="alert" size={11} className="mt-[1px] shrink-0" />
+            <span className="min-w-0 flex-1 break-words">{formatError}</span>
+            <button
+              type="button"
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-faint hover:bg-[var(--active)] hover:text-fg"
+              title="Dismiss formatting error"
+              aria-label="Dismiss formatting error"
+              onClick={() => setFormatError(null)}
+            >
+              <Icon name="x" size={9} />
+            </button>
+          </div>
+        </div>
+      ) : null}
       <div ref={parentRef} className="min-h-0 flex-1 overflow-hidden" />
     </div>
   );

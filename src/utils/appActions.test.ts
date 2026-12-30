@@ -47,6 +47,12 @@ describe("app menu actions", () => {
       actionForKeyboardEvent({ ...base, key: "e", shiftKey: true }),
     ).toBe("explain-query");
     expect(
+      actionForKeyboardEvent({ ...base, key: "f", shiftKey: true }),
+    ).toBe("format-sql");
+    expect(
+      actionForKeyboardEvent({ ...base, key: "F", shiftKey: true }),
+    ).toBe("format-sql");
+    expect(
       actionForKeyboardEvent({ ...base, key: "s", shiftKey: true }),
     ).toBeNull();
     expect(

@@ -19,13 +19,14 @@ pub enum MenuAction {
     RunQuery,
     CancelQuery,
     ExplainQuery,
+    FormatSql,
     CommitEdits,
     QuickSwitcher,
     ToggleSidebar,
 }
 
 impl MenuAction {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::NewTab,
         Self::CloseTab,
         Self::NewConnection,
@@ -33,6 +34,7 @@ impl MenuAction {
         Self::RunQuery,
         Self::CancelQuery,
         Self::ExplainQuery,
+        Self::FormatSql,
         Self::CommitEdits,
         Self::QuickSwitcher,
         Self::ToggleSidebar,
@@ -47,6 +49,7 @@ impl MenuAction {
             Self::RunQuery => "run-query",
             Self::CancelQuery => "cancel-query",
             Self::ExplainQuery => "explain-query",
+            Self::FormatSql => "format-sql",
             Self::CommitEdits => "commit-edits",
             Self::QuickSwitcher => "quick-switcher",
             Self::ToggleSidebar => "toggle-sidebar",
@@ -150,6 +153,13 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         true,
         Some("CmdOrCtrl+Shift+E"),
     )?;
+    let format_sql = MenuItem::with_id(
+        app,
+        MenuAction::FormatSql.id(),
+        "Format SQL",
+        true,
+        Some("CmdOrCtrl+Shift+F"),
+    )?;
     let commit_edits = MenuItem::with_id(
         app,
         MenuAction::CommitEdits.id(),
@@ -162,6 +172,7 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&cancel_query)
         .separator()
         .item(&explain_query)
+        .item(&format_sql)
         .separator()
         .item(&commit_edits)
         .build()?;

@@ -12,6 +12,7 @@ import {
   actionForKeyboardEvent,
   createActionGate,
   EXPORT_REQUEST_EVENT,
+  FORMAT_REQUEST_EVENT,
   listenForMenuActions,
   QUICK_SWITCHER_REQUEST_EVENT,
   RUN_REQUEST_EVENT,
@@ -81,6 +82,10 @@ export function App() {
         case "explain-query":
           if (dialogOpen || !active) return;
           window.dispatchEvent(new Event(EXPLAIN_REQUEST_EVENT));
+          return;
+        case "format-sql":
+          if (dialogOpen || !active) return;
+          window.dispatchEvent(new Event(FORMAT_REQUEST_EVENT));
           return;
         case "commit-edits":
           if (dialogOpen || !active) return;

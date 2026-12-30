@@ -6,6 +6,7 @@ export const MENU_ACTION_EVENT = "menu-action";
 
 /** DOM events used to route menu actions to mounted components. */
 export const RUN_REQUEST_EVENT = "dbloon:run-request";
+export const FORMAT_REQUEST_EVENT = "dbloon:format-request";
 export const EXPORT_REQUEST_EVENT = "dbloon:export-request";
 export const TOGGLE_SIDEBAR_EVENT = "dbloon:toggle-sidebar";
 export const QUICK_SWITCHER_REQUEST_EVENT = "dbloon:quick-switcher-request";
@@ -18,6 +19,7 @@ export const APP_ACTIONS = [
   "run-query",
   "cancel-query",
   "explain-query",
+  "format-sql",
   "commit-edits",
   "quick-switcher",
   "toggle-sidebar",
@@ -85,7 +87,9 @@ export function actionForKeyboardEvent(
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return null;
   const key = event.key.toLowerCase();
   if (event.shiftKey) {
-    return key === "e" ? "explain-query" : null;
+    if (key === "e") return "explain-query";
+    if (key === "f") return "format-sql";
+    return null;
   }
   switch (key) {
     case "t":
