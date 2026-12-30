@@ -4,3 +4,24 @@
 /src-tauri/target
 /src-tauri/gen
 *.log
+
+# Local credentials, databases, and connection data
+.env
+.env.*
+connections.json
+history.db
+workspace.db
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+
+# Certificates and private keys
+*.p12
+*.pem
+*.key
+*.cer
+*.mobileprovision

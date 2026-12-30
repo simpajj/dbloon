@@ -96,12 +96,12 @@ Expected keys include `CFBundleIdentifier = com.dbloon.app`,
 `LSMinimumSystemVersion = 11.0`, `LSApplicationCategoryType =
 public.app-category.developer-tools`, and `CFBundleIconFile = icon.icns`.
 
-### Debug build verification output
+### Example debug build output
 
-This repository has no Apple signing identity installed (`security
-find-identity -v -p codesigning` → `0 valid identities found`), so the debug
-bundle was verified with `npx tauri build --debug` (an ad-hoc linker signature
-is produced; `--no-sign` also works for local CI):
+Without an Apple signing identity installed (`security find-identity -v -p
+codesigning` reports no valid identities), the debug bundle can be built with
+`npx tauri build --debug` (an ad-hoc linker signature is produced; `--no-sign`
+also works for local CI):
 
 ```text
 $ npx tauri build --debug
