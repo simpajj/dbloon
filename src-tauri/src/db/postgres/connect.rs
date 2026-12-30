@@ -6,6 +6,7 @@ use tokio_postgres::config::SslMode as PgSslMode;
 use tokio_postgres::tls::NoTls;
 use tokio_postgres::{CancelToken, Client, Config as PgConfig};
 
+use crate::db::postgres::ssh::SSH_TUNNEL_LOCAL_HOST;
 use crate::db::postgres::tls::PgTlsFactory;
 use crate::error::{AppError, ErrorCode};
 use crate::models::{ConnectionConfig, SslMode};
@@ -21,9 +22,13 @@ pub struct OpenedPostgres {
 
 /// Connects to PostgreSQL, starts the connection driver task, and reads the
 /// server version. Any failure aborts the connection task before returning.
+///
+/// When `ssh_tunnel_port` is supplied, the TCP connection targets the local
+/// loopback SSH forward instead of the configured PostgreSQL host/port.
 pub async fn open_postgres(
     config: &ConnectionConfig,
     password: Option<&str>,
+    ssh_tunnel_port: Option<u16>,
 ) -> Result<OpenedPostgres, AppError> {
     config.validate().map_err(AppError::invalid_request)?;
 
@@ -40,8 +45,13 @@ pub async fn open_postgres(
         ));
     };
 
-    let pg_config = build_pg_config(config, password)?;
-    let context = format!("PostgreSQL server at {host}:{port}");
+    let pg_config = build_pg_config(config, password, ssh_tunnel_port)?;
+    let context = match ssh_tunnel_port {
+        Some(local_port) => {
+            format!("PostgreSQL server at {host}:{port} via SSH tunnel on port {local_port}")
+        }
+        None => format!("PostgreSQL server at {host}:{port}"),
+    };
     let tls_mode = *ssl_mode;
     let root_cert_path = ssl_root_cert_path.as_deref();
 
@@ -103,8 +113,9 @@ pub async fn open_postgres(
 pub async fn probe_postgres(
     config: &ConnectionConfig,
     password: Option<&str>,
+    ssh_tunnel_port: Option<u16>,
 ) -> Result<String, AppError> {
-    let opened = open_postgres(config, password).await?;
+    let opened = open_postgres(config, password, ssh_tunnel_port).await?;
     opened.connection_task.abort();
     drop(opened.client);
     Ok(opened.server_version)
@@ -113,6 +124,7 @@ pub async fn probe_postgres(
 fn build_pg_config(
     config: &ConnectionConfig,
     password: Option<&str>,
+    ssh_tunnel_port: Option<u16>,
 ) -> Result<PgConfig, AppError> {
     let ConnectionConfig::Postgres {
         host,
@@ -129,10 +141,15 @@ fn build_pg_config(
         ));
     };
 
+    let (connect_host, connect_port) = match ssh_tunnel_port {
+        Some(local_port) => (SSH_TUNNEL_LOCAL_HOST, local_port),
+        None => (host.as_str(), *port),
+    };
+
     let mut pg_config = PgConfig::new();
     pg_config
-        .host(host)
-        .port(*port)
+        .host(connect_host)
+        .port(connect_port)
         .dbname(database)
         .user(username)
         .application_name("dbloon")

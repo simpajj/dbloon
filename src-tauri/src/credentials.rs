@@ -16,12 +16,22 @@ use crate::error::AppError;
 /// Keychain service name shown to the user in Keychain Access.
 pub const KEYCHAIN_SERVICE: &str = "com.dbloon.app";
 
+/// Keychain account key for the SSH password/passphrase of a connection.
+pub fn ssh_credential_key(connection_id: &str) -> String {
+    format!("ssh:{connection_id}")
+}
+
 /// Secret storage keyed by connection UUID.
 pub trait CredentialStore: Send + Sync {
     fn set_password(&self, connection_id: &str, password: &str) -> Result<(), AppError>;
     /// Returns `Ok(None)` when no password is stored for the connection.
     fn get_password(&self, connection_id: &str) -> Result<Option<String>, AppError>;
     fn delete_password(&self, connection_id: &str) -> Result<(), AppError>;
+    /// Stores an SSH password or private-key passphrase under `ssh:<id>`.
+    fn set_ssh_secret(&self, connection_id: &str, secret: &str) -> Result<(), AppError>;
+    /// Returns `Ok(None)` when no SSH secret is stored for the connection.
+    fn get_ssh_secret(&self, connection_id: &str) -> Result<Option<String>, AppError>;
+    fn delete_ssh_secret(&self, connection_id: &str) -> Result<(), AppError>;
 }
 
 trait KeyringBackend: Send + Sync {
@@ -82,58 +92,84 @@ impl<B: KeyringBackend> CachedCredentialStore<B> {
             .map_err(|_| AppError::internal("The credential cache lock was poisoned."))
     }
 
-    fn cached_password(&self, connection_id: &str) -> Result<Option<String>, AppError> {
-        Ok(self.lock_cache()?.get(connection_id).cloned())
+    fn cached_secret(&self, account: &str) -> Result<Option<String>, AppError> {
+        Ok(self.lock_cache()?.get(account).cloned())
     }
 
-    fn cache_password(&self, connection_id: &str, password: &str) -> Result<(), AppError> {
-        self.lock_cache()?
-            .insert(connection_id.to_owned(), password.to_owned());
+    fn cache_secret(&self, account: &str, secret: &str) -> Result<(), AppError> {
+        self.lock_cache()?.insert(account.to_owned(), secret.to_owned());
         Ok(())
     }
 
-    fn remove_cached_password(&self, connection_id: &str) -> Result<(), AppError> {
-        self.lock_cache()?.remove(connection_id);
+    fn remove_cached_secret(&self, account: &str) -> Result<(), AppError> {
+        self.lock_cache()?.remove(account);
         Ok(())
     }
 
-    fn set_password(&self, connection_id: &str, password: &str) -> Result<(), AppError> {
+    fn set_secret(&self, account: &str, secret: &str, label: &str) -> Result<(), AppError> {
         self.backend
-            .set_password(&self.service, connection_id, password)
+            .set_password(&self.service, account, secret)
             .map_err(|error| {
                 AppError::credential_failed(format!(
-                    "Could not save the password in the macOS Keychain: {error}"
+                    "Could not save the {label} in the macOS Keychain: {error}"
                 ))
             })?;
-        self.cache_password(connection_id, password)
+        self.cache_secret(account, secret)
     }
 
-    fn get_password(&self, connection_id: &str) -> Result<Option<String>, AppError> {
-        if let Some(password) = self.cached_password(connection_id)? {
-            return Ok(Some(password));
+    fn get_secret(&self, account: &str, label: &str) -> Result<Option<String>, AppError> {
+        if let Some(secret) = self.cached_secret(account)? {
+            return Ok(Some(secret));
         }
-        match self.backend.get_password(&self.service, connection_id) {
-            Ok(password) => {
-                self.cache_password(connection_id, &password)?;
-                Ok(Some(password))
+        match self.backend.get_password(&self.service, account) {
+            Ok(secret) => {
+                self.cache_secret(account, &secret)?;
+                Ok(Some(secret))
             }
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(error) => Err(AppError::credential_failed(format!(
-                "Could not read the saved password from the macOS Keychain: {error}"
+                "Could not read the saved {label} from the macOS Keychain: {error}"
             ))),
         }
     }
 
-    fn delete_password(&self, connection_id: &str) -> Result<(), AppError> {
-        match self.backend.delete_password(&self.service, connection_id) {
+    fn delete_secret(&self, account: &str, label: &str) -> Result<(), AppError> {
+        match self.backend.delete_password(&self.service, account) {
             Ok(()) | Err(keyring::Error::NoEntry) => {
-                self.remove_cached_password(connection_id)?;
+                self.remove_cached_secret(account)?;
                 Ok(())
             }
             Err(error) => Err(AppError::credential_failed(format!(
-                "Could not delete the saved password from the macOS Keychain: {error}"
+                "Could not delete the saved {label} from the macOS Keychain: {error}"
             ))),
         }
+    }
+
+    fn set_password(&self, connection_id: &str, password: &str) -> Result<(), AppError> {
+        self.set_secret(connection_id, password, "password")
+    }
+
+    fn get_password(&self, connection_id: &str) -> Result<Option<String>, AppError> {
+        self.get_secret(connection_id, "password")
+    }
+
+    fn delete_password(&self, connection_id: &str) -> Result<(), AppError> {
+        self.delete_secret(connection_id, "password")
+    }
+
+    fn set_ssh_secret(&self, connection_id: &str, secret: &str) -> Result<(), AppError> {
+        let account = ssh_credential_key(connection_id);
+        self.set_secret(&account, secret, "SSH credential")
+    }
+
+    fn get_ssh_secret(&self, connection_id: &str) -> Result<Option<String>, AppError> {
+        let account = ssh_credential_key(connection_id);
+        self.get_secret(&account, "SSH credential")
+    }
+
+    fn delete_ssh_secret(&self, connection_id: &str) -> Result<(), AppError> {
+        let account = ssh_credential_key(connection_id);
+        self.delete_secret(&account, "SSH credential")
     }
 }
 
@@ -170,6 +206,18 @@ impl CredentialStore for KeyringCredentialStore {
     fn delete_password(&self, connection_id: &str) -> Result<(), AppError> {
         self.inner.delete_password(connection_id)
     }
+
+    fn set_ssh_secret(&self, connection_id: &str, secret: &str) -> Result<(), AppError> {
+        self.inner.set_ssh_secret(connection_id, secret)
+    }
+
+    fn get_ssh_secret(&self, connection_id: &str) -> Result<Option<String>, AppError> {
+        self.inner.get_ssh_secret(connection_id)
+    }
+
+    fn delete_ssh_secret(&self, connection_id: &str) -> Result<(), AppError> {
+        self.inner.delete_ssh_secret(connection_id)
+    }
 }
 
 /// In-memory credential store used by unit tests.
@@ -186,6 +234,14 @@ impl MemoryCredentialStore {
             .lock()
             .ok()
             .and_then(|map| map.get(connection_id).cloned())
+    }
+
+    pub fn stored_ssh(&self, connection_id: &str) -> Option<String> {
+        let key = ssh_credential_key(connection_id);
+        self.passwords
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).cloned())
     }
 }
 
@@ -214,6 +270,32 @@ impl CredentialStore for MemoryCredentialStore {
             .lock()
             .map_err(|_| AppError::internal("Credential store lock was poisoned."))?;
         passwords.remove(connection_id);
+        Ok(())
+    }
+
+    fn set_ssh_secret(&self, connection_id: &str, secret: &str) -> Result<(), AppError> {
+        let mut passwords = self
+            .passwords
+            .lock()
+            .map_err(|_| AppError::internal("Credential store lock was poisoned."))?;
+        passwords.insert(ssh_credential_key(connection_id), secret.to_owned());
+        Ok(())
+    }
+
+    fn get_ssh_secret(&self, connection_id: &str) -> Result<Option<String>, AppError> {
+        let passwords = self
+            .passwords
+            .lock()
+            .map_err(|_| AppError::internal("Credential store lock was poisoned."))?;
+        Ok(passwords.get(&ssh_credential_key(connection_id)).cloned())
+    }
+
+    fn delete_ssh_secret(&self, connection_id: &str) -> Result<(), AppError> {
+        let mut passwords = self
+            .passwords
+            .lock()
+            .map_err(|_| AppError::internal("Credential store lock was poisoned."))?;
+        passwords.remove(&ssh_credential_key(connection_id));
         Ok(())
     }
 }

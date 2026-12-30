@@ -23,10 +23,10 @@ src-tauri/src/
 ├── lib.rs                       # Tauri builder, state management, command registration, menu/event wiring
 ├── menu.rs                      # Native macOS menu bar + menu-action event bridge
 ├── window_state.rs              # Window geometry/maximized persistence + monitor-bounds clamping
-├── state.rs                     # ConnectionManager: saved metadata JSON + live sessions + export orchestration + shutdown
+├── state.rs                     # ConnectionManager: saved metadata JSON + live sessions + SSH tunnel registry + export orchestration + shutdown
 ├── history.rs                   # Local app-private query history SQLite store (history.db)
 ├── workspace.rs                 # Local workspace tabs + connection-independent workbooks SQLite store (workspace.db)
-├── credentials.rs               # CredentialStore trait + macOS Keychain (keyring) store
+├── credentials.rs               # CredentialStore trait + macOS Keychain (keyring) store for DB passwords and `ssh:<id>` secrets
 ├── error.rs                     # AppError, ErrorCode, driver-error -> IPC error mapping
 │
 ├── models/                      # Shared IPC models (single source of truth; ts-rs exported)
@@ -60,6 +60,7 @@ src-tauri/src/
 │   ├── postgres/
 │   │   ├── mod.rs
 │   │   ├── connect.rs           # Config building, connect, connection future supervision
+│   │   ├── ssh.rs               # Native /usr/bin/ssh tunnel lifecycle, askpass helper, error mapping, validation
 │   │   ├── tls.rs               # PgTlsFactory: SslMode -> MakeTlsConnect (rustls / NoTls)
 │   │   ├── session.rs           # pg_stat_activity inspection + pg_cancel/terminate backend
 │   │   ├── schema.rs            # pg_catalog introspection
@@ -249,6 +250,8 @@ pub enum ConnectionConfig {
         environment: ConnectionEnvironment, // defaults to None for legacy connections.json
         #[serde(default)]
         read_only: bool,                    // guardrail: blocks inline edits, confirms mutating SQL, sets PG session read-only
+        #[serde(default)]
+        ssh: Option<SshConfig>,             // optional SSH bastion tunnel; legacy files default to None
     },
     Sqlite {
         id: ConnectionId,
@@ -278,6 +281,27 @@ pub struct ConnectionTestResult {
     pub server_version: String,
     pub latency_ms: u64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum SshAuthMethod {
+    Key,
+    Password,
+    #[default]
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfig {
+    pub enabled: bool,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,                      // defaults to 22
+    pub username: String,
+    pub auth_method: SshAuthMethod,     // key | password | agent
+    pub private_key_path: Option<String>,
+}
 ```
 
 ```ts
@@ -301,6 +325,7 @@ export type ConnectionConfig =
       connectTimeoutMs: number;
       environment: ConnectionEnvironment;
       readOnly: boolean; // read-only guardrail
+      ssh: SshConfig | null;
     }
   | {
       driver: "sqlite";
@@ -325,11 +350,22 @@ export type ConnectionTestResult = {
   serverVersion: string;
   latencyMs: number;
 };
+
+export type SshAuthMethod = "key" | "password" | "agent";
+
+export type SshConfig = {
+  enabled: boolean;
+  host: string;
+  port: number; // default 22
+  username: string;
+  authMethod: SshAuthMethod;
+  privateKeyPath: string | null;
+};
 ```
 
-`environment` defaults to `"none"` and `readOnly` (PostgreSQL guardrail) defaults to `false` via `#[serde(default)]`, so legacy `connections.json` files without those keys load cleanly. Environment colors are derived in the UI (production red/rose, staging amber, local emerald) rather than persisted as a separate color field. `ConnectionInfo.readOnly` reflects either SQLite's driver-level flag or the PostgreSQL guardrail flag.
+`environment` defaults to `"none"`, `readOnly` (PostgreSQL guardrail) defaults to `false`, and `ssh` defaults to `null` via `#[serde(default)]`, so legacy `connections.json` files without those keys load cleanly. Environment colors are derived in the UI (production red/rose, staging amber, local emerald) rather than persisted as a separate color field. `ConnectionInfo.readOnly` reflects either SQLite's driver-level flag or the PostgreSQL guardrail flag. When `ssh` is present, `port` defaults to `22` and `authMethod` defaults to `"agent"` for partial legacy objects. `privateKeyPath` is non-secret metadata; SSH passwords and private-key passphrases are never fields on `SshConfig` or `ConnectionConfig`.
 
-**Passwords are not part of `ConnectionConfig`.** Saved connection metadata (non-secret fields) is persisted as JSON in the Tauri app config directory (`connections.json`). PostgreSQL passwords are stored in the macOS Keychain via the `keyring` crate, keyed by the connection UUID, and are supplied separately to `save_connection` / `test_connection`; they are never returned to the frontend, logged, or written to the metadata JSON. A missing password is allowed (e.g. trust auth); an unsaved test can supply `passwordOverride`. `KeyringCredentialStore` keeps a per-process in-memory cache keyed by connection UUID: a successful Keychain read seeds the cache (so connect/test/reconnect flows in one app run do not re-open the Keychain for that connection), and a successful save updates it directly (so connecting right after saving does not read the Keychain back). Deletes remove the cached entry. The cache is never persisted; each new app process reads the Keychain again on first use. On ad-hoc signed development builds macOS may still show its Keychain authorization dialog on that first read after a rebuild because the binary's code signature/ACL no longer matches the existing item; signed release builds prompt only until the user grants the app access (e.g. Always Allow).
+**Passwords and SSH secrets are not part of `ConnectionConfig`.** Saved connection metadata (non-secret fields) is persisted as JSON in the Tauri app config directory (`connections.json`). PostgreSQL passwords are stored in the macOS Keychain via the `keyring` crate, keyed by the connection UUID, and are supplied separately to `save_connection` / `test_connection`; they are never returned to the frontend, logged, or written to the metadata JSON. SSH passwords and private-key passphrases use a separate Keychain account key convention, `ssh:<connection_id>`, within the same service (`com.dbloon.app`), and are supplied through `sshSecret` / `sshSecretOverride`. Saving with `sshSecret: null` preserves an existing saved secret; switching the connection to SSH-disabled, agent auth, or SQLite clears the stale `ssh:<id>` item; deleting a connection removes both the database password and SSH secret. A missing database password is allowed (e.g. trust auth); an unsaved test can supply `passwordOverride` / `sshSecretOverride`. `KeyringCredentialStore` keeps a per-process in-memory cache keyed by the exact Keychain account (connection UUID or `ssh:<id>`): a successful Keychain read seeds the cache (so connect/test/reconnect flows in one app run do not re-open the Keychain for that connection), and a successful save updates it directly (so connecting right after saving does not read the Keychain back). Deletes remove the cached entry. The cache is never persisted; each new app process reads the Keychain again on first use. On ad-hoc signed development builds macOS may still show its Keychain authorization dialog on that first read after a rebuild because the binary's code signature/ACL no longer matches the existing item; signed release builds prompt only until the user grants the app access (e.g. Always Allow).
 
 ### 4.2 Schema
 
@@ -970,6 +1006,7 @@ pub async fn save_connection(
     state: State<'_, Arc<ConnectionManager>>,
     config: ConnectionConfig,
     password: Option<String>,
+    ssh_secret: Option<String>,
 ) -> Result<ConnectionConfig, AppError>;
 
 #[tauri::command]
@@ -983,6 +1020,7 @@ pub async fn test_connection(
     state: State<'_, Arc<ConnectionManager>>,
     config: ConnectionConfig,
     password_override: Option<String>,
+    ssh_secret_override: Option<String>,
 ) -> Result<ConnectionTestResult, AppError>;
 
 #[tauri::command]
@@ -1219,11 +1257,11 @@ pub fn workbook_reorder_queries(
 | Command | Behavior |
 |---|---|
 | `list_connections` | Returns all saved non-secret `ConnectionConfig`s sorted by name (then id). No live-session or secret data. |
-| `save_connection` | Creates or updates saved metadata. Empty `id` → generated UUID v4; non-empty must parse as UUID. If `password` is supplied for PostgreSQL it is stored in the Keychain keyed by that UUID; `password: null` preserves an existing saved password; SQLite with a password is `invalidRequest`. Returns the saved config (with generated id if applicable). |
-| `delete_connection` | Idempotent. Closes an active session, removes saved metadata (persisting the JSON change), and deletes the Keychain credential. |
-| `test_connection` | Tests an unsaved/saved config without registering a session or mutating metadata. `passwordOverride` wins; otherwise a stored Keychain password for `config.id` is used. SQLite probing never creates a missing file. Returns server version and latency, or structured `connectionFailed`. |
-| `connect` | Connects a saved connection by id using saved metadata and its Keychain password (if any), then registers the live session. Already connected → returns existing `ConnectionInfo`. Concurrent connect for the same id → `connectionBusy`. SQLite honors `readOnly` / `createIfMissing` (opening `SQLITE_OPEN_READ_ONLY` when read-only). PostgreSQL sessions opened from a `readOnly`-flagged config execute `SET default_transaction_read_only = on` and report `ConnectionInfo.readOnly = true`. |
-| `disconnect` | Idempotent: closes every live `(connection_id, database)` session for id; saved metadata and credentials remain. No-op for unknown IDs. |
+| `save_connection` | Creates or updates saved metadata. Empty `id` → generated UUID v4; non-empty must parse as UUID. If `password` is supplied for PostgreSQL it is stored in the Keychain keyed by that UUID; `password: null` preserves an existing saved password; SQLite with a password is `invalidRequest`. If `sshSecret` is supplied while the SSH tunnel is enabled with password or key auth it is stored under `ssh:<connection UUID>`; `sshSecret: null` preserves an existing SSH secret; supplying an SSH secret for disabled/agent/SQLite configs is `invalidRequest`, and saving disabled/agent/SQLite configs clears any stale `ssh:<id>` item. Returns the saved config (with generated id if applicable). |
+| `delete_connection` | Idempotent. Closes active sessions and any cached SSH tunnel, removes saved metadata (persisting the JSON change), and deletes both the database Keychain credential and `ssh:<id>` secret. |
+| `test_connection` | Tests an unsaved/saved config without registering a session or mutating metadata. `passwordOverride` / `sshSecretOverride` win; otherwise stored Keychain credentials for `config.id` are used. When SSH is enabled, opens a temporary tunnel, probes through it, and kills/drops the tunnel on both success and error paths. SQLite probing never creates a missing file. Returns server version and latency, or structured `connectionFailed` (including SSH bastion/auth/host-key/bind failures). |
+| `connect` | Connects a saved connection by id using saved metadata and its Keychain password (if any), then registers the live session. For SSH-tunneled PostgreSQL connections, lazily starts or reuses one cached tunnel per connection id and connects `tokio-postgres` to the tunnel's loopback port (TLS still uses the configured PostgreSQL SSL mode/hostname policy). Already connected → returns existing `ConnectionInfo`. Concurrent connect for the same id → `connectionBusy`. SQLite honors `readOnly` / `createIfMissing` (opening `SQLITE_OPEN_READ_ONLY` when read-only). PostgreSQL sessions opened from a `readOnly`-flagged config execute `SET default_transaction_read_only = on` and report `ConnectionInfo.readOnly = true`. |
+| `disconnect` | Idempotent: closes every live `(connection_id, database)` session and monitoring session for id and kills/drops the cached SSH tunnel; saved metadata and credentials remain. No-op for unknown IDs. |
 | `list_databases` | Lists selectable databases: PostgreSQL queries `pg_database` where `datistemplate = false AND datallowconn = true ORDER BY datname`; SQLite returns `["main"]`. Database switching uses a lazily opened/reused session keyed by `(connectionId, databaseName)`, never `USE <db>`. |
 | `pg_list_sessions` *(implemented)* | PostgreSQL only; SQLite (or unknown connections) returns a clean `unsupported` / `connectionNotFound` error. Uses a dedicated monitoring connection (keyed by `(connectionId, databaseName)`, lazily opened from saved config + Keychain and closed on disconnect/delete/shutdown) so inspection works while a user query is in flight. Queries `pg_stat_activity`, augments with `pg_blocking_pids(pid)` when available (empty array fallback), excludes only the monitoring backend itself (`a.pid <> pg_backend_pid()`), and orders blocked, active, idle-in-transaction, then longest-running sessions first. Idle sessions are included by default (the UI hides them optionally). `durationMs` is exact elapsed milliseconds as a string. |
 | `pg_cancel_backend` *(implemented)* | PostgreSQL only; SQLite → `unsupported`. Validates `pid > 0` (`invalidRequest`), then runs `SELECT pg_catalog.pg_cancel_backend($1)` on the monitoring connection and returns the boolean result. Permission/role failures surface as `queryFailed` with PostgreSQL SQLSTATE preserved (e.g. `42501`). |
@@ -1244,7 +1282,7 @@ pub fn workbook_reorder_queries(
 | `history_clear` *(implemented)* | Deletes all history, or only rows for optional `connectionId`; returns the number of removed entries. |
 | `query_export` *(implemented)* | Validates non-empty `queryId`, SQL, and destination path; waits briefly (up to 5s) behind an in-flight schema operation, then claims the same per-session single execution slot and registers `queryId` in `active_queries` (duplicate/active/busy → `invalidRequest`/`connectionBusy`) so `query_cancel(queryId)` cancels it. Streams rows from the live driver directly to a sibling temporary file via a 64 KiB buffered writer, with no `DEFAULT_ROW_CAP`/`MAX_ROW_CAP` limit, then atomically renames to `destinationPath` on success. CSV/JSON/JSONL formatting preserves `CellValue` precision (see §6.9). Cancellation returns `QueryExportResult { canceled: true, bytesWritten: 0 }`; both cancellation and errors remove the temporary/partial file. SQL/prepare/stream errors return `AppError` (`queryFailed`); file I/O errors return `storageFailed`. |
 
-Tauri argument names on the JS side: `connectionId`, `databaseName`, `pid`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`, `format`, `destinationPath`, `search`, `limit`, `id`, `tabs`, `activeTabId`, `workbookId`, `queryId`, `queryIds`, `title`, `sql`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
+Tauri argument names on the JS side: `connectionId`, `databaseName`, `pid`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`, `sshSecret`, `sshSecretOverride`, `format`, `destinationPath`, `search`, `limit`, `id`, `tabs`, `activeTabId`, `workbookId`, `queryId`, `queryIds`, `title`, `sql`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
 
 EXPLAIN adds no backend commands: the frontend wraps the extracted statement in driver-specific EXPLAIN syntax and sends it through the existing `query_execute` / `query_cancel` pipeline.
 
@@ -1257,14 +1295,24 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 export const listConnections = () =>
   invoke<ConnectionConfig[]>("list_connections");
 
-export const saveConnection = (config: ConnectionConfig, password: string | null) =>
-  invoke<ConnectionConfig>("save_connection", { config, password });
+export const saveConnection = (
+  config: ConnectionConfig,
+  password: string | null,
+  sshSecret: string | null,
+) => invoke<ConnectionConfig>("save_connection", { config, password, sshSecret });
 
 export const deleteConnection = (connectionId: ConnectionId) =>
   invoke<void>("delete_connection", { connectionId });
 
-export const testConnection = (config: ConnectionConfig, passwordOverride: string | null) =>
-  invoke<ConnectionTestResult>("test_connection", { config, passwordOverride });
+export const testConnection = (
+  config: ConnectionConfig,
+  passwordOverride: string | null,
+  sshSecretOverride: string | null,
+) => invoke<ConnectionTestResult>("test_connection", {
+  config,
+  passwordOverride,
+  sshSecretOverride,
+});
 
 export const connect = (connectionId: ConnectionId) =>
   invoke<ConnectionInfo>("connect", { connectionId });
@@ -1394,7 +1442,7 @@ pub struct AppState {
 - Locks are never held while awaiting I/O or sending on an IPC channel.
 - Each session has a `busy_query: Mutex<Option<QueryId>>` enforcing **one in-flight user query/execution** and a `schema_lock: tokio::sync::Mutex<()>` serializing brief schema operations (`schema_get_*`, `list_databases`). User executions wait up to 5s for an in-flight schema operation before claiming `busy_query`; a second user execution while `busy_query` is held rejects immediately with `connectionBusy` (messages name the connection rather than its UUID).
 - `ActiveQuery` stores the connection ID and a driver cancellation handle plus a shared "cancel requested" flag. It is inserted before execution starts and removed by an RAII cleanup guard on every exit path (success, error, cancellation, panic unwinding, dropped channel).
-- Disconnect removes every `(connection_id, database)` session for that connection and triggers cancellation/shutdown. Application exit does the same for all sessions.
+- Disconnect removes every `(connection_id, database)` session for that connection, closes its monitoring sessions, kills/drops its cached SSH tunnel, and triggers cancellation/shutdown. Application exit does the same for all sessions and drains/kills every cached SSH tunnel.
 - `ConnectionManager.active` is keyed by `SessionKey { connection_id, database }`; synchronous operations (`start_query`) require the tab database session to exist, while async commands (`query_execute`, `schema_*`, `execute_batch_update`, `query_export`, `list_databases`) lazily open/reuse the requested database session if another session for the connection is already connected. A session's schema node registry is isolated per database, and `disconnect`/`delete_connection`/`shutdown` drain all sessions for the connection.
 
 ### 6.2 Per-connection actors
@@ -1594,6 +1642,25 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 **Frontend (`components/sessions/SessionsModal.tsx`, `components/layout/Sidebar.tsx`, `utils/sessions.ts`, `api/sessions.ts`).** A **Sessions** button appears next to **Disconnect** in the sidebar only for connected PostgreSQL connections. It opens a wide modal with a compact sortable table (`PID`, color-coded `State` pill, `Duration`, `User`, `Database`, `App`, `Wait / Blocking PIDs`, truncated `Query`, per-row `Cancel`/`Terminate` actions). Clicking a row reveals the full SQL text and session metadata. Waiting/blocked sessions are red, `idle in transaction` is amber, active is green, and plain idle is muted. Controls: **Refresh**, auto-refresh (`Off` / `2s` / `5s`; timer is cleared on unmount so it pauses when the modal closes), **Hide idle** (on by default; only plain `idle` rows are hidden, `idle in transaction` is retained), and a case-insensitive filter over user, database, app, and query text. `utils/sessions.ts` holds the pure filtering/sorting/formatting/tone helpers. **Cancel** calls `pg_cancel_backend`; **Terminate** first opens a dedicated confirmation modal (replacing the table view; `Esc` returns to the list) that shows the target PID/state/user/database/app/duration/query and prominently warns for `production` connections and read-only connections before calling `pg_terminate_backend`. Errors render inline through `ErrorBanner`; SQLSTATE `42501` adds a note that inspecting/cancelling other roles requires a superuser or `pg_signal_backend` membership.
 
+### 6.21 SSH Tunneling for PostgreSQL
+
+**Configuration and secrets.** PostgreSQL `ConnectionConfig` variants carry an optional `ssh: SshConfig | null` with `enabled`, `host`, `port` (default `22`), `username`, `authMethod` (`key` / `password` / `agent`), and `privateKeyPath`. Legacy `connections.json` files without `ssh` deserialize as `None`. Non-secret SSH metadata is persisted in `connections.json`; the SSH password or private-key passphrase is stored only in the macOS Keychain under account key `ssh:<connection_id>` via `keyring` and is passed separately through `save_connection` / `test_connection` (`sshSecret` / `sshSecretOverride`). The connection dialog keeps these secrets in local component state only and never writes them to the draft config or Zustand store.
+
+**Tunnel implementation (`db/postgres/ssh.rs`).** Tunnels use the native macOS `/usr/bin/ssh` client (Option A, no extra SSH dependency) with:
+
+- an ephemeral loopback port reserved by binding `127.0.0.1:0` and released for `ssh -N -L [IP_ADDRESS]:<local_port>:<db_host>:<db_port>`; the target PostgreSQL host/port in `-L` is IPv6-bracketed safely;
+- `-o ExitOnForwardFailure=yes`, `-o ServerAliveInterval=30`, `-o ServerAliveCountMax=3`, `-o ConnectTimeout=<seconds>`, and `-o NumberOfPasswordPrompts=1`;
+- auth-method-specific flags: `agent` uses `BatchMode=yes` + `PreferredAuthentications=publickey` and inherits `~/.ssh/config`/ssh-agent/Keychain keys/hardware keys; `key` uses `-i <privateKeyPath>` + `IdentitiesOnly=yes`; `password` disables pubkey and enables password/keyboard-interactive; key/password auth with a supplied secret disables `BatchMode` so askpass can run.
+- When a password or key passphrase is supplied, a short-lived `0700` askpass helper script (containing no secret) is created in a random temp directory and referenced with `SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force`; the secret itself is passed only through the child process environment (`DBLOON_SSH_SECRET`), never on argv or disk. The helper directory is removed on drop/shutdown.
+
+`SshTunnel::start` waits for the ssh child to authenticate and accept a loopback connection before returning; any early exit, spawn error, local bind error, or timeout kills/reaps the child and removes temporary files before returning `AppError` with code `connectionFailed`. Error messages are sanitized (secrets redacted) and classified for host-key mismatch, authentication failure, local port bind failure, unreachable bastion/DNS, and private-key load errors; optional `detail`/`hint` fields carry sanitized guidance. Invalid SSH host/port/username/key paths are rejected as `invalidRequest` before spawning.
+
+**Lifecycle and reuse.** `ConnectionManager` keeps one cached `SshTunnel` per `connection_id` (`ssh_tunnels` map guarded by a short std mutex; creation is serialized by an async start lock so concurrent lazy database opens cannot spawn duplicate ssh children). The tunnel's fingerprint covers bastion settings plus the target PostgreSQL host/port; an incompatible or dead tunnel is shut down and replaced. Every lazy per-database session and every monitoring connection opened under the same `connection_id` reuses that tunnel's local port, and `db/postgres/connect.rs` points `tokio-postgres` at `[IP_ADDRESS]:<local_port>` while keeping the configured TLS mode/root certificate and original hostname context. `test_connection` always starts a temporary tunnel (never registered in `connection_manager.ssh_tunnels`) and drops it after the probe completes, on both success and error.
+
+**Cleanup guarantees.** `SshTunnel` owns the ssh child and kills + reaps it on drop; `shutdown()` is idempotent. `disconnect` and `delete_connection` close all user/monitor sessions and then kill/remove the connection's tunnel. Session invalidation or a failed PostgreSQL open closes the tunnel if no live session/monitor remains for that connection. `ConnectionManager::shutdown` (window close/exit) drains all cached tunnels and kills each child, and failed `SshTunnel::start` paths kill any spawned child. No ssh child or loopback listener outlives its connection session or app shutdown; a dropped session/tunnel leaves no askpass directory behind.
+
+**UI.** The connection dialog has a collapsible **SSH Tunnel** section for PostgreSQL with a **Use SSH tunnel** toggle, bastion `Host`/`Port` (default 22)/`Username`, auth selector (`SSH Agent`, `Private Key`, `Password`), native private-key file picker via `tauri-plugin-dialog` (`dialog:allow-open`), and optional passphrase/password fields. The sidebar connection switcher shows a subtle `SSH` badge for connections with `ssh.enabled`.
+
 ## 7. Data-safety invariants to test
 
 - `CellValue` serialization tests: `INT8::MAX`/`MIN`, arbitrary-precision `NUMERIC`, SQLite `i64::MAX`/`MIN` must appear as JSON **strings** inside tagged cells, never JSON numbers.
@@ -1623,6 +1690,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 - macOS polish tests: menu action id ↔ serialization round-trips, menu event payload parsing, keyboard-to-action mapping, per-action duplicate suppression, window geometry clamping/recentering for disconnected monitors and corrupt-state rejection, and `ConnectionManager::shutdown` cancelling an active query and closing all sessions idempotently.
 - Parameter binding tests: frontend `utils/params.ts` covers named `:param`, positional `$1`, deduplication/order, and ignoring `::cast`, `:=`, strings, comments, quoted identifiers, and dollar quotes; Rust unit tests cover placeholder scanning/rewriting and binding validation; SQLite integration tests execute parameterized queries with `i64::MAX`, `NULL`, and quote-containing text, verifying `:name` inside string literals/comments is ignored and missing bindings reject with `invalidRequest`.
 - Live session / lock viewer tests: Rust tests verify `pg_list_sessions` / `pg_cancel_backend` / `pg_terminate_backend` reject SQLite connections with a clean `unsupported` error and unknown connections with `connectionNotFound`, and verify `PgSessionInfo` serializes camelCase fields with explicit nulls, `blockingPids`, and string `durationMs`. Frontend tests cover hide-idle filtering (retaining `idle in transaction`), search across user/database/app/query, numeric duration sorting with nulls last, state-tone classification (blocked/waiting, active, idle in transaction, idle), and duration formatting.
+- SSH tunneling tests: legacy `connections.json` without `ssh` deserializes cleanly with `ssh = None`; `SshConfig` serialization excludes password/passphrase/secret fields; SSH port/auth-method defaults apply; `build_ssh_args`/validation reject port 0, empty/invalid hosts and usernames, missing key paths, and invalid local/target ports while producing safe `-N -L ...` arguments (including IPv6 bracketing and auth-specific flags); SSH secrets are stored under `ssh:<connection_id>` separately from metadata and database passwords, preserved when omitted, and cleared when disabled/agent/deleted.
 
 ## 8. Out of scope
 
@@ -1634,7 +1702,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 ## 9. Current implementation
 
-- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, live PostgreSQL session/lock inspection with backend cancel/terminate, schema introspection, DDL reconstruction/viewing, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
-- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting, connection management with environment badges and read-only guardrails, Keychain-backed credential prompts, lazy per-database schema browsing, live PostgreSQL sessions/lock viewer with auto-refresh and confirmation-guarded backend cancel/terminate, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, a per-tab column quick-filter bar with cached-column suggestions, parameter prompt with per-tab last-used values, persistent tabs, workbooks, and a native macOS menu bar.
+- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords and `ssh:<id>` secrets in the macOS Keychain via `keyring`, native `/usr/bin/ssh` tunnels for PostgreSQL connections, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, live PostgreSQL session/lock inspection with backend cancel/terminate, schema introspection, DDL reconstruction/viewing, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
+- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting, connection management with environment badges, read-only guardrails, and collapsible SSH tunnel settings plus sidebar SSH badges, Keychain-backed credential prompts, lazy per-database schema browsing, live PostgreSQL sessions/lock viewer with auto-refresh and confirmation-guarded backend cancel/terminate, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, a per-tab column quick-filter bar with cached-column suggestions, parameter prompt with per-tab last-used values, persistent tabs, workbooks, and a native macOS menu bar.
 - **Desktop integration:** macOS menu actions and shortcuts, persisted window geometry, graceful shutdown that cancels active work, and `.app`/`.dmg` packaging documented in `PACKAGING.md`.
 - **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, parameter binding/rewriting, schema introspection, mixed atomic batch INSERT/UPDATE/DELETE writes and rollback, read-only rejection, history, export, workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, parameter detection/input conversion, editability, quick-filter SQL rewriting/validation, staged edits/inserts/deletes, mixed SQL diff previews, Copy-as SQL, SQL formatting (PostgreSQL/SQLite dialects, dollar-quoted bodies, placeholders, graceful fallback), EXPLAIN parsing, quick switcher, export flows, tabs, and workbooks.

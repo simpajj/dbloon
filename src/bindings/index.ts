@@ -31,6 +31,8 @@ export type { RowInsert } from "./RowInsert";
 export type { RowUpdate } from "./RowUpdate";
 export type { SchemaNode } from "./SchemaNode";
 export type { SchemaNodeKind } from "./SchemaNodeKind";
+export type { SshAuthMethod } from "./SshAuthMethod";
+export type { SshConfig } from "./SshConfig";
 export type { SslMode } from "./SslMode";
 export type { UpdateAssignment } from "./UpdateAssignment";
 export type { Workbook } from "./Workbook";

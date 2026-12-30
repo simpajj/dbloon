@@ -43,6 +43,7 @@ const postgresConfig: ConnectionConfig = {
   connectTimeoutMs: 5000,
   environment: "none",
   readOnly: false,
+  ssh: null,
 };
 
 const postgresSession: ConnectionInfo = {

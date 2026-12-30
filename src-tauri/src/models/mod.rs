@@ -15,7 +15,7 @@ pub mod workspace;
 
 pub use connection::{
     ConnectionConfig, ConnectionEnvironment, ConnectionId, ConnectionInfo, ConnectionTestResult,
-    DbDriver, SslMode,
+    DbDriver, SshAuthMethod, SslMode, SshConfig,
 };
 pub use export::{ExportFormat, QueryExportResult};
 pub use query::QueryParam;

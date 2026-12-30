@@ -24,6 +24,7 @@ function defaultPostgresConfig(): ConnectionConfig {
     connectTimeoutMs: 5000,
     environment: "none",
     readOnly: false,
+    ssh: null,
   };
 }
 
@@ -51,11 +52,19 @@ export type ConnectionsState = {
   openCreateDialog: () => void;
   openEditDialog: (config: ConnectionConfig) => void;
   closeDialog: () => void;
-  save: (config: ConnectionConfig, password: string | null) => Promise<ConnectionConfig>;
+  save: (
+    config: ConnectionConfig,
+    password: string | null,
+    sshSecret: string | null,
+  ) => Promise<ConnectionConfig>;
   remove: (connectionId: ConnectionId) => Promise<void>;
   connect: (connectionId: ConnectionId) => Promise<ConnectionInfo>;
   disconnect: (connectionId: ConnectionId) => Promise<void>;
-  test: (config: ConnectionConfig, passwordOverride: string | null) => Promise<ConnectionTestResult>;
+  test: (
+    config: ConnectionConfig,
+    passwordOverride: string | null,
+    sshSecretOverride: string | null,
+  ) => Promise<ConnectionTestResult>;
   clearOperationError: () => void;
 };
 
@@ -103,10 +112,10 @@ export const useConnectionsStore = create<ConnectionsState>((set, get) => ({
     set({ dialog: null });
   },
 
-  save: async (config, password) => {
-    // Password is passed straight through to the backend (Keychain) and is
-    // never stored in frontend state.
-    const saved = await api.saveConnection(config, password);
+  save: async (config, password, sshSecret) => {
+    // Passwords and SSH secrets are passed straight through to the backend
+    // (Keychain) and are never stored in frontend state.
+    const saved = await api.saveConnection(config, password, sshSecret);
     set((state) => {
       const exists = state.configs.some((item) => item.id === saved.id);
       const configs = exists
@@ -184,7 +193,8 @@ export const useConnectionsStore = create<ConnectionsState>((set, get) => ({
     }
   },
 
-  test: (config, passwordOverride) => api.testConnection(config, passwordOverride),
+  test: (config, passwordOverride, sshSecretOverride) =>
+    api.testConnection(config, passwordOverride, sshSecretOverride),
 
   clearOperationError: () => set({ operationError: null }),
 }));

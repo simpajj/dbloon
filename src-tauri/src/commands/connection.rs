@@ -24,16 +24,18 @@ pub fn list_connections(state: ManagerState<'_>) -> Result<Vec<ConnectionConfig>
     state.list_connections()
 }
 
-/// Creates or updates saved metadata and optionally saves the password in the
-/// macOS Keychain (keyed by the connection UUID).
+/// Creates or updates saved metadata and optionally saves the PostgreSQL
+/// password and SSH password/passphrase in the macOS Keychain (keyed by the
+/// connection UUID and `ssh:<connection UUID>` respectively).
 #[tauri::command]
 pub async fn save_connection(
     state: ManagerState<'_>,
     config: ConnectionConfig,
     password: Option<String>,
+    ssh_secret: Option<String>,
 ) -> Result<ConnectionConfig, AppError> {
     let manager = Arc::clone(&state);
-    run_blocking(move || manager.save_connection(config, password)).await
+    run_blocking(move || manager.save_connection(config, password, ssh_secret)).await
 }
 
 /// Deletes saved metadata, closes an active session, and deletes the Keychain
@@ -48,15 +50,19 @@ pub async fn delete_connection(
 }
 
 /// Tests a connection configuration without saving or registering a session.
-/// `password_override` takes precedence over any saved Keychain password.
+/// `password_override` and `ssh_secret_override` take precedence over any
+/// saved Keychain credentials.
 #[tauri::command]
 pub async fn test_connection(
     state: ManagerState<'_>,
     config: ConnectionConfig,
     password_override: Option<String>,
+    ssh_secret_override: Option<String>,
 ) -> Result<ConnectionTestResult, AppError> {
     let manager = Arc::clone(&state);
-    manager.test_connection(config, password_override).await
+    manager
+        .test_connection(config, password_override, ssh_secret_override)
+        .await
 }
 
 /// Opens and registers a saved connection. Calling this for an already-connected

@@ -135,6 +135,7 @@ mod tests {
                     environment: crate::models::ConnectionEnvironment::None,
                 },
                 None,
+                None,
             )
             .expect("save connection");
         let id = saved.id().to_owned();

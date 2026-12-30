@@ -22,6 +22,10 @@ import {
 } from "../../utils/environment";
 import { quoteIdentifier } from "../../utils/sql";
 
+function isSshTunneled(config: ConnectionConfig): boolean {
+  return config.driver === "postgres" && !!config.ssh?.enabled;
+}
+
 export function Sidebar() {
   const titlebarOverlay = isTauri();
   const configs = useConnectionsStore((state) => state.configs);
@@ -190,7 +194,7 @@ export function Sidebar() {
     setTestResult(null);
     setTestError(null);
     try {
-      const result = await test(activeConfig, null);
+      const result = await test(activeConfig, null, null);
       setTestResult(result);
     } catch (caught) {
       setTestError(normalizeAppError(caught));
@@ -329,6 +333,11 @@ export function Sidebar() {
                       {activeConfig.name || "Untitled"} —{" "}
                       {activeConfig.driver === "postgres" ? "PostgreSQL" : "SQLite"}
                     </span>
+                    {isSshTunneled(activeConfig) ? (
+                      <span className="shrink-0 rounded-[3px] border border-border-strong px-1 py-[0.5px] text-[8.5px] font-semibold uppercase tracking-[0.05em] text-muted">
+                        SSH
+                      </span>
+                    ) : null}
                     {isAlertEnvironment(environment) ||
                     environment === "local" ? (
                       <span
@@ -436,6 +445,11 @@ export function Sidebar() {
                       {config.name || "Untitled"} —{" "}
                       {config.driver === "postgres" ? "PostgreSQL" : "SQLite"}
                     </span>
+                    {isSshTunneled(config) ? (
+                      <span className="shrink-0 rounded-[3px] border border-border-strong px-1 py-[0.5px] text-[8.5px] font-semibold uppercase tracking-[0.05em] text-muted">
+                        SSH
+                      </span>
+                    ) : null}
                     {environment !== "none" ? (
                       <span
                         className={`shrink-0 rounded-[3px] border px-1 py-[0.5px] text-[8.5px] font-semibold uppercase tracking-[0.05em] ${presentation.pillClass}`}

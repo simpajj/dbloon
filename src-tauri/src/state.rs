@@ -16,6 +16,7 @@ use crate::credentials::CredentialStore;
 use crate::db::cancel::{ActiveQuery, CancelFlag, CancelHandle};
 use crate::db::export::{temporary_export_path, TempExportGuard};
 use crate::db::postgres::connect::{open_postgres, probe_postgres};
+use crate::db::postgres::ssh::SshTunnel;
 use crate::db::schema::{NodeKey, NodeRegistry};
 use crate::db::sqlite::connect::{open_sqlite, probe_sqlite};
 use crate::db::{ActiveConnection, DriverOutcome, PostgresSession, SqliteSession};
@@ -26,7 +27,7 @@ use crate::models::{
     BatchUpdateRequest, BatchUpdateResult, ColumnMeta, ConnectionConfig, ConnectionId,
     ConnectionInfo, ConnectionTestResult, DbDriver, ExportFormat, ForeignKeyMeta,
     HistoryStatus, PgSessionInfo, QueryExportResult, QueryHistoryEntry, RelationInfo, SchemaNode,
-    Workbook, WorkbookQuery, WorkspaceTab,
+    SshAuthMethod, Workbook, WorkbookQuery, WorkspaceTab,
 };
 use crate::workspace::{WorkspaceStore, WORKSPACE_FILE_NAME};
 
@@ -49,6 +50,11 @@ struct ConnectionFile {
 struct SessionKey {
     connection_id: ConnectionId,
     database: String,
+}
+
+struct ManagedSshTunnel {
+    tunnel: Arc<SshTunnel>,
+    fingerprint: String,
 }
 
 struct ActiveSession {
@@ -237,6 +243,12 @@ pub struct ConnectionManager {
     monitors: Mutex<HashMap<SessionKey, Arc<ActiveSession>>>,
     connecting: Mutex<HashSet<SessionKey>>,
     active_queries: Arc<Mutex<HashMap<QueryId, ActiveQuery>>>,
+    /// One SSH tunnel per connection ID, reused by every lazy per-database
+    /// session and monitoring connection opened under that connection.
+    ssh_tunnels: Mutex<HashMap<ConnectionId, ManagedSshTunnel>>,
+    /// Serializes tunnel creation so concurrent database sessions cannot spawn
+    /// duplicate ssh children for the same connection.
+    ssh_tunnel_start_lock: tokio::sync::Mutex<()>,
 }
 
 impl ConnectionManager {
@@ -258,6 +270,8 @@ impl ConnectionManager {
             monitors: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
             active_queries: Arc::new(Mutex::new(HashMap::new())),
+            ssh_tunnels: Mutex::new(HashMap::new()),
+            ssh_tunnel_start_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -382,6 +396,7 @@ impl ConnectionManager {
         &self,
         mut config: ConnectionConfig,
         password: Option<String>,
+        ssh_secret: Option<String>,
     ) -> Result<ConnectionConfig, AppError> {
         let connection_id = if config.id().trim().is_empty() {
             Uuid::new_v4().to_string()
@@ -399,11 +414,30 @@ impl ConnectionManager {
             ));
         }
 
+        let ssh_accepts_secret = matches!(
+            &config,
+            ConnectionConfig::Postgres { ssh: Some(ssh), .. }
+                if ssh.enabled && !matches!(ssh.auth_method, SshAuthMethod::Agent)
+        );
+        if ssh_secret.is_some() && !ssh_accepts_secret {
+            return Err(AppError::invalid_request(
+                "SSH passwords or passphrases are only used when the SSH tunnel is enabled with password or key authentication.",
+            ));
+        }
+
         if let Some(password) = password {
             self.credentials.set_password(&connection_id, &password)?;
         } else if matches!(config, ConnectionConfig::Sqlite { .. }) {
             // Clean up a credential if this UUID was previously a PostgreSQL connection.
             self.credentials.delete_password(&connection_id)?;
+        }
+
+        if let Some(secret) = ssh_secret {
+            self.credentials.set_ssh_secret(&connection_id, &secret)?;
+        } else if !ssh_accepts_secret {
+            // SSH disabled, agent auth, or non-PostgreSQL: never keep a stale
+            // SSH password/passphrase in Keychain.
+            self.credentials.delete_ssh_secret(&connection_id)?;
         }
 
         let mut metadata = lock(&self.metadata, "connection metadata")?;
@@ -439,17 +473,20 @@ impl ConnectionManager {
         drop(metadata);
 
         self.credentials.delete_password(connection_id)?;
+        self.credentials.delete_ssh_secret(connection_id)?;
         Ok(())
     }
 
     /// Tests an unsaved or saved configuration without registering a session.
     ///
     /// `password_override` takes precedence over a password previously saved
-    /// under `config.id`.
+    /// under `config.id`; `ssh_secret_override` similarly overrides the saved
+    /// SSH password/passphrase.
     pub async fn test_connection(
         &self,
         config: ConnectionConfig,
         password_override: Option<String>,
+        ssh_secret_override: Option<String>,
     ) -> Result<ConnectionTestResult, AppError> {
         config.validate().map_err(AppError::invalid_request)?;
         let started = Instant::now();
@@ -483,7 +520,19 @@ impl ConnectionManager {
                         }
                     }
                 };
-                let version = probe_postgres(&config, password.as_deref()).await?;
+                let ssh_secret =
+                    self.resolve_ssh_secret(&config, ssh_secret_override.as_deref())?;
+                let tunnel = if config.ssh_enabled() {
+                    Some(spawn_ssh_tunnel(&config, ssh_secret).await?)
+                } else {
+                    None
+                };
+                let tunnel_port = tunnel.as_ref().map(SshTunnel::local_port);
+                let probe_result = probe_postgres(&config, password.as_deref(), tunnel_port).await;
+                // Tear down the temporary tunnel on every exit path (success or
+                // error) before returning to the caller.
+                drop(tunnel);
+                let version = probe_result?;
                 Ok(ConnectionTestResult {
                     server_version: format!("PostgreSQL {version}"),
                     latency_ms: elapsed_ms(started),
@@ -569,6 +618,7 @@ impl ConnectionManager {
         for monitor in monitors {
             close_session(monitor);
         }
+        self.close_ssh_tunnel(connection_id);
         Ok(())
     }
 
@@ -1609,6 +1659,16 @@ impl ConnectionManager {
             session.healthy.store(false, Ordering::SeqCst);
             close_session(session);
         }
+        let tunnels: Vec<Arc<SshTunnel>> = {
+            let mut tunnels = self
+                .ssh_tunnels
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            tunnels.drain().map(|(_, entry)| entry.tunnel).collect()
+        };
+        for tunnel in tunnels {
+            tunnel.shutdown();
+        }
     }
 
     /// Requests cancellation of an active query. Returns `true` if the query
@@ -1701,7 +1761,115 @@ impl ConnectionManager {
                 registry.clear();
             }
             removed.connection.shutdown();
+            let connection_id = session.info.connection_id.clone();
+            self.close_tunnel_if_unused(&connection_id);
         }
+    }
+
+    /// Closes the cached SSH tunnel for `connection_id`, if one exists.
+    fn close_ssh_tunnel(&self, connection_id: &str) {
+        let removed = match self.ssh_tunnels.lock() {
+            Ok(mut tunnels) => tunnels.remove(connection_id),
+            Err(poisoned) => poisoned.into_inner().remove(connection_id),
+        };
+        if let Some(entry) = removed {
+            entry.tunnel.shutdown();
+        }
+    }
+
+    fn has_live_session_for(&self, connection_id: &str) -> bool {
+        let active = match self.active.lock() {
+            Ok(active) => active.keys().any(|key| key.connection_id == connection_id),
+            Err(_) => true,
+        };
+        if active {
+            return true;
+        }
+        match self.monitors.lock() {
+            Ok(monitors) => monitors.keys().any(|key| key.connection_id == connection_id),
+            Err(_) => true,
+        }
+    }
+
+    fn close_tunnel_if_unused(&self, connection_id: &str) {
+        if !self.has_live_session_for(connection_id) {
+            self.close_ssh_tunnel(connection_id);
+        }
+    }
+
+    fn resolve_ssh_secret(
+        &self,
+        config: &ConnectionConfig,
+        override_secret: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        let Some(ssh) = config.ssh_config() else {
+            return Ok(None);
+        };
+        if !ssh.enabled || matches!(ssh.auth_method, SshAuthMethod::Agent) {
+            return Ok(None);
+        }
+        if let Some(secret) = override_secret {
+            return Ok(Some(secret.to_owned()));
+        }
+        if config.id().trim().is_empty() {
+            return Ok(None);
+        }
+        self.credentials.get_ssh_secret(config.id())
+    }
+
+    /// Returns the live cached tunnel for `config`, starting one when needed.
+    /// One tunnel is shared by every per-database session for a connection.
+    async fn ensure_ssh_tunnel(
+        &self,
+        config: &ConnectionConfig,
+    ) -> Result<Option<Arc<SshTunnel>>, AppError> {
+        if !config.ssh_enabled() {
+            self.close_ssh_tunnel(config.id());
+            return Ok(None);
+        }
+        let connection_id = config.id().to_owned();
+        let fingerprint = tunnel_fingerprint(config);
+
+        let mut stale = None;
+        {
+            let mut tunnels = lock(&self.ssh_tunnels, "SSH tunnels")?;
+            if let Some(existing) = tunnels.get(&connection_id) {
+                if existing.tunnel.is_alive() && existing.fingerprint == fingerprint {
+                    return Ok(Some(Arc::clone(&existing.tunnel)));
+                }
+                stale = tunnels.remove(&connection_id).map(|entry| entry.tunnel);
+            }
+        }
+        if let Some(stale) = stale {
+            stale.shutdown();
+        }
+
+        let _start_guard = self.ssh_tunnel_start_lock.lock().await;
+        let mut stale = None;
+        {
+            let mut tunnels = lock(&self.ssh_tunnels, "SSH tunnels")?;
+            if let Some(existing) = tunnels.get(&connection_id) {
+                if existing.tunnel.is_alive() && existing.fingerprint == fingerprint {
+                    return Ok(Some(Arc::clone(&existing.tunnel)));
+                }
+                stale = tunnels.remove(&connection_id).map(|entry| entry.tunnel);
+            }
+        }
+        if let Some(stale) = stale {
+            stale.shutdown();
+        }
+
+        let secret = self.resolve_ssh_secret(config, None)?;
+        let tunnel = Arc::new(spawn_ssh_tunnel(config, secret).await?);
+        let mut tunnels = lock(&self.ssh_tunnels, "SSH tunnels")?;
+        tunnels.insert(
+            connection_id,
+            ManagedSshTunnel {
+                tunnel: Arc::clone(&tunnel),
+                fingerprint,
+            },
+        );
+        Ok(Some(tunnel))
     }
 
     async fn open_session(
@@ -1765,7 +1933,26 @@ impl ConnectionManager {
                     *database = resolved_database.clone();
                 }
                 let password = self.credentials.get_password(id)?;
-                let opened = open_postgres(&effective_config, password.as_deref()).await?;
+                let tunnel = self.ensure_ssh_tunnel(config).await?;
+                let tunnel_port = tunnel.as_ref().map(|tunnel| tunnel.local_port());
+                let opened = match open_postgres(
+                    &effective_config,
+                    password.as_deref(),
+                    tunnel_port,
+                )
+                .await
+                {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        let should_close_tunnel = tunnel.as_ref().is_some_and(|tunnel| {
+                            !tunnel.is_alive() || !self.has_live_session_for(id)
+                        });
+                        if should_close_tunnel {
+                            self.close_ssh_tunnel(id);
+                        }
+                        return Err(error);
+                    }
+                };
                 let info = ConnectionInfo {
                     connection_id: id.clone(),
                     name: name.clone(),
@@ -1784,6 +1971,66 @@ impl ConnectionManager {
             }
         }
     }
+}
+
+/// Async wrapper that starts a tunnel on a blocking worker thread.
+async fn spawn_ssh_tunnel(
+    config: &ConnectionConfig,
+    secret: Option<String>,
+) -> Result<SshTunnel, AppError> {
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || {
+        let ConnectionConfig::Postgres {
+            host,
+            port,
+            ssh: Some(ssh),
+            connect_timeout_ms,
+            ..
+        } = &config
+        else {
+            return Err(AppError::invalid_request(
+                "SSH tunneling is only available for PostgreSQL connections.",
+            ));
+        };
+        SshTunnel::start(
+            ssh,
+            host,
+            *port,
+            *connect_timeout_ms,
+            secret.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| {
+        AppError::connection_failed(format!("SSH tunnel startup task failed: {error}"))
+    })?
+}
+
+fn tunnel_fingerprint(config: &ConnectionConfig) -> String {
+    let ConnectionConfig::Postgres {
+        host,
+        port,
+        ssh: Some(ssh),
+        ..
+    } = config
+    else {
+        return String::new();
+    };
+    let auth = match ssh.auth_method {
+        SshAuthMethod::Key => "key",
+        SshAuthMethod::Password => "password",
+        SshAuthMethod::Agent => "agent",
+    };
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        ssh.host.trim(),
+        ssh.port,
+        ssh.username.trim(),
+        auth,
+        ssh.private_key_path.as_deref().unwrap_or(""),
+        host.trim(),
+        port
+    )
 }
 
 fn postgres_session_admin_unsupported() -> AppError {
@@ -2001,7 +2248,7 @@ mod tests {
         let db_path = db_path.to_string_lossy().into_owned();
 
         let saved = manager
-            .save_connection(sqlite_config("", &db_path, false), None)
+            .save_connection(sqlite_config("", &db_path, false), None, None)
             .expect("save connection");
         let id = saved.id().to_owned();
         assert!(
@@ -2035,7 +2282,7 @@ mod tests {
 
         // Read-only mode opens the existing file successfully.
         manager
-            .save_connection(sqlite_config(&id, &db_path, true), None)
+            .save_connection(sqlite_config(&id, &db_path, true), None, None)
             .expect("save read-only");
         let read_only_info = manager.connect(&id).await.expect("connect read-only");
         assert!(read_only_info.read_only);
@@ -2115,7 +2362,7 @@ mod tests {
         );
         let db_path = temp.path().join("query.sqlite");
         let saved = manager
-            .save_connection(sqlite_config("", &db_path.to_string_lossy(), false), None)
+            .save_connection(sqlite_config("", &db_path.to_string_lossy(), false), None, None)
             .expect("save sqlite connection");
         let id = saved.id().to_owned();
         manager.connect(&id).await.expect("connect sqlite");
@@ -2566,7 +2813,7 @@ mod tests {
                 .expect("load manager"),
         );
         let saved = manager
-            .save_connection(sqlite_config("", &db_path.to_string_lossy(), false), None)
+            .save_connection(sqlite_config("", &db_path.to_string_lossy(), false), None, None)
             .expect("save sqlite connection");
         let id = saved.id().to_owned();
         manager.connect(&id).await.expect("connect sqlite");
@@ -2846,6 +3093,7 @@ mod tests {
         let second_connection = manager
             .save_connection(
                 sqlite_config("", &second_path.to_string_lossy(), false),
+                None,
                 None,
             )
             .expect("save second sqlite");
@@ -3970,10 +4218,19 @@ mod tests {
             connect_timeout_ms: 5_000,
             environment: ConnectionEnvironment::None,
             read_only: false,
+            ssh: None,
         };
-        let pg_id = manager.save_connection(pg, None).expect("save pg").id().to_owned();
+        let pg_id = manager
+            .save_connection(pg, None, None)
+            .expect("save pg")
+            .id()
+            .to_owned();
         let sqlite = manager
-            .save_connection(sqlite_config("", "/tmp/dbloon-session-test.sqlite", false), None)
+            .save_connection(
+                sqlite_config("", "/tmp/dbloon-session-test.sqlite", false),
+                None,
+                None,
+            )
             .expect("save sqlite");
         let sqlite_id = sqlite.id().to_owned();
 
@@ -4107,6 +4364,8 @@ mod tests {
             .expect("legacy postgres config");
         assert_eq!(postgres.environment(), ConnectionEnvironment::None);
         assert!(!postgres.read_only());
+        assert!(postgres.ssh_config().is_none());
+        assert!(!postgres.ssh_enabled());
 
         let sqlite = configs
             .iter()
@@ -4136,9 +4395,10 @@ mod tests {
             connect_timeout_ms: 5_000,
             environment: ConnectionEnvironment::Production,
             read_only: true,
+            ssh: None,
         };
         let saved = manager
-            .save_connection(config, Some("super-secret-password".to_owned()))
+            .save_connection(config, Some("super-secret-password".to_owned()), None)
             .expect("save postgres connection");
         let id = saved.id().to_owned();
 
@@ -4156,5 +4416,97 @@ mod tests {
         reloaded.delete_connection(&id).expect("delete");
         assert!(reloaded.list_connections().expect("list").is_empty());
         assert!(store.stored(&id).is_none());
+    }
+
+    #[test]
+    fn ssh_metadata_and_keychain_secret_are_stored_separately() {
+        use crate::models::{SshAuthMethod, SshConfig};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config_path = ConnectionManager::config_path_in(temp.path());
+        let store = Arc::new(MemoryCredentialStore::default());
+        let manager =
+            ConnectionManager::load(config_path.clone(), store.clone()).expect("load manager");
+
+        let ssh = SshConfig {
+            enabled: true,
+            host: "bastion.example.test".to_owned(),
+            port: 2222,
+            username: "deploy".to_owned(),
+            auth_method: SshAuthMethod::Key,
+            private_key_path: Some("/Users/tester/.ssh/id_ed25519".to_owned()),
+        };
+        let config = ConnectionConfig::Postgres {
+            id: String::new(),
+            name: "Tunneled".to_owned(),
+            host: "db.internal".to_owned(),
+            port: 5432,
+            database: "app".to_owned(),
+            username: "app_user".to_owned(),
+            ssl_mode: SslMode::Prefer,
+            ssl_root_cert_path: None,
+            connect_timeout_ms: 5_000,
+            environment: ConnectionEnvironment::None,
+            read_only: false,
+            ssh: Some(ssh.clone()),
+        };
+        let saved = manager
+            .save_connection(
+                config,
+                Some("pg-secret".to_owned()),
+                Some("ssh-key-passphrase".to_owned()),
+            )
+            .expect("save tunneled connection");
+        let id = saved.id().to_owned();
+
+        assert_eq!(store.stored(&id).as_deref(), Some("pg-secret"));
+        assert_eq!(
+            store.stored_ssh(&id).as_deref(),
+            Some("ssh-key-passphrase")
+        );
+        let raw = fs::read_to_string(&config_path).expect("read metadata");
+        assert!(!raw.contains("pg-secret"));
+        assert!(!raw.contains("ssh-key-passphrase"));
+        assert!(!raw.contains("passphrase"));
+        assert!(raw.contains("\"ssh\""));
+        assert!(raw.contains("\"port\": 2222"));
+        assert!(raw.contains("\"authMethod\": \"key\""));
+
+        // Re-saving without a new secret preserves the existing Keychain item.
+        let mut updated = saved.clone();
+        if let ConnectionConfig::Postgres { name, .. } = &mut updated {
+            *name = "Tunneled renamed".to_owned();
+        }
+        manager
+            .save_connection(updated, None, None)
+            .expect("save without replacing ssh secret");
+        assert_eq!(
+            store.stored_ssh(&id).as_deref(),
+            Some("ssh-key-passphrase")
+        );
+
+        // Switching to agent auth clears the stale SSH secret.
+        let mut agent = saved;
+        if let ConnectionConfig::Postgres { ssh: Some(ssh), .. } = &mut agent {
+            ssh.auth_method = SshAuthMethod::Agent;
+            ssh.private_key_path = None;
+        }
+        manager
+            .save_connection(agent, None, None)
+            .expect("save agent auth");
+        assert!(store.stored_ssh(&id).is_none());
+
+        // Metadata still has the non-secret SSH settings after reload.
+        let reloaded = ConnectionManager::load(config_path, store.clone()).expect("reload");
+        let listed = reloaded.list_connections().expect("list");
+        assert_eq!(listed.len(), 1);
+        let loaded_ssh = listed[0].ssh_config().expect("ssh config");
+        assert_eq!(loaded_ssh.host, ssh.host);
+        assert_eq!(loaded_ssh.port, ssh.port);
+        assert_eq!(loaded_ssh.username, ssh.username);
+
+        reloaded.delete_connection(&id).expect("delete");
+        assert!(store.stored(&id).is_none());
+        assert!(store.stored_ssh(&id).is_none());
     }
 }

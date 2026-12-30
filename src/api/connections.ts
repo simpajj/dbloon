@@ -13,8 +13,13 @@ export function listConnections(): Promise<ConnectionConfig[]> {
 export function saveConnection(
   config: ConnectionConfig,
   password: string | null,
+  sshSecret: string | null,
 ): Promise<ConnectionConfig> {
-  return invokeCommand<ConnectionConfig>("save_connection", { config, password });
+  return invokeCommand<ConnectionConfig>("save_connection", {
+    config,
+    password,
+    sshSecret,
+  });
 }
 
 export function deleteConnection(connectionId: ConnectionId): Promise<void> {
@@ -24,8 +29,13 @@ export function deleteConnection(connectionId: ConnectionId): Promise<void> {
 export function testConnection(
   config: ConnectionConfig,
   passwordOverride: string | null,
+  sshSecretOverride: string | null,
 ): Promise<ConnectionTestResult> {
-  return invokeCommand<ConnectionTestResult>("test_connection", { config, passwordOverride });
+  return invokeCommand<ConnectionTestResult>("test_connection", {
+    config,
+    passwordOverride,
+    sshSecretOverride,
+  });
 }
 
 export function connect(connectionId: ConnectionId): Promise<ConnectionInfo> {
