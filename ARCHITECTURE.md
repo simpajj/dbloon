@@ -35,7 +35,7 @@ src-tauri/src/
 │   ├── schema.rs                # SchemaNode, SchemaNodeKind, ColumnMeta, RelationInfo, ForeignKeyMeta
 │   ├── value.rs                 # CellValue and constructors / decimal & base64 helpers
 │   ├── query.rs                 # QueryRequest, QueryBatch, QueryEvent, QueryStats, limits
-│   ├── update.rs                # BatchUpdateRequest/RowUpdate/UpdateAssignment/Result
+│   ├── update.rs                # BatchUpdateRequest + RowUpdate/RowInsert/RowDelete + Result
 │   ├── history.rs               # QueryHistoryEntry, HistoryStatus
 │   ├── export.rs                # ExportFormat, QueryExportResult
 │   └── workspace.rs             # WorkspaceTab, Workbook, WorkbookQuery
@@ -53,7 +53,7 @@ src-tauri/src/
 ├── db/
 │   ├── mod.rs                   # SessionHandle, driver-agnostic session interface, constants
 │   ├── cancel.rs                # CancelHandle, query registry entries, RAII cleanup guard
-│   ├── update.rs                # Request validation + parameterized UPDATE SQL builder
+│   ├── update.rs                # Request validation + parameterized INSERT/UPDATE/DELETE SQL builders
 │   ├── export.rs                # Streaming CSV/JSON/JSONL formatter + temp-file publish guard
 │   ├── postgres/
 │   │   ├── mod.rs
@@ -122,7 +122,7 @@ src/
 │   ├── tableExports.ts          # Full-table export job/toast lifecycle
 │   ├── workbooks.ts             # Connection-independent workbooks + saved queries
 │   ├── readOnlyGuard.ts         # Pending read-only confirmation prompt state (Run Anyway / Cancel)
-│   └── queries.ts               # Query tabs (custom title, connection, database, workbook link), in-flight status, result state, staged edits, explain plans, export state
+│   └── queries.ts               # Query tabs (custom title, connection, database, workbook link), in-flight status, result state, staged edits/inserts/deletes, explain plans, export state
 │
 ├── hooks/
 │   ├── useQueryExecution.ts     # Starts a query/explain, consumes events, invokes cancel
@@ -701,7 +701,35 @@ pub struct BatchUpdateRequest {
     pub schema: Option<String>,
     pub table: String,
     pub pk_columns: Vec<String>,
-    pub rows: Vec<RowUpdate>,
+    #[serde(default)]
+    pub database_name: Option<String>,   // None = connection default database
+    pub rows: Vec<RowUpdate>,            // parameterized UPDATEs
+    #[serde(default)]
+    pub inserts: Vec<RowInsert>,         // parameterized INSERTs; omitted columns use DB defaults
+    #[serde(default)]
+    pub deletes: Vec<RowDelete>,         // parameterized DELETEs by primary key
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct InsertValue {
+    pub column: String,
+    pub value: CellValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct RowInsert {
+    pub values: Vec<InsertValue>,        // empty values -> INSERT ... DEFAULT VALUES
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct RowDelete {
+    pub pk_values: Vec<CellValue>,       // aligns with BatchUpdateRequest.pk_columns
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -709,10 +737,12 @@ pub struct BatchUpdateRequest {
 #[serde(rename_all = "camelCase")]
 pub struct BatchUpdateResult {
     pub rows_updated: String,             // decimal string
+    pub rows_inserted: String,            // decimal string
+    pub rows_deleted: String,             // decimal string
 }
 ```
 
-`CellValue` values in `BatchUpdateRequest` are bound as driver parameters; they are never interpolated into SQL text. Each `RowUpdate` becomes one parameterized `UPDATE … SET … WHERE <pk> = …` statement with `assignments` parameters followed by `pk_values` parameters. The backend validates the request (non-empty table/rows/PK columns, unique columns per row, finite floats, parseable `i64`, valid base64 bytes) before starting a transaction.
+`CellValue` values in `BatchUpdateRequest` are bound as driver parameters; they are never interpolated into SQL text. The request holds any mix of `rows` (one parameterized `UPDATE … SET … WHERE <pk> = …` per edited result row, with `assignments` parameters followed by `pk_values` parameters), `inserts` (one parameterized `INSERT INTO … (cols) VALUES (…)` per staged draft row; columns marked DEFAULT are omitted so database defaults/auto-increment primary keys apply, and an all-DEFAULT row becomes `INSERT … DEFAULT VALUES`), and `deletes` (one parameterized `DELETE FROM … WHERE <pk> = …` per staged delete). The backend validates the request before starting a transaction: non-empty table/connection id; non-empty, unique PK columns whenever updates or deletes are present; aligned `pk_values`/`pk_columns` counts; unique non-empty column names per update/insert row; at least one change; finite floats, parseable `i64`, valid base64 bytes. Every `UPDATE` and `DELETE` (and each `INSERT`) must affect exactly 1 row; otherwise the entire transaction rolls back.
 
 ### 4.7 Query history and streaming export
 
@@ -1100,7 +1130,7 @@ pub fn workbook_reorder_queries(
 | `schema_get_foreign_keys` *(implemented)* | Returns column-to-column `ForeignKeyMeta` rows for `schema`/`table` (schema optional for PostgreSQL search-path visibility, ignored/`main` for SQLite). PostgreSQL joins `pg_constraint` (`contype = 'f'`) with `pg_attribute`/`pg_class`/`pg_namespace` using bound catalog parameters and pairs composite `conkey`/`confkey` arrays by ordinality. SQLite queries `PRAGMA foreign_key_list("quoted_table")` with safely doubled identifier quotes, expands composite FKs in `(id, seq)` order, and resolves omitted target columns from the parent primary key. Uses the same schema mutex/busy semantics as other schema commands. |
 | `query_execute` *(implemented)* | Targets `request.databaseName` if set (lazily opening/reusing that database session), otherwise the connection's configured database; validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), another user query is already in flight (`connectionBusy`; a query arriving behind a brief schema lookup waits up to 5s before `connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
 | `query_cancel` *(implemented)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
-| `execute_batch_update` *(implemented)* | Validates `BatchUpdateRequest`, waits briefly (up to 5s) for an in-flight schema operation, then claims the session's single execution slot (busy with a query/update → `connectionBusy`), rejects read-only connections (`session.info.readOnly`, covering SQLite's driver flag and PostgreSQL's guardrail), and executes one parameterized `UPDATE` per staged row inside one transaction (`BEGIN`/`COMMIT` on PostgreSQL; `rusqlite::Transaction` on SQLite). Each `UPDATE` must affect **exactly 1 row**; 0 or >1 rows, any SQL error, or a commit failure rolls the entire transaction back and returns `AppError` (`queryFailed`). Returns `BatchUpdateResult { rowsUpdated: <decimal string> }`. |
+| `execute_batch_update` *(implemented)* | Validates `BatchUpdateRequest`, waits briefly (up to 5s) for an in-flight schema operation, then claims the session's single execution slot (busy with a query/update → `connectionBusy`), rejects read-only connections (`session.info.readOnly`, covering SQLite's driver flag and PostgreSQL's guardrail) with `invalidRequest` before any write, and executes the mixed `rows` (UPDATE), `inserts` (INSERT), and `deletes` (DELETE) in one transaction (`BEGIN`/`COMMIT` on PostgreSQL; `rusqlite::Transaction` on SQLite) with bound parameters only. INSERT omits DEFAULT columns (and emits `DEFAULT VALUES` when none are supplied); each `UPDATE` and `DELETE` must affect **exactly 1 row**, and each INSERT must affect 1 row. 0 or >1 rows, any SQL error, or a commit failure rolls the entire transaction back and returns `AppError` (`queryFailed`). Returns `BatchUpdateResult { rowsUpdated, rowsInserted, rowsDeleted }` (decimal strings). |
 | `history_list` *(implemented)* | Returns `QueryHistoryEntry` rows newest-first (`executed_at DESC, id DESC`) from `<app-config-dir>/history.db`. Optional `search` is a case-insensitive substring match over `sql` and `connection_name` (SQL LIKE wildcards escaped literally); optional `connectionId` filters by connection; optional `limit` defaults to 200 and clamps to `1..=5000`. |
 | `history_delete` *(implemented)* | Deletes one history entry by numeric `id`; returns `true` if a row existed and was removed, `false` otherwise. |
 | `history_clear` *(implemented)* | Deletes all history, or only rows for optional `connectionId`; returns the number of removed entries. |
@@ -1301,19 +1331,23 @@ TLS is pluggable behind this factory so verification policy, root store, and cli
 
 ### 6.6 Safe inline cell editing
 
-**Editability gate (frontend + catalog metadata).** Inline editing is enabled only when all of the following hold; otherwise the grid renders a subtle `Read-only` indicator whose tooltip states the exact reason:
+**Editability gate (frontend + catalog metadata).** Inline editing, Insert Row, and Delete Row are enabled only when all of the following hold; otherwise the grid renders a subtle `Read-only` indicator whose tooltip states the exact reason:
 
 1. The executed statement is a **simple single-table `SELECT`**. `utils/editability.ts` conservatively tokenizes SQL (skipping strings, quoted identifiers, comments, and dollar-quoted bodies) and rejects CTEs (`WITH`), `DISTINCT`, `JOIN`s, comma/multi-table `FROM`s, derived tables/table functions, `GROUP BY`/`HAVING`/window clauses, `UNION`/`INTERSECT`/`EXCEPT`, aggregates, target-list subqueries/expressions, and literals in the target list. Target items must be `*`, `qualifier.*`, or simple (optionally aliased/qualified) column references; `WHERE`/`ORDER BY`/`LIMIT`/`OFFSET` are allowed.
 2. The parsed relation resolves through `schema_get_relation_info` (cached per `(connectionId, databaseName, schema, relation)` in the schema queue; per-database schema refresh and disconnect invalidate it) to a **base table** (`kind = table`), not a view or materialized view.
 3. The relation has a non-empty catalog **primary key**, and the result column mapping (by ordinal, including star expansion and aliases) contains every PK column exactly once. Result columns are mapped back to source table columns; duplicate source columns or a mapping length mismatch keep the grid read-only.
 
-**Staged local edits.** Staged edits live in `QueryTab.edits` keyed by `originalRow:columnIndex` and are never sent to the database until commit. Each `StagedEdit` retains `{ original, value }` so staging the original value again or `Escape` / the cell or row revert button restores the committed value; `Discard` clears the tab's edits. Modified cells get an amber tint/border and rows show an amber row number with a revert action. Editing a cell with `bytes` is intentionally read-only in v1 (inspector still available). Double-click or `Enter` opens `InlineCellEditor` with a `NULL` toggle plus type-specific input: boolean toggle, signed 64-bit integer text input validated with `BigInt` (range `i64::MIN..=i64::MAX`, canonicalized), finite float input, exact decimal text input for `numeric`/`decimal`, raw JSON text input (validated without round-tripping through JS numbers), and plain text. `Cmd+S` (or `Review & Commit`) opens the preview modal only when staged edits exist.
+**Staged local edits, inserts, and deletes.** All staged changes live on `QueryTab` and are never sent to the database until commit:
 
-**Preview and atomic commit.** `utils/edits.ts::buildUpdatePlan` groups staged edits by result row (assignments ordered by result-column index), keeps the original committed PK values for `WHERE` even if the PK cell itself is staged, and generates the exact SQL plus ordered bound parameters using the same quoting and placeholder style as Rust (`$1…` PostgreSQL, `?1…` SQLite). The review modal displays every generated `UPDATE` statement and its bound parameter list (with type/role), blocks Commit behind an explicit "I have reviewed…" checkbox, and shows a warning until reviewed. `execute_batch_update` re-validates the structured request in Rust and never interpolates cell values:
+- `edits` is keyed by `originalRow:columnIndex`. Each `StagedEdit` retains `{ original, value }` so staging the original value again or `Escape` / the cell or row revert button restores the committed value. Modified cells get an amber tint/border and rows show an amber row number with a revert action.
+- `stagedInserts: StagedInsertRow[]` holds draft rows appended at the bottom of the grid with an emerald/green row tint and a `+` row header. Each draft stores `{ id, values }` where `values[col] === null` means SQL `DEFAULT` (rendered dimmed/italic; omitted from INSERT), while `{ type: "null" }` is an explicit SQL `NULL` so `NULL` remains toggleable independently. The editor for a draft cell exposes both `DEFAULT` and `NULL` controls plus type-specific input (`InlineCellEditor`), and explicit draft cells can be reset to `DEFAULT` inline. The toolbar `+ Row` action (and context-menu `Add Row`) adds a draft. The row context menu's `Duplicate Row` prefills non-PK columns from the selected/effective row and leaves PK columns as `DEFAULT`. Deleting a draft row removes it immediately from `stagedInserts`.
+- `stagedDeletes: number[]` holds original flat result-row indexes marked for deletion. Those rows stay visible in place with a subtle red tint, red row number, and strikethrough; the row header and context menu offer `Undo Delete Row` (`undoDeleteRow`). Staging a delete clears that row's staged cell edits and ignores later edits on it. Staging delete from the context menu or pressing `Backspace`/`Delete` while a row header is selected; `Discard` clears edits, inserts, and deletes together. `Cmd+S` (or `Review & Commit`) opens the preview modal whenever any of the three collections is non-empty.
 
-- **PostgreSQL:** `BEGIN` → one `client.execute` per row using a text-format `ToSql` parameter bound to the server-inferred column type (exact `int8`, `numeric`, `json`/`jsonb`, dates/enums/extensions via PostgreSQL text input; `NULL` as `IsNull::Yes`; `bytea` as `\x` hex) → verify affected rows == 1 → `COMMIT`; any error or 0/>1 rows triggers `ROLLBACK`.
-- **SQLite:** `rusqlite::Transaction` → one prepared parameterized `execute` per row (`Null` → NULL, `Bool` → 0/1, `I64` → `i64`, `F64` → `f64`, `Text`/`Json` → text, `Bytes` → blob) → verify affected rows == 1 → `commit()`; any error or 0/>1 rows rolls back the whole transaction.
-- On success the frontend applies the committed values to the local batch rows and clears staged edits/review state; errors keep staged edits intact for correction or discard. The connection slot is released on every exit path via an RAII guard.
+**Preview and atomic commit.** `utils/edits.ts::buildBatchPlan` produces both the exact `BatchUpdateRequest` and the statement/parameter preview: UPDATEs grouped per result row (assignments ordered by result-column index; original committed PK values kept for `WHERE` even if the PK cell itself is staged), INSERTs for each draft row with `DEFAULT` columns omitted (all-default becomes `DEFAULT VALUES`), and DELETE statements using PK predicates. It uses the same quoting and placeholder style as Rust (`$1…` PostgreSQL, `?1…` SQLite). The review modal displays the row-count summary (e.g. `+1 insert · ~2 updates · -1 delete`), every generated INSERT/UPDATE/DELETE statement with its bound parameter list (with type/role), and blocks Commit behind an explicit "I have reviewed…" checkbox. `execute_batch_update` re-validates the structured request in Rust and never interpolates cell values:
+
+- **PostgreSQL:** `BEGIN` → one `client.execute` per UPDATE/INSERT/DELETE using a text-format `ToSql` parameter bound to the server-inferred column type (exact `int8`, `numeric`, `json`/`jsonb`, dates/enums/extensions via PostgreSQL text input; `NULL` as `IsNull::Yes`; `bytea` as `\x` hex) → verify affected rows == 1 → `COMMIT`; any error or 0/>1 rows triggers `ROLLBACK`.
+- **SQLite:** `rusqlite::Transaction` → one prepared parameterized `execute` per UPDATE/INSERT/DELETE (`Null` → NULL, `Bool` → 0/1, `I64` → `i64`, `F64` → `f64`, `Text`/`Json` → text, `Bytes` → blob) → verify affected rows == 1 → `commit()`; any error or 0/>1 rows rolls back the whole transaction.
+- On success the frontend clears all staged changes/review state and re-runs the tab's query (`lastExecutedSql`) so server-generated primary keys and column defaults appear immediately; errors keep staged changes intact for correction or discard. The connection slot is released on every exit path via an RAII guard.
 
 ### 6.7 EXPLAIN plan viewer
 
@@ -1435,7 +1469,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 ## 9. Current implementation
 
-- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite, streaming `QueryEvent` batches, per-connection cancellation, schema introspection, foreign-key metadata introspection, safe batch updates, local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
+- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite, streaming `QueryEvent` batches, per-connection cancellation, schema introspection, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
 - **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing and schema autocomplete, a virtualized results grid with lossless cell formatting, connection management with environment badges and read-only guardrails, Keychain-backed credential prompts, lazy per-database schema browsing, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, persistent tabs, workbooks, and a native macOS menu bar.
 - **Desktop integration:** macOS menu actions and shortcuts, persisted window geometry, graceful shutdown that cancels active work, and `.app`/`.dmg` packaging documented in `PACKAGING.md`.
-- **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, schema introspection, batch updates, history, export, workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, editability and staged edits, Copy-as SQL, EXPLAIN parsing, quick switcher, export flows, tabs, and workbooks.
+- **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, schema introspection, mixed atomic batch INSERT/UPDATE/DELETE writes and rollback, read-only rejection, history, export, workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, editability, staged edits/inserts/deletes, mixed SQL diff previews, Copy-as SQL, EXPLAIN parsing, quick switcher, export flows, tabs, and workbooks.

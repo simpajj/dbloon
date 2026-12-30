@@ -1,4 +1,4 @@
-//! PostgreSQL atomic batch updates using parameterized statements.
+//! PostgreSQL atomic batch writes using parameterized statements.
 //!
 //! Cell values are sent as PostgreSQL text-format bind parameters for the
 //! server-inferred target column types. This keeps `numeric`, `int8`, `json`,
@@ -13,7 +13,9 @@ use tokio_postgres::types::{Format, IsNull, ToSql, Type};
 use tokio_postgres::Client;
 
 use crate::db::postgres::query::map_pg_error;
-use crate::db::update::{build_update_sql, validate_request, PlaceholderStyle};
+use crate::db::update::{
+    build_delete_sql, build_insert_sql, build_update_sql, validate_request, PlaceholderStyle,
+};
 use crate::error::{AppError, ErrorCode};
 use crate::models::{BatchUpdateRequest, BatchUpdateResult, CellValue};
 use crate::util::encoding::base64_decode;
@@ -96,6 +98,13 @@ impl ToSql for PgCellParam<'_> {
     }
 }
 
+#[derive(Default)]
+struct BatchCounts {
+    updated: u64,
+    inserted: u64,
+    deleted: u64,
+}
+
 pub async fn execute_batch_update(
     client: &Client,
     request: &BatchUpdateRequest,
@@ -106,11 +115,13 @@ pub async fn execute_batch_update(
         .await
         .map_err(|error| map_pg_error(&error))?;
 
-    let result = execute_rows(client, request).await;
+    let result = execute_changes(client, request).await;
     match result {
-        Ok(rows_updated) => match client.batch_execute("COMMIT").await {
+        Ok(counts) => match client.batch_execute("COMMIT").await {
             Ok(()) => Ok(BatchUpdateResult {
-                rows_updated: rows_updated.to_string(),
+                rows_updated: counts.updated.to_string(),
+                rows_inserted: counts.inserted.to_string(),
+                rows_deleted: counts.deleted.to_string(),
             }),
             Err(error) => {
                 let _ = client.batch_execute("ROLLBACK").await;
@@ -124,11 +135,38 @@ pub async fn execute_batch_update(
     }
 }
 
-async fn execute_rows(
+fn check_affected(
+    operation: &str,
+    row_index: usize,
+    affected: u64,
+    zero_detail: &str,
+) -> Result<(), AppError> {
+    if affected == 1 {
+        return Ok(());
+    }
+    let display_row = row_index + 1;
+    let message = if affected == 0 {
+        format!(
+            "{operation} for staged row {display_row} {zero_detail} The entire batch was rolled back."
+        )
+    } else if operation == "INSERT" {
+        format!(
+            "INSERT for staged row {display_row} affected {affected} rows (expected exactly 1). The entire batch was rolled back."
+        )
+    } else {
+        format!(
+            "{operation} for staged row {display_row} matched {affected} rows (expected exactly 1). The entire batch was rolled back."
+        )
+    };
+    Err(AppError::new(ErrorCode::QueryFailed, message))
+}
+
+async fn execute_changes(
     client: &Client,
     request: &BatchUpdateRequest,
-) -> Result<u64, AppError> {
-    let mut rows_updated = 0u64;
+) -> Result<BatchCounts, AppError> {
+    let mut counts = BatchCounts::default();
+
     for (row_index, row) in request.rows.iter().enumerate() {
         let assignment_columns: Vec<String> = row
             .assignments
@@ -156,20 +194,74 @@ async fn execute_rows(
             .execute(sql.as_str(), &param_refs)
             .await
             .map_err(|error| map_pg_error(&error))?;
-        if affected != 1 {
-            let display_row = row_index + 1;
-            let message = if affected == 0 {
-                format!(
-                    "UPDATE for staged row {display_row} matched 0 rows; the row may have been deleted or its primary key changed. The entire batch was rolled back."
-                )
-            } else {
-                format!(
-                    "UPDATE for staged row {display_row} matched {affected} rows (expected exactly 1). The entire batch was rolled back."
-                )
-            };
-            return Err(AppError::new(ErrorCode::QueryFailed, message));
-        }
-        rows_updated += 1;
+        check_affected(
+            "UPDATE",
+            row_index,
+            affected,
+            "matched 0 rows; the row may have been deleted or its primary key changed.",
+        )?;
+        counts.updated += 1;
     }
-    Ok(rows_updated)
+
+    for (row_index, row) in request.inserts.iter().enumerate() {
+        let columns: Vec<String> = row
+            .values
+            .iter()
+            .map(|entry| entry.column.clone())
+            .collect();
+        let sql = build_insert_sql(
+            PlaceholderStyle::Postgres,
+            request.schema.as_deref(),
+            &request.table,
+            &columns,
+        );
+        let params: Vec<PgCellParam<'_>> = row
+            .values
+            .iter()
+            .map(|entry| PgCellParam(&entry.value))
+            .collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> = params
+            .iter()
+            .map(|param| param as &(dyn ToSql + Sync))
+            .collect();
+        let affected = client
+            .execute(sql.as_str(), &param_refs)
+            .await
+            .map_err(|error| map_pg_error(&error))?;
+        check_affected(
+            "INSERT",
+            row_index,
+            affected,
+            "affected 0 rows (expected exactly 1).",
+        )?;
+        counts.inserted += 1;
+    }
+
+    for (row_index, row) in request.deletes.iter().enumerate() {
+        let sql = build_delete_sql(
+            PlaceholderStyle::Postgres,
+            request.schema.as_deref(),
+            &request.table,
+            &request.pk_columns,
+        );
+        let params: Vec<PgCellParam<'_>> =
+            row.pk_values.iter().map(PgCellParam).collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> = params
+            .iter()
+            .map(|param| param as &(dyn ToSql + Sync))
+            .collect();
+        let affected = client
+            .execute(sql.as_str(), &param_refs)
+            .await
+            .map_err(|error| map_pg_error(&error))?;
+        check_affected(
+            "DELETE",
+            row_index,
+            affected,
+            "matched 0 rows; the row may have been deleted or its primary key changed.",
+        )?;
+        counts.deleted += 1;
+    }
+
+    Ok(counts)
 }

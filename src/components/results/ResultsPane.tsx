@@ -5,6 +5,7 @@ import { useTabEditability } from "../../hooks/useEditability";
 import { useConnectionsStore } from "../../stores/connections";
 import { useQueriesStore } from "../../stores/queries";
 import type { QueryTab } from "../../types/ui";
+import { hasStagedChanges } from "../../utils/edits";
 import { isReadOnlySql } from "../../utils/sql";
 import { Icon } from "../common/Icons";
 import { Spinner } from "../common/Spinner";
@@ -91,6 +92,8 @@ export function ResultsPane() {
         error: active.error,
         lastExecutedSql: active.lastExecutedSql,
         edits: active.edits,
+        stagedInserts: active.stagedInserts,
+        stagedDeletes: active.stagedDeletes,
         reviewOpen: active.reviewOpen,
         explain: active.explain,
         resultView: active.resultView,
@@ -239,13 +242,15 @@ export function ResultsPane() {
       tab.connectionId &&
       editability.editable &&
       editability.target &&
-      Object.keys(tab.edits).length > 0 ? (
+      hasStagedChanges(tab) ? (
         <CommitReviewModal
           tabId={tab.id}
           connectionId={tab.connectionId}
           databaseName={tab.databaseName}
           target={editability.target}
           edits={tab.edits}
+          stagedInserts={tab.stagedInserts}
+          stagedDeletes={tab.stagedDeletes}
           rows={baseRows}
           driver={driver}
           onClose={() => setReviewOpen(tab.id, false)}

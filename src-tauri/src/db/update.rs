@@ -1,12 +1,12 @@
-//! Driver-agnostic validation and SQL generation for atomic batch updates.
+//! Driver-agnostic validation and SQL generation for atomic batch writes.
 
 use std::collections::HashSet;
 
 use crate::error::AppError;
-use crate::models::{BatchUpdateRequest, CellValue};
+use crate::models::{BatchUpdateRequest, CellValue, InsertValue, UpdateAssignment};
 use crate::util::encoding::base64_decode;
 
-/// Placeholder syntax for generated `UPDATE` statements.
+/// Placeholder syntax for generated statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaceholderStyle {
     /// PostgreSQL: `$1`, `$2`, ...
@@ -24,7 +24,82 @@ impl PlaceholderStyle {
     }
 }
 
-/// Validates a batch-update request before any database work begins.
+fn validate_assignments(
+    row_label: &str,
+    assignments: &[UpdateAssignment],
+    require_non_empty: bool,
+) -> Result<(), AppError> {
+    if require_non_empty && assignments.is_empty() {
+        return Err(AppError::invalid_request(format!(
+            "{row_label} has no column assignments."
+        )));
+    }
+    let mut columns_seen = HashSet::new();
+    for assignment in assignments {
+        if assignment.column.trim().is_empty() {
+            return Err(AppError::invalid_request(format!(
+                "{row_label} contains an assignment with an empty column name."
+            )));
+        }
+        if !columns_seen.insert(assignment.column.as_str()) {
+            return Err(AppError::invalid_request(format!(
+                "{row_label} assigns column '{}' more than once.",
+                assignment.column
+            )));
+        }
+        validate_cell_value(&assignment.value).map_err(|message| {
+            AppError::invalid_request(format!(
+                "{row_label}, column '{}': {message}",
+                assignment.column
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_insert_values(row_label: &str, values: &[InsertValue]) -> Result<(), AppError> {
+    let mut columns_seen = HashSet::new();
+    for entry in values {
+        if entry.column.trim().is_empty() {
+            return Err(AppError::invalid_request(format!(
+                "{row_label} contains an insert value with an empty column name."
+            )));
+        }
+        if !columns_seen.insert(entry.column.as_str()) {
+            return Err(AppError::invalid_request(format!(
+                "{row_label} inserts column '{}' more than once.",
+                entry.column
+            )));
+        }
+        validate_cell_value(&entry.value).map_err(|message| {
+            AppError::invalid_request(format!(
+                "{row_label}, column '{}': {message}",
+                entry.column
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_pk_values(
+    row_label: &str,
+    pk_values: &[CellValue],
+    pk_columns_len: usize,
+) -> Result<(), AppError> {
+    if pk_values.len() != pk_columns_len {
+        return Err(AppError::invalid_request(format!(
+            "{row_label} has {} primary key value(s) but {pk_columns_len} primary key column(s).",
+            pk_values.len()
+        )));
+    }
+    for value in pk_values {
+        validate_cell_value(value)
+            .map_err(|message| AppError::invalid_request(format!("{row_label}: {message}")))?;
+    }
+    Ok(())
+}
+
+/// Validates a batch-write request before any database work begins.
 pub fn validate_request(request: &BatchUpdateRequest) -> Result<(), AppError> {
     if request.connection_id.trim().is_empty() {
         return Err(AppError::invalid_request("connectionId must not be empty."));
@@ -32,14 +107,13 @@ pub fn validate_request(request: &BatchUpdateRequest) -> Result<(), AppError> {
     if request.table.trim().is_empty() {
         return Err(AppError::invalid_request("Target table must not be empty."));
     }
-    if request.schema.as_deref().is_some_and(|schema| schema.trim().is_empty()) {
+    if request
+        .schema
+        .as_deref()
+        .is_some_and(|schema| schema.trim().is_empty())
+    {
         return Err(AppError::invalid_request(
             "Target schema must not be empty when provided.",
-        ));
-    }
-    if request.pk_columns.is_empty() {
-        return Err(AppError::invalid_request(
-            "Primary key columns are required for batch updates.",
         ));
     }
 
@@ -57,50 +131,34 @@ pub fn validate_request(request: &BatchUpdateRequest) -> Result<(), AppError> {
         }
     }
 
-    if request.rows.is_empty() {
+    let has_updates = !request.rows.is_empty();
+    let has_inserts = !request.inserts.is_empty();
+    let has_deletes = !request.deletes.is_empty();
+    if !has_updates && !has_inserts && !has_deletes {
         return Err(AppError::invalid_request(
-            "Batch update must contain at least one row.",
+            "Batch update must contain at least one row change.",
+        ));
+    }
+    if (has_updates || has_deletes) && request.pk_columns.is_empty() {
+        return Err(AppError::invalid_request(
+            "Primary key columns are required for batch updates and deletes.",
         ));
     }
 
     for (row_index, row) in request.rows.iter().enumerate() {
-        let display_row = row_index + 1;
-        if row.pk_values.len() != request.pk_columns.len() {
-            return Err(AppError::invalid_request(format!(
-                "Row {display_row} has {} primary key value(s) but {} primary key column(s).",
-                row.pk_values.len(),
-                request.pk_columns.len()
-            )));
-        }
-        if row.assignments.is_empty() {
-            return Err(AppError::invalid_request(format!(
-                "Row {display_row} has no column assignments."
-            )));
-        }
-        let mut columns_seen = HashSet::new();
-        for assignment in &row.assignments {
-            if assignment.column.trim().is_empty() {
-                return Err(AppError::invalid_request(format!(
-                    "Row {display_row} contains an assignment with an empty column name."
-                )));
-            }
-            if !columns_seen.insert(assignment.column.as_str()) {
-                return Err(AppError::invalid_request(format!(
-                    "Row {display_row} assigns column '{}' more than once.",
-                    assignment.column
-                )));
-            }
-            validate_cell_value(&assignment.value).map_err(|message| {
-                AppError::invalid_request(format!(
-                    "Row {display_row}, column '{}': {message}",
-                    assignment.column
-                ))
-            })?;
-        }
-        for value in &row.pk_values {
-            validate_cell_value(value)
-                .map_err(|message| AppError::invalid_request(format!("Row {display_row}: {message}")))?;
-        }
+        let label = format!("Row {}", row_index + 1);
+        validate_pk_values(&label, &row.pk_values, request.pk_columns.len())?;
+        validate_assignments(&label, &row.assignments, true)?;
+    }
+
+    for (row_index, row) in request.inserts.iter().enumerate() {
+        let label = format!("Insert row {}", row_index + 1);
+        validate_insert_values(&label, &row.values)?;
+    }
+
+    for (row_index, row) in request.deletes.iter().enumerate() {
+        let label = format!("Delete row {}", row_index + 1);
+        validate_pk_values(&label, &row.pk_values, request.pk_columns.len())?;
     }
 
     Ok(())
@@ -187,10 +245,80 @@ pub fn build_update_sql(
     )
 }
 
+/// Builds the parameterized `INSERT` SQL for one row. Empty `columns` produces
+/// `INSERT ... DEFAULT VALUES`; otherwise only the supplied columns are named so
+/// omitted columns receive their database defaults (including auto-increment PKs).
+pub fn build_insert_sql(
+    style: PlaceholderStyle,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+) -> String {
+    let target = qualified_table(schema, table);
+    if columns.is_empty() {
+        return format!("INSERT INTO {target} DEFAULT VALUES");
+    }
+    let column_list = columns
+        .iter()
+        .map(|column| quote_identifier(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let placeholders = (1..=columns.len())
+        .map(|index| style.placeholder(index))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT INTO {target} ({column_list}) VALUES ({placeholders})")
+}
+
+/// Builds the parameterized `DELETE` SQL for one row identified by its PK.
+pub fn build_delete_sql(
+    style: PlaceholderStyle,
+    schema: Option<&str>,
+    table: &str,
+    pk_columns: &[String],
+) -> String {
+    let where_clauses = pk_columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            format!(
+                "{} = {}",
+                quote_identifier(column),
+                style.placeholder(index + 1)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    format!(
+        "DELETE FROM {} WHERE {where_clauses}",
+        qualified_table(schema, table)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{RowUpdate, UpdateAssignment};
+    use crate::models::{RowDelete, RowInsert, RowUpdate};
+
+    fn request_with_rows(rows: Vec<RowUpdate>) -> BatchUpdateRequest {
+        BatchUpdateRequest {
+            connection_id: "conn".to_owned(),
+            database_name: None,
+            schema: None,
+            table: "items".to_owned(),
+            pk_columns: vec!["id".to_owned()],
+            rows,
+            inserts: vec![],
+            deletes: vec![],
+        }
+    }
+
+    fn assignment(column: &str, value: CellValue) -> UpdateAssignment {
+        UpdateAssignment {
+            column: column.to_owned(),
+            value,
+        }
+    }
 
     #[test]
     fn quotes_identifiers_and_builds_parameterized_statements() {
@@ -222,22 +350,30 @@ mod tests {
         );
     }
 
-    fn request_with_rows(rows: Vec<RowUpdate>) -> BatchUpdateRequest {
-        BatchUpdateRequest {
-            connection_id: "conn".to_owned(),
-            database_name: None,
-            schema: None,
-            table: "items".to_owned(),
-            pk_columns: vec!["id".to_owned()],
-            rows,
-        }
-    }
-
-    fn assignment(column: &str, value: CellValue) -> UpdateAssignment {
-        UpdateAssignment {
-            column: column.to_owned(),
-            value,
-        }
+    #[test]
+    fn builds_insert_and_delete_statements_with_defaults() {
+        assert_eq!(
+            build_insert_sql(
+                PlaceholderStyle::Postgres,
+                Some("public"),
+                "users",
+                &["email".to_owned(), "name".to_owned()],
+            ),
+            "INSERT INTO \"public\".\"users\" (\"email\", \"name\") VALUES ($1, $2)"
+        );
+        assert_eq!(
+            build_insert_sql(PlaceholderStyle::Sqlite, None, "users", &[]),
+            "INSERT INTO \"users\" DEFAULT VALUES"
+        );
+        assert_eq!(
+            build_delete_sql(
+                PlaceholderStyle::Sqlite,
+                None,
+                "orders",
+                &["tenant_id".to_owned(), "id".to_owned()],
+            ),
+            "DELETE FROM \"orders\" WHERE \"tenant_id\" = ?1 AND \"id\" = ?2"
+        );
     }
 
     #[test]
@@ -274,5 +410,66 @@ mod tests {
 
         let empty_rows = request_with_rows(vec![]);
         assert!(validate_request(&empty_rows).is_err());
+    }
+
+    #[test]
+    fn validates_mixed_insert_update_delete_requests() {
+        let mut mixed = request_with_rows(vec![RowUpdate {
+            pk_values: vec![CellValue::I64("1".to_owned())],
+            assignments: vec![assignment("name", CellValue::Text("x".to_owned()))],
+        }]);
+        mixed.inserts = vec![
+            RowInsert { values: vec![] },
+            RowInsert {
+                values: vec![InsertValue {
+                    column: "name".to_owned(),
+                    value: CellValue::Text("new".to_owned()),
+                }],
+            },
+        ];
+        mixed.deletes = vec![RowDelete {
+            pk_values: vec![CellValue::I64("2".to_owned())],
+        }];
+        validate_request(&mixed).expect("valid mixed request");
+
+        let mut duplicate_insert = mixed.clone();
+        duplicate_insert.inserts = vec![RowInsert {
+            values: vec![
+                InsertValue {
+                    column: "name".to_owned(),
+                    value: CellValue::Null,
+                },
+                InsertValue {
+                    column: "name".to_owned(),
+                    value: CellValue::Null,
+                },
+            ],
+        }];
+        assert!(validate_request(&duplicate_insert).is_err());
+
+        let mut bad_delete = mixed;
+        bad_delete.deletes = vec![RowDelete { pk_values: vec![] }];
+        assert!(validate_request(&bad_delete).is_err());
+
+        let mut insert_only = BatchUpdateRequest {
+            connection_id: "conn".to_owned(),
+            database_name: None,
+            schema: None,
+            table: "items".to_owned(),
+            pk_columns: vec![],
+            rows: vec![],
+            inserts: vec![RowInsert {
+                values: vec![InsertValue {
+                    column: "name".to_owned(),
+                    value: CellValue::Text("new".to_owned()),
+                }],
+            }],
+            deletes: vec![],
+        };
+        validate_request(&insert_only).expect("insert-only request does not require PKs");
+        insert_only.deletes = vec![RowDelete {
+            pk_values: vec![CellValue::I64("1".to_owned())],
+        }];
+        assert!(validate_request(&insert_only).is_err());
     }
 }

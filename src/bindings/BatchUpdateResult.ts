@@ -4,4 +4,12 @@ export type BatchUpdateResult = {
 /**
  * Number of rows updated, as a decimal string.
  */
-rowsUpdated: string, };
+rowsUpdated: string, 
+/**
+ * Number of rows inserted, as a decimal string.
+ */
+rowsInserted: string, 
+/**
+ * Number of rows deleted, as a decimal string.
+ */
+rowsDeleted: string, };

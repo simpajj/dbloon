@@ -9,11 +9,15 @@ import type {
   QueryRequest,
   WorkspaceTab,
 } from "../bindings";
-import type { QueryTab, ResultView } from "../types/ui";
+import type { QueryTab, ResultView, StagedInsertRow } from "../types/ui";
 import type { ExplainPlan } from "../utils/explain";
 import { generateUuidV4 } from "../utils/uuid";
 import {
   applyEditsToBatches,
+  buildDuplicateRowValues,
+  cellValuesEqual,
+  editKey,
+  hasStagedChanges,
   revertEditInMap,
   revertRowInMap,
   stageEditInMap,
@@ -58,6 +62,8 @@ function createTabData(
     error: null,
     lastExecutedSql: null,
     edits: {},
+    stagedInserts: [],
+    stagedDeletes: [],
     reviewOpen: false,
     explain: null,
     resultView: "results",
@@ -90,6 +96,8 @@ function tabFromWorkspace(saved: WorkspaceTab): QueryTab {
     error: null,
     lastExecutedSql: null,
     edits: {},
+    stagedInserts: [],
+    stagedDeletes: [],
     reviewOpen: false,
     explain: null,
     resultView: "results",
@@ -158,6 +166,21 @@ export type QueriesState = {
   ) => void;
   revertEdit: (tabId: string, rowIndex: number, columnIndex: number) => void;
   revertRowEdits: (tabId: string, rowIndex: number) => void;
+  addStagedRow: (tabId: string) => string | null;
+  duplicateStagedRow: (
+    tabId: string,
+    rowIndex: number,
+    pkResultIndices: Iterable<number>,
+  ) => string | null;
+  setStagedRowCell: (
+    tabId: string,
+    draftId: string,
+    columnIndex: number,
+    value: CellValue | null,
+  ) => void;
+  removeStagedRow: (tabId: string, draftId: string) => void;
+  stageDeleteRow: (tabId: string, rowIndex: number) => void;
+  undoDeleteRow: (tabId: string, rowIndex: number) => void;
   discardEdits: (tabId: string) => void;
   setReviewOpen: (tabId: string, open: boolean) => void;
   applyCommittedEdits: (tabId: string) => void;
@@ -395,6 +418,8 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         error: null,
         lastExecutedSql: sql,
         edits: {},
+        stagedInserts: [],
+        stagedDeletes: [],
         reviewOpen: false,
         explain: null,
         resultView: "results",
@@ -520,12 +545,13 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
   stageEdit: (tabId, rowIndex, columnIndex, original, value) => {
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (tab.stagedDeletes.includes(rowIndex)) return tab;
         const edits = stageEditInMap(tab.edits, rowIndex, columnIndex, original, value);
         if (edits === tab.edits) return tab;
+        const next = { ...tab, edits };
         return {
-          ...tab,
-          edits,
-          reviewOpen: Object.keys(edits).length === 0 ? false : tab.reviewOpen,
+          ...next,
+          reviewOpen: hasStagedChanges(next) ? tab.reviewOpen : false,
         };
       }),
     }));
@@ -536,10 +562,10 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
       tabs: mapTab(state.tabs, tabId, (tab) => {
         const edits = revertEditInMap(tab.edits, rowIndex, columnIndex);
         if (edits === tab.edits) return tab;
+        const next = { ...tab, edits };
         return {
-          ...tab,
-          edits,
-          reviewOpen: Object.keys(edits).length === 0 ? false : tab.reviewOpen,
+          ...next,
+          reviewOpen: hasStagedChanges(next) ? tab.reviewOpen : false,
         };
       }),
     }));
@@ -550,10 +576,120 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
       tabs: mapTab(state.tabs, tabId, (tab) => {
         const edits = revertRowInMap(tab.edits, rowIndex);
         if (edits === tab.edits) return tab;
+        const next = { ...tab, edits };
+        return {
+          ...next,
+          reviewOpen: hasStagedChanges(next) ? tab.reviewOpen : false,
+        };
+      }),
+    }));
+  },
+
+  addStagedRow: (tabId) => {
+    const tab = get().tabs.find((item) => item.id === tabId);
+    if (!tab) return null;
+    const id = `draft-${generateUuidV4()}`;
+    const draft: StagedInsertRow = {
+      id,
+      values: new Array<CellValue | null>(tab.columns.length).fill(null),
+    };
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (item) => ({
+        ...item,
+        stagedInserts: [...item.stagedInserts, draft],
+      })),
+    }));
+    return id;
+  },
+
+  duplicateStagedRow: (tabId, rowIndex, pkResultIndices) => {
+    const tab = get().tabs.find((item) => item.id === tabId);
+    if (!tab) return null;
+    if (!Number.isInteger(rowIndex) || rowIndex < 0) return null;
+    if (tab.stagedDeletes.includes(rowIndex)) return null;
+    const flatRows = tab.batches.flatMap((batch) => batch.rows);
+    const sourceRow = flatRows[rowIndex];
+    if (!sourceRow) return null;
+    const columnCount = tab.columns.length || sourceRow.length;
+    const effectiveRow: CellValue[] = [];
+    for (let columnIndex = 0; columnIndex < columnCount; columnIndex += 1) {
+      const edit = tab.edits[editKey(rowIndex, columnIndex)];
+      effectiveRow.push(edit ? edit.value : sourceRow[columnIndex] ?? { type: "null" });
+    }
+    const id = `draft-${generateUuidV4()}`;
+    const draft: StagedInsertRow = {
+      id,
+      values: buildDuplicateRowValues(effectiveRow, columnCount, pkResultIndices),
+    };
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (item) => ({
+        ...item,
+        stagedInserts: [...item.stagedInserts, draft],
+      })),
+    }));
+    return id;
+  },
+
+  setStagedRowCell: (tabId, draftId, columnIndex, value) => {
+    if (!Number.isInteger(columnIndex) || columnIndex < 0) return;
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        const draftIndex = tab.stagedInserts.findIndex((draft) => draft.id === draftId);
+        if (draftIndex === -1) return tab;
+        const draft = tab.stagedInserts[draftIndex];
+        if (columnIndex >= tab.columns.length) return tab;
+        const existing = draft.values[columnIndex] ?? null;
+        if (existing === value) return tab;
+        if (existing !== null && value !== null && cellValuesEqual(existing, value)) return tab;
+        const values = draft.values.slice();
+        while (values.length < tab.columns.length) values.push(null);
+        values[columnIndex] = value;
+        const stagedInserts = tab.stagedInserts.slice();
+        stagedInserts[draftIndex] = { ...draft, values };
+        return { ...tab, stagedInserts };
+      }),
+    }));
+  },
+
+  removeStagedRow: (tabId, draftId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        const stagedInserts = tab.stagedInserts.filter((draft) => draft.id !== draftId);
+        if (stagedInserts.length === tab.stagedInserts.length) return tab;
+        const next = { ...tab, stagedInserts };
+        return {
+          ...next,
+          reviewOpen: hasStagedChanges(next) ? tab.reviewOpen : false,
+        };
+      }),
+    }));
+  },
+
+  stageDeleteRow: (tabId, rowIndex) => {
+    if (!Number.isInteger(rowIndex) || rowIndex < 0) return;
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (tab.stagedDeletes.includes(rowIndex)) return tab;
         return {
           ...tab,
-          edits,
-          reviewOpen: Object.keys(edits).length === 0 ? false : tab.reviewOpen,
+          edits: revertRowInMap(tab.edits, rowIndex),
+          stagedDeletes: [...tab.stagedDeletes, rowIndex].sort((left, right) => left - right),
+        };
+      }),
+    }));
+  },
+
+  undoDeleteRow: (tabId, rowIndex) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (!tab.stagedDeletes.includes(rowIndex)) return tab;
+        const next = {
+          ...tab,
+          stagedDeletes: tab.stagedDeletes.filter((index) => index !== rowIndex),
+        };
+        return {
+          ...next,
+          reviewOpen: hasStagedChanges(next) ? tab.reviewOpen : false,
         };
       }),
     }));
@@ -562,9 +698,9 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
   discardEdits: (tabId) => {
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) =>
-        Object.keys(tab.edits).length === 0 && !tab.reviewOpen
+        !hasStagedChanges(tab) && !tab.reviewOpen
           ? tab
-          : { ...tab, edits: {}, reviewOpen: false },
+          : { ...tab, edits: {}, stagedInserts: [], stagedDeletes: [], reviewOpen: false },
       ),
     }));
   },
@@ -580,11 +716,13 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
   applyCommittedEdits: (tabId) => {
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) => {
-        if (Object.keys(tab.edits).length === 0 && !tab.reviewOpen) return tab;
+        if (!hasStagedChanges(tab) && !tab.reviewOpen) return tab;
         return {
           ...tab,
           batches: applyEditsToBatches(tab.batches, tab.edits),
           edits: {},
+          stagedInserts: [],
+          stagedDeletes: [],
           reviewOpen: false,
         };
       }),

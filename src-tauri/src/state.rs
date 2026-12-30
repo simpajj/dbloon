@@ -956,9 +956,9 @@ impl ConnectionManager {
         }
     }
 
-    /// Executes a validated batch of parameterized `UPDATE` statements inside
-    /// one transaction. Each statement must affect exactly one row; otherwise
-    /// the entire transaction is rolled back.
+    /// Executes a validated batch of parameterized `INSERT` / `UPDATE` /
+    /// `DELETE` statements inside one transaction. Each statement must affect
+    /// exactly one row; otherwise the entire transaction is rolled back.
     pub async fn execute_batch_update(
         &self,
         request: BatchUpdateRequest,
@@ -969,7 +969,7 @@ impl ConnectionManager {
             .await?;
         if session.info.read_only {
             return Err(AppError::invalid_request(
-                "Connection is read-only; updates are not allowed.",
+                "Connection is read-only; writes are not allowed.",
             ));
         }
         let slot_id = format!("__batch_update__{}", Uuid::new_v4());
@@ -1820,6 +1820,21 @@ mod tests {
             .expect("save read-only");
         let read_only_info = manager.connect(&id).await.expect("connect read-only");
         assert!(read_only_info.read_only);
+        let read_only_batch = manager
+            .execute_batch_update(crate::models::BatchUpdateRequest {
+                connection_id: id.clone(),
+                database_name: None,
+                schema: None,
+                table: "anything".to_owned(),
+                pk_columns: vec![],
+                rows: vec![],
+                inserts: vec![crate::models::RowInsert { values: vec![] }],
+                deletes: vec![],
+            })
+            .await
+            .expect_err("read-only connection must reject batch writes");
+        assert_eq!(read_only_batch.code, ErrorCode::InvalidRequest);
+        assert!(read_only_batch.message.contains("read-only"));
         {
             let active = manager.active.lock().expect("active lock");
             let key = SessionKey {
@@ -3001,12 +3016,16 @@ mod tests {
                     ],
                 },
             ],
+            inserts: vec![],
+            deletes: vec![],
         };
         let result = manager
             .execute_batch_update(update)
             .await
             .expect("batch update");
         assert_eq!(result.rows_updated, "2");
+        assert_eq!(result.rows_inserted, "0");
+        assert_eq!(result.rows_deleted, "0");
 
         let rows = collected_rows(
             &manager
@@ -3055,6 +3074,8 @@ mod tests {
                     }],
                 },
             ],
+            inserts: vec![],
+            deletes: vec![],
         };
         let error = manager
             .execute_batch_update(stale)
@@ -3106,6 +3127,8 @@ mod tests {
                     value: CellValue::Text("z".to_owned()),
                 }],
             }],
+            inserts: vec![],
+            deletes: vec![],
         };
         let error = manager
             .execute_batch_update(multi_match)
@@ -3136,6 +3159,191 @@ mod tests {
             follow_up.last(),
             Some(QueryEvent::Finished { stats, .. }) if !stats.canceled && !stats.truncated
         ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_batch_mixed_insert_update_delete_is_atomic() {
+        use crate::models::{
+            BatchUpdateRequest, CellValue, InsertValue, RowDelete, RowInsert, RowUpdate,
+            UpdateAssignment,
+        };
+
+        let (_temp, manager, id) = sqlite_query_manager().await;
+        for sql in [
+            "CREATE TABLE widgets (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, qty INTEGER DEFAULT 7, note TEXT DEFAULT 'auto')",
+            "INSERT INTO widgets (id, name, qty, note) VALUES (1, 'alpha', 1, 'keep'), (2, 'beta', 2, 'remove')",
+        ] {
+            let events = manager
+                .execute_query_collect(request(&id, sql, None))
+                .await
+                .expect("setup widgets");
+            assert!(matches!(events.last(), Some(QueryEvent::Finished { .. })));
+        }
+
+        let mixed = BatchUpdateRequest {
+            connection_id: id.clone(),
+            database_name: None,
+            schema: None,
+            table: "widgets".to_owned(),
+            pk_columns: vec!["id".to_owned()],
+            rows: vec![RowUpdate {
+                pk_values: vec![CellValue::I64("1".to_owned())],
+                assignments: vec![UpdateAssignment {
+                    column: "name".to_owned(),
+                    value: CellValue::Text("alpha-updated".to_owned()),
+                }],
+            }],
+            inserts: vec![RowInsert {
+                // id and note are omitted so autoincrement and the DEFAULT apply.
+                values: vec![
+                    InsertValue {
+                        column: "name".to_owned(),
+                        value: CellValue::Text("gamma".to_owned()),
+                    },
+                    InsertValue {
+                        column: "qty".to_owned(),
+                        value: CellValue::I64("42".to_owned()),
+                    },
+                ],
+            }],
+            deletes: vec![RowDelete {
+                pk_values: vec![CellValue::I64("2".to_owned())],
+            }],
+        };
+        let result = manager
+            .execute_batch_update(mixed)
+            .await
+            .expect("mixed batch");
+        assert_eq!(result.rows_updated, "1");
+        assert_eq!(result.rows_inserted, "1");
+        assert_eq!(result.rows_deleted, "1");
+
+        let rows = collected_rows(
+            &manager
+                .execute_query_collect(request(
+                    &id,
+                    "SELECT id, name, qty, note FROM widgets ORDER BY id",
+                    None,
+                ))
+                .await
+                .expect("select after mixed batch"),
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    CellValue::I64("1".to_owned()),
+                    CellValue::Text("alpha-updated".to_owned()),
+                    CellValue::I64("1".to_owned()),
+                    CellValue::Text("keep".to_owned()),
+                ],
+                vec![
+                    CellValue::I64("3".to_owned()),
+                    CellValue::Text("gamma".to_owned()),
+                    CellValue::I64("42".to_owned()),
+                    CellValue::Text("auto".to_owned()),
+                ],
+            ]
+        );
+
+        // A DELETE that matches 0 rows rolls back the whole mixed transaction,
+        // including the preceding UPDATE and INSERT statements.
+        let rollback = BatchUpdateRequest {
+            connection_id: id.clone(),
+            database_name: None,
+            schema: None,
+            table: "widgets".to_owned(),
+            pk_columns: vec!["id".to_owned()],
+            rows: vec![RowUpdate {
+                pk_values: vec![CellValue::I64("1".to_owned())],
+                assignments: vec![UpdateAssignment {
+                    column: "name".to_owned(),
+                    value: CellValue::Text("should-roll-back".to_owned()),
+                }],
+            }],
+            inserts: vec![RowInsert {
+                values: vec![InsertValue {
+                    column: "name".to_owned(),
+                    value: CellValue::Text("delta".to_owned()),
+                }],
+            }],
+            deletes: vec![RowDelete {
+                pk_values: vec![CellValue::I64("999".to_owned())],
+            }],
+        };
+        let error = manager
+            .execute_batch_update(rollback)
+            .await
+            .expect_err("missing delete target must roll back");
+        assert_eq!(error.code, ErrorCode::QueryFailed);
+        assert!(error.message.contains("DELETE"));
+        assert!(error.message.contains("0 rows"));
+
+        let rows = collected_rows(
+            &manager
+                .execute_query_collect(request(
+                    &id,
+                    "SELECT id, name, qty, note FROM widgets ORDER BY id",
+                    None,
+                ))
+                .await
+                .expect("select after rollback"),
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    CellValue::I64("1".to_owned()),
+                    CellValue::Text("alpha-updated".to_owned()),
+                    CellValue::I64("1".to_owned()),
+                    CellValue::Text("keep".to_owned()),
+                ],
+                vec![
+                    CellValue::I64("3".to_owned()),
+                    CellValue::Text("gamma".to_owned()),
+                    CellValue::I64("42".to_owned()),
+                    CellValue::Text("auto".to_owned()),
+                ],
+            ]
+        );
+
+        // An insert with no explicit columns uses DEFAULT VALUES.
+        manager
+            .execute_query_collect(request(
+                &id,
+                "CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT DEFAULT 'unnamed')",
+                None,
+            ))
+            .await
+            .expect("create tags");
+        let default_insert = BatchUpdateRequest {
+            connection_id: id.clone(),
+            database_name: None,
+            schema: None,
+            table: "tags".to_owned(),
+            pk_columns: vec![],
+            rows: vec![],
+            inserts: vec![RowInsert { values: vec![] }],
+            deletes: vec![],
+        };
+        let result = manager
+            .execute_batch_update(default_insert)
+            .await
+            .expect("default values insert");
+        assert_eq!(result.rows_inserted, "1");
+        let rows = collected_rows(
+            &manager
+                .execute_query_collect(request(&id, "SELECT id, label FROM tags", None))
+                .await
+                .expect("select tags"),
+        );
+        assert_eq!(
+            rows,
+            vec![vec![
+                CellValue::I64("1".to_owned()),
+                CellValue::Text("unnamed".to_owned()),
+            ]]
+        );
     }
 
     #[tokio::test]

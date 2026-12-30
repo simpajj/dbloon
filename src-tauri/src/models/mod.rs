@@ -21,6 +21,9 @@ pub use history::{HistoryStatus, QueryHistoryEntry};
 pub use schema::{
     ColumnMeta, ForeignKeyMeta, NodeId, RelationInfo, SchemaNode, SchemaNodeKind,
 };
-pub use update::{BatchUpdateRequest, BatchUpdateResult, RowUpdate, UpdateAssignment};
+pub use update::{
+    BatchUpdateRequest, BatchUpdateResult, InsertValue, RowDelete, RowInsert, RowUpdate,
+    UpdateAssignment,
+};
 pub use value::CellValue;
 pub use workspace::{Workbook, WorkbookQuery, WorkspaceTab};

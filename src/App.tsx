@@ -19,6 +19,7 @@ import {
   type AppAction,
 } from "./utils/appActions";
 import { selectedSidebarDatabase } from "./utils/databaseSelection";
+import { hasStagedChanges } from "./utils/edits";
 import { EXPLAIN_REQUEST_EVENT } from "./utils/explain";
 import { saveLinkedWorkbookTab } from "./utils/workbookSave";
 
@@ -83,7 +84,7 @@ export function App() {
           return;
         case "commit-edits":
           if (dialogOpen || !active) return;
-          if (Object.keys(active.edits).length > 0) {
+          if (hasStagedChanges(active)) {
             queries.setReviewOpen(active.id, true);
           } else if (active.workbookId && active.workbookQueryId) {
             void saveLinkedWorkbookTab(active.id);

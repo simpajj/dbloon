@@ -40,7 +40,9 @@ import {
 } from "../../utils/copySql";
 import {
   cellEditorKind,
+  countStagedChanges,
   editKey,
+  hasStagedChanges,
   type CellEditorKind,
 } from "../../utils/edits";
 import {
@@ -70,10 +72,19 @@ type CellPoint = { row: number; col: number };
 type Selection = { anchor: CellPoint; focus: CellPoint };
 type SortState = { col: number; dir: "asc" | "desc" } | null;
 
+type RowRef =
+  | { kind: "base"; originalRow: number }
+  | { kind: "draft"; draftId: string; draftIndex: number };
+
+type InlineEditingTarget =
+  | { kind: "base"; originalRow: number }
+  | { kind: "draft"; draftId: string };
+
 type InlineEditingState = {
-  rowIndex: number;
+  target: InlineEditingTarget;
   colIndex: number;
   cell: CellValue;
+  isDefault: boolean;
   kind: CellEditorKind;
 };
 
@@ -266,6 +277,8 @@ export function ResultsGrid({
     | "columns"
     | "batches"
     | "edits"
+    | "stagedInserts"
+    | "stagedDeletes"
     | "connectionId"
     | "databaseName"
     | "lastExecutedSql"
@@ -278,10 +291,18 @@ export function ResultsGrid({
   const columns = tab.columns;
   const flat = useFlatRows(tab.batches);
   const rows = flat.rows;
+  const stagedInserts = tab.stagedInserts;
+  const stagedDeletes = tab.stagedDeletes;
 
   const stageEdit = useQueriesStore((state) => state.stageEdit);
   const revertEdit = useQueriesStore((state) => state.revertEdit);
   const revertRowEdits = useQueriesStore((state) => state.revertRowEdits);
+  const addStagedRow = useQueriesStore((state) => state.addStagedRow);
+  const duplicateStagedRow = useQueriesStore((state) => state.duplicateStagedRow);
+  const setStagedRowCell = useQueriesStore((state) => state.setStagedRowCell);
+  const removeStagedRow = useQueriesStore((state) => state.removeStagedRow);
+  const stageDeleteRow = useQueriesStore((state) => state.stageDeleteRow);
+  const undoDeleteRow = useQueriesStore((state) => state.undoDeleteRow);
   const discardEdits = useQueriesStore((state) => state.discardEdits);
   const setReviewOpen = useQueriesStore((state) => state.setReviewOpen);
   const dismissExport = useQueriesStore((state) => state.dismissExport);
@@ -314,6 +335,7 @@ export function ResultsGrid({
     col: number | null;
   } | null>(null);
   const [peekStack, setPeekStack] = useState<ForeignKeyPeekTarget[]>([]);
+  const [selectedRowHeader, setSelectedRowHeader] = useState<number | null>(null);
 
   const columnsKey = useMemo(
     () => columns.map((column) => `${column.name}:${column.typeName}`).join("\u0001"),
@@ -331,6 +353,7 @@ export function ResultsGrid({
     setCopyMenuOpen(false);
     setContextMenu(null);
     setPeekStack([]);
+    setSelectedRowHeader(null);
   }, [tab.queryId]);
 
   useEffect(() => {
@@ -409,6 +432,7 @@ export function ResultsGrid({
     setContextMenu(null);
     setCopyMenuOpen(false);
     setPeekStack([]);
+    setSelectedRowHeader(null);
   }, [columnsKey, columns]);
 
   useEffect(() => {
@@ -459,14 +483,36 @@ export function ResultsGrid({
     return indices;
   }, [rows, flat.version, sort]);
 
-  const rowCount = sortedIndices.length;
+  const rowRefs = useMemo<RowRef[]>(() => {
+    const refs: RowRef[] = sortedIndices.map((originalRow) => ({
+      kind: "base" as const,
+      originalRow,
+    }));
+    stagedInserts.forEach((draft, draftIndex) => {
+      refs.push({ kind: "draft", draftId: draft.id, draftIndex });
+    });
+    return refs;
+  }, [sortedIndices, stagedInserts]);
+
+  const rowCount = rowRefs.length;
   const bounds = selection ? normalizeSelection(selection) : null;
   const selectedCount = bounds
     ? (bounds.r2 - bounds.r1 + 1) * (bounds.c2 - bounds.c1 + 1)
     : 0;
   const canCopy = bounds !== null && rowCount > 0 && selectedCount > 0;
   const canCopyIn = canCopy && bounds !== null && bounds.c1 === bounds.c2;
-  const editCount = Object.keys(tab.edits).length;
+  const stagedCounts = countStagedChanges({
+    edits: tab.edits,
+    stagedInserts,
+    stagedDeletes,
+  });
+  const stagedTotal =
+    stagedCounts.insertCount + stagedCounts.updateCount + stagedCounts.deleteCount;
+  const hasChanges = hasStagedChanges({
+    edits: tab.edits,
+    stagedInserts,
+    stagedDeletes,
+  });
 
   const foreignKeyLookup = useTableForeignKeys({
     connectionId: tab.connectionId,
@@ -535,6 +581,19 @@ export function ResultsGrid({
     return edit ? edit.value : getCell(rows[originalRow], col);
   };
 
+  const cellForRef = (ref: RowRef, col: number): CellValue | null => {
+    if (ref.kind === "draft") {
+      return stagedInserts[ref.draftIndex]?.values[col] ?? null;
+    }
+    return cellFor(ref.originalRow, col);
+  };
+
+  const cellForDisplay = (displayRow: number, col: number): CellValue => {
+    const ref = rowRefs[displayRow];
+    if (!ref) return NULL_CELL;
+    return cellForRef(ref, col) ?? NULL_CELL;
+  };
+
   // Native macOS Edit > Copy and Cmd+C are handled by AppKit before keydown
   // reaches the webview. Handle the resulting DOM copy event so grid
   // selections still copy as TSV when the grid itself has focus.
@@ -545,11 +604,10 @@ export function ResultsGrid({
       if (!bounds || rowCount === 0) return;
       const selected: CellValue[][] = [];
       for (let r = bounds.r1; r <= bounds.r2; r += 1) {
-        const originalRow = sortedIndices[r];
-        if (originalRow === undefined) continue;
+        if (!rowRefs[r]) continue;
         const slice: CellValue[] = [];
         for (let c = bounds.c1; c <= bounds.c2; c += 1) {
-          slice.push(cellFor(originalRow, c));
+          slice.push(cellForDisplay(r, c));
         }
         selected.push(slice);
       }
@@ -567,10 +625,10 @@ export function ResultsGrid({
   ): { foreignKey: ForeignKeyMeta; cell: CellValue } | null => {
     const foreignKey = columnForeignKeys[col] ?? null;
     if (!foreignKey) return null;
-    const originalRow = sortedIndices[displayRow];
+    const ref = rowRefs[displayRow];
     const column = columns[col];
-    if (originalRow === undefined || !column) return null;
-    const cell = cellFor(originalRow, col);
+    if (!ref || ref.kind !== "base" || !column) return null;
+    const cell = cellFor(ref.originalRow, col);
     if (cell.type === "null") return null;
     return { foreignKey, cell };
   };
@@ -623,12 +681,19 @@ export function ResultsGrid({
   };
 
   const openInspector = (displayRow: number, col: number) => {
-    const originalRow = sortedIndices[displayRow];
+    const ref = rowRefs[displayRow];
     const column = columns[col];
-    if (originalRow === undefined || !column) return;
+    if (!ref || !column) return;
+    if (ref.kind === "draft") {
+      const value = cellForRef(ref, col);
+      if (value === null) return;
+      setPeekStack([]);
+      setInspector({ cell: value, column });
+      return;
+    }
     setPeekStack([]);
     setInspector({
-      cell: cellFor(originalRow, col),
+      cell: cellFor(ref.originalRow, col),
       column,
     });
   };
@@ -638,23 +703,58 @@ export function ResultsGrid({
       openInspector(displayRow, col);
       return;
     }
-    const originalRow = sortedIndices[displayRow];
+    const ref = rowRefs[displayRow];
     const column = columns[col];
-    if (originalRow === undefined || !column) return;
-    const effective = cellFor(originalRow, col);
+    if (!ref || !column) return;
     const tableColumn = editability.target.tableColumnsByIndex[col] ?? null;
-    const kind = cellEditorKind(effective, tableColumn);
-    if (kind === "bytes" || effective.type === "bytes") {
-      openInspector(displayRow, col);
+    if (ref.kind === "base") {
+      if (stagedDeletes.includes(ref.originalRow)) return;
+      const effective = cellFor(ref.originalRow, col);
+      const kind = cellEditorKind(effective, tableColumn);
+      if (kind === "bytes" || effective.type === "bytes") {
+        openInspector(displayRow, col);
+        return;
+      }
+      setSelection({
+        anchor: { row: displayRow, col },
+        focus: { row: displayRow, col },
+      });
+      setSelectedRowHeader(null);
+      setInspector(null);
+      setPeekStack([]);
+      setEditing({
+        target: { kind: "base", originalRow: ref.originalRow },
+        colIndex: col,
+        cell: effective,
+        isDefault: false,
+        kind,
+      });
+      return;
+    }
+    const draft = stagedInserts[ref.draftIndex];
+    if (!draft) return;
+    const raw = draft.values[col] ?? null;
+    const isDefault = raw === null;
+    const initialCell = raw ?? NULL_CELL;
+    const kind = cellEditorKind(isDefault ? undefined : raw, tableColumn);
+    if (kind === "bytes" || (raw !== null && raw.type === "bytes")) {
+      if (!isDefault) openInspector(displayRow, col);
       return;
     }
     setSelection({
       anchor: { row: displayRow, col },
       focus: { row: displayRow, col },
     });
+    setSelectedRowHeader(null);
     setInspector(null);
     setPeekStack([]);
-    setEditing({ rowIndex: originalRow, colIndex: col, cell: effective, kind });
+    setEditing({
+      target: { kind: "draft", draftId: draft.id },
+      colIndex: col,
+      cell: initialCell,
+      isDefault,
+      kind,
+    });
   };
 
   const showCopyFeedback = (message: string) => {
@@ -669,11 +769,10 @@ export function ResultsGrid({
     if (!bounds || rowCount === 0) return;
     const selected: CellValue[][] = [];
     for (let r = bounds.r1; r <= bounds.r2; r += 1) {
-      const originalRow = sortedIndices[r];
-      if (originalRow === undefined) continue;
+      if (!rowRefs[r]) continue;
       const slice: CellValue[] = [];
       for (let c = bounds.c1; c <= bounds.c2; c += 1) {
-        slice.push(cellFor(originalRow, c));
+        slice.push(cellForDisplay(r, c));
       }
       selected.push(slice);
     }
@@ -692,10 +791,10 @@ export function ResultsGrid({
     if (!bounds || rowCount === 0) return [];
     const coords: SqlCoordinate[] = [];
     for (let r = bounds.r1; r <= bounds.r2; r += 1) {
-      const originalRow = sortedIndices[r];
-      if (originalRow === undefined) continue;
+      const ref = rowRefs[r];
+      if (!ref || ref.kind !== "base") continue;
       for (let c = bounds.c1; c <= bounds.c2; c += 1) {
-        coords.push({ row: originalRow, col: c });
+        coords.push({ row: ref.originalRow, col: c });
       }
     }
     return coords;
@@ -793,9 +892,71 @@ export function ResultsGrid({
     }
   };
 
+  const selectNewDraftRow = () => {
+    if (columns.length === 0) return;
+    setSelection({
+      anchor: { row: rowCount, col: 0 },
+      focus: { row: rowCount, col: 0 },
+    });
+    setSelectedRowHeader(null);
+    rowVirtualizer.scrollToIndex(rowCount, { align: "auto" });
+  };
+
+  const handleAddStagedRow = () => {
+    if (!editability.editable || !editability.target) return;
+    setEditing(null);
+    setContextMenu(null);
+    const draftId = addStagedRow(tabId);
+    if (draftId) selectNewDraftRow();
+  };
+
+  const handleDuplicateRow = (displayRow: number) => {
+    if (!editability.editable || !editability.target) return;
+    const ref = rowRefs[displayRow];
+    if (!ref || ref.kind !== "base") return;
+    setEditing(null);
+    setContextMenu(null);
+    const draftId = duplicateStagedRow(
+      tabId,
+      ref.originalRow,
+      editability.target.pkResultIndices,
+    );
+    if (draftId) selectNewDraftRow();
+  };
+
+  const handleDeleteRow = (displayRow: number) => {
+    if (!editability.editable || !editability.target) return;
+    const ref = rowRefs[displayRow];
+    if (!ref) return;
+    setEditing(null);
+    setContextMenu(null);
+    if (ref.kind === "draft") {
+      removeStagedRow(tabId, ref.draftId);
+      setSelection(null);
+      setSelectedRowHeader(null);
+    } else {
+      stageDeleteRow(tabId, ref.originalRow);
+    }
+  };
+
+  const handleUndoDeleteRow = (displayRow: number) => {
+    const ref = rowRefs[displayRow];
+    if (!ref || ref.kind !== "base") return;
+    setContextMenu(null);
+    undoDeleteRow(tabId, ref.originalRow);
+  };
+
+  const handleRemoveDraftRow = (draftId: string) => {
+    setEditing(null);
+    setContextMenu(null);
+    removeStagedRow(tabId, draftId);
+    setSelection(null);
+    setSelectedRowHeader(null);
+  };
+
   const openContextMenu = (x: number, y: number, cell?: CellPoint) => {
     const menuWidth = 232;
-    const menuHeight = cell ? 320 : 250;
+    const menuHeight = cell ? 460 : 390;
     setContextMenu({
       x: Math.max(4, Math.min(x, window.innerWidth - menuWidth - 4)),
       y: Math.max(4, Math.min(y, window.innerHeight - menuHeight - 4)),
@@ -834,6 +995,7 @@ export function ResultsGrid({
       return null;
     });
     setSelection(null);
+    setSelectedRowHeader(null);
     setInspector(null);
     setEditing(null);
   };
@@ -895,6 +1057,7 @@ export function ResultsGrid({
     }
     event.preventDefault();
     if (editing) setEditing(null);
+    setSelectedRowHeader(null);
     parentRef.current?.focus({ preventScroll: true });
     if (event.shiftKey && selection) {
       setSelection({ anchor: selection.anchor, focus: { row: displayRow, col } });
@@ -920,6 +1083,7 @@ export function ResultsGrid({
     if (event.button !== 0) return;
     event.preventDefault();
     if (editing) setEditing(null);
+    setSelectedRowHeader(displayRow);
     parentRef.current?.focus({ preventScroll: true });
     if (event.shiftKey && selection) {
       const anchorRow = selection.anchor.row;
@@ -945,20 +1109,45 @@ export function ResultsGrid({
       }
       return;
     }
+    if (
+      (event.key === "Delete" || event.key === "Backspace") &&
+      selectedRowHeader !== null &&
+      !editing
+    ) {
+      event.preventDefault();
+      if (!editability.editable || !editability.target) return;
+      const ref = rowRefs[selectedRowHeader];
+      if (!ref) return;
+      if (ref.kind === "draft") {
+        handleRemoveDraftRow(ref.draftId);
+      } else if (!stagedDeletes.includes(ref.originalRow)) {
+        stageDeleteRow(tabId, ref.originalRow);
+      }
+      return;
+    }
     if (event.key === "Escape") {
       if (selection && bounds) {
-        const originalRow = sortedIndices[selection.focus.row];
+        const ref = rowRefs[selection.focus.row];
         const col = selection.focus.col;
-        if (
-          originalRow !== undefined &&
-          tab.edits[editKey(originalRow, col)] !== undefined
-        ) {
-          event.preventDefault();
-          revertEdit(tabId, originalRow, col);
-          return;
+        if (ref?.kind === "base") {
+          const edit = tab.edits[editKey(ref.originalRow, col)];
+          if (edit !== undefined) {
+            event.preventDefault();
+            revertEdit(tabId, ref.originalRow, col);
+            return;
+          }
+        }
+        if (ref?.kind === "draft") {
+          const draft = stagedInserts[ref.draftIndex];
+          if (draft && draft.values[col] != null) {
+            event.preventDefault();
+            setStagedRowCell(tabId, ref.draftId, col, null);
+            return;
+          }
         }
       }
       setSelection(null);
+      setSelectedRowHeader(null);
       setInspector(null);
       return;
     }
@@ -994,6 +1183,7 @@ export function ResultsGrid({
         return;
     }
     event.preventDefault();
+    setSelectedRowHeader(null);
     const nextFocus = { row: focusRow, col: focusCol };
     if (event.shiftKey) {
       setSelection({ anchor: selection.anchor, focus: nextFocus });
@@ -1013,6 +1203,22 @@ export function ResultsGrid({
     contextMenu && contextMenu.displayRow !== null && contextMenu.col !== null
       ? foreignKeyTargetForCell(contextMenu.displayRow, contextMenu.col)
       : null;
+  const contextRowRef =
+    contextMenu && contextMenu.displayRow !== null
+      ? rowRefs[contextMenu.displayRow] ?? null
+      : null;
+  const contextBaseDeleted =
+    contextRowRef?.kind === "base" &&
+    stagedDeletes.includes(contextRowRef.originalRow);
+  const contextDraft =
+    contextRowRef?.kind === "draft"
+      ? stagedInserts[contextRowRef.draftIndex] ?? null
+      : null;
+  const contextDraftCellExplicit =
+    contextDraft !== null &&
+    contextMenu?.col !== null &&
+    contextMenu?.col !== undefined &&
+    contextDraft.values[contextMenu.col] != null;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -1032,20 +1238,33 @@ export function ResultsGrid({
           </span>
         ) : null}
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          {editCount > 0 ? (
+          {editability.editable && editability.target ? (
+            <button
+              type="button"
+              className="btn btn-ghost h-[19px] px-1.5 text-[10px] text-emerald-400 hover:bg-emerald-500/10"
+              disabled={tab.running}
+              title="Add a staged draft row (INSERT; DEFAULT columns are omitted)"
+              onClick={handleAddStagedRow}
+            >
+              <Icon name="plus" size={9} />
+              Row
+            </button>
+          ) : null}
+          {hasChanges ? (
             <>
               <span
                 className="whitespace-nowrap px-1 text-[10px] font-medium text-warn"
-                title="Staged local edits not yet committed to the database"
+                title={`Staged changes not yet committed: +${stagedCounts.insertCount} insert, ~${stagedCounts.updateCount} update, -${stagedCounts.deleteCount} delete`}
               >
-                {editCount} unsaved
+                {stagedTotal} unsaved
               </span>
               <button
                 type="button"
                 className="btn btn-ghost h-[19px] px-1.5 text-[10px]"
-                title="Discard all staged edits on this tab"
+                title="Discard all staged inserts, edits, and deletes on this tab"
                 onClick={() => {
                   setEditing(null);
+                  setSelectedRowHeader(null);
                   discardEdits(tabId);
                 }}
               >
@@ -1262,7 +1481,12 @@ export function ResultsGrid({
           className="absolute inset-0 overflow-auto outline-none"
           onKeyDown={handleGridKeyDown}
           onContextMenu={(event) => {
-            if (!canCopy) return;
+            if (
+              !canCopy &&
+              !(editability.editable && editability.target)
+            ) {
+              return;
+            }
             event.preventDefault();
             openContextMenu(event.clientX, event.clientY, selection?.focus);
           }}
@@ -1348,17 +1572,38 @@ export function ResultsGrid({
             >
               {virtualItems.map((virtualRow) => {
                 const displayRow = virtualRow.index;
-                const originalRow = sortedIndices[displayRow];
-                if (originalRow === undefined) return null;
-                const row = rows[originalRow];
-                const rowHasEdits = columns.some(
-                  (_column, colIndex) =>
-                    tab.edits[editKey(originalRow, colIndex)] !== undefined,
-                );
+                const ref = rowRefs[displayRow];
+                if (!ref) return null;
+                const isDraft = ref.kind === "draft";
+                const draft = isDraft ? stagedInserts[ref.draftIndex] : null;
+                const originalRow = ref.kind === "base" ? ref.originalRow : null;
+                const row = originalRow !== null ? rows[originalRow] : undefined;
+                const isDeleted =
+                  ref.kind === "base" && stagedDeletes.includes(ref.originalRow);
+                const rowHasEdits =
+                  ref.kind === "base" &&
+                  columns.some(
+                    (_column, colIndex) =>
+                      tab.edits[editKey(ref.originalRow, colIndex)] !== undefined,
+                  );
+                const rowKey =
+                  ref.kind === "draft"
+                    ? `draft-${ref.draftId}`
+                    : `row-${ref.originalRow}`;
+                const rowClassName = [
+                  "absolute left-0 top-0 flex border-b border-border/50",
+                  isDeleted
+                    ? "bg-danger/10 hover:bg-danger/15"
+                    : isDraft
+                      ? "bg-emerald-500/10 hover:bg-emerald-500/15"
+                      : "hover:bg-[var(--hover)]",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
                 return (
                   <div
-                    key={originalRow}
-                    className="absolute left-0 top-0 flex border-b border-border/50 hover:bg-[var(--hover)]"
+                    key={rowKey}
+                    className={rowClassName}
                     style={{
                       height: ROW_HEIGHT,
                       width: totalWidth,
@@ -1369,40 +1614,95 @@ export function ResultsGrid({
                   >
                     <div
                       className={`flex shrink-0 cursor-default select-none items-center gap-1 border-r border-border/60 font-mono text-[10px] ${
-                        rowHasEdits
-                          ? "justify-between pl-1 text-warn"
-                          : "justify-end pr-1.5 text-faint"
+                        isDraft
+                          ? "justify-between pl-1 text-emerald-400"
+                          : isDeleted
+                            ? "justify-between pl-1 text-danger"
+                            : rowHasEdits
+                              ? "justify-between pl-1 text-warn"
+                              : "justify-end pr-1.5 text-faint"
                       }`}
                       style={{ width: ROW_NUM_WIDTH, height: ROW_HEIGHT }}
                       onPointerDown={(event) => handleRowNumberPointerDown(event, displayRow)}
                       title={
-                        rowHasEdits
-                          ? `Row ${originalRow + 1} has staged edits`
-                          : `Row ${originalRow + 1}`
+                        isDraft
+                          ? "New staged row (not yet committed)"
+                          : isDeleted
+                            ? `Row ${(originalRow ?? displayRow) + 1} staged for deletion — click undo to revert`
+                            : rowHasEdits
+                              ? `Row ${(originalRow ?? displayRow) + 1} has staged edits`
+                              : `Row ${(originalRow ?? displayRow) + 1}`
                       }
                     >
-                      <span>{originalRow + 1}</span>
-                      {rowHasEdits ? (
-                        <button
-                          type="button"
-                          className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[2px] text-warn/90 hover:bg-warn/20"
-                          title={`Revert all changes in row ${originalRow + 1}`}
-                          aria-label={`Revert row ${originalRow + 1}`}
-                          onPointerDown={(event) => event.stopPropagation()}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            setEditing(null);
-                            revertRowEdits(tabId, originalRow);
-                          }}
-                        >
-                          <Icon name="refresh" size={8} />
-                        </button>
-                      ) : null}
+                      {isDraft ? (
+                        <>
+                          <span className="font-semibold">+</span>
+                          <button
+                            type="button"
+                            className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[2px] text-emerald-400/90 hover:bg-emerald-500/20"
+                            title="Remove draft row"
+                            aria-label="Remove draft row"
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              handleRemoveDraftRow(ref.draftId);
+                            }}
+                          >
+                            <Icon name="x" size={8} />
+                          </button>
+                        </>
+                      ) : isDeleted && originalRow !== null ? (
+                        <>
+                          <span className="line-through">{originalRow + 1}</span>
+                          <button
+                            type="button"
+                            className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[2px] text-danger/90 hover:bg-danger/20"
+                            title={`Undo delete for row ${originalRow + 1}`}
+                            aria-label={`Undo delete for row ${originalRow + 1}`}
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              undoDeleteRow(tabId, originalRow);
+                            }}
+                          >
+                            <Icon name="refresh" size={8} />
+                          </button>
+                        </>
+                      ) : rowHasEdits && originalRow !== null ? (
+                        <>
+                          <span>{originalRow + 1}</span>
+                          <button
+                            type="button"
+                            className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[2px] text-warn/90 hover:bg-warn/20"
+                            title={`Revert all changes in row ${originalRow + 1}`}
+                            aria-label={`Revert row ${originalRow + 1}`}
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setEditing(null);
+                              revertRowEdits(tabId, originalRow);
+                            }}
+                          >
+                            <Icon name="refresh" size={8} />
+                          </button>
+                        </>
+                      ) : (
+                        <span>{(originalRow ?? displayRow) + 1}</span>
+                      )}
                     </div>
                     {columns.map((column, colIndex) => {
-                      const edit = tab.edits[editKey(originalRow, colIndex)];
-                      const isEdited = edit !== undefined;
-                      const cell = edit ? edit.value : getCell(row, colIndex);
+                      let cell: CellValue;
+                      let isDefault = false;
+                      let isEdited = false;
+                      if (ref.kind === "draft") {
+                        const raw = draft?.values[colIndex] ?? null;
+                        isDefault = raw === null;
+                        cell = raw ?? NULL_CELL;
+                      } else {
+                        const edit = tab.edits[editKey(ref.originalRow, colIndex)];
+                        isEdited = edit !== undefined;
+                        cell = edit ? edit.value : getCell(row, colIndex);
+                      }
                       const width = widthFor(colIndex);
                       const selected =
                         bounds !== null &&
@@ -1412,50 +1712,79 @@ export function ResultsGrid({
                         colIndex <= bounds.c2;
                       const isEditingCell =
                         editing !== null &&
-                        editing.rowIndex === originalRow &&
-                        editing.colIndex === colIndex;
-                      const isNull = cell.type === "null";
-                      const isEmptyText = cell.type === "text" && cell.value === "";
-                      const numeric = cell.type === "i64" || cell.type === "f64";
-                      const canInspect =
-                        cell.type === "text" ||
-                        cell.type === "json" ||
-                        cell.type === "bytes";
-                      const isLarge = canInspect && cell.value.length > 40;
+                        editing.colIndex === colIndex &&
+                        ((ref.kind === "base" &&
+                          editing.target.kind === "base" &&
+                          editing.target.originalRow === ref.originalRow) ||
+                          (ref.kind === "draft" &&
+                            editing.target.kind === "draft" &&
+                            editing.target.draftId === ref.draftId));
+                      const isNull = !isDefault && cell.type === "null";
+                      const isEmptyText =
+                        !isDefault && cell.type === "text" && cell.value === "";
+                      const numeric =
+                        !isDefault && (cell.type === "i64" || cell.type === "f64");
+                      const inspectableValue =
+                        !isDefault &&
+                        (cell.type === "text" ||
+                          cell.type === "json" ||
+                          cell.type === "bytes")
+                          ? cell.value
+                          : null;
+                      const canInspect = inspectableValue !== null;
+                      const isLarge =
+                        inspectableValue !== null && inspectableValue.length > 40;
                       const tableColumn =
                         editability.target?.tableColumnsByIndex[colIndex] ?? null;
-                      const editorKind = cellEditorKind(cell, tableColumn);
-                      const columnForeignKey = columnForeignKeys[colIndex] ?? null;
+                      const editorKind = cellEditorKind(
+                        isDefault ? undefined : cell,
+                        tableColumn,
+                      );
+                      const columnForeignKey =
+                        ref.kind === "base"
+                          ? columnForeignKeys[colIndex] ?? null
+                          : null;
                       const canPeekReferencedRow =
-                        columnForeignKey !== null && !isNull;
-                      const fullDisplayText = isNull
-                        ? "NULL"
-                        : isEmptyText
-                          ? '""'
-                          : formatCellValue(cell);
+                        columnForeignKey !== null && !isNull && !isDeleted;
+                      const showAmberEdit =
+                        ref.kind === "base" && isEdited && !isDeleted;
+                      const fullDisplayText = isDefault
+                        ? "DEFAULT"
+                        : isNull
+                          ? "NULL"
+                          : isEmptyText
+                            ? '""'
+                            : formatCellValue(cell);
                       const displayText =
                         fullDisplayText.length > 400
                           ? `${fullDisplayText.slice(0, 400)}…`
                           : fullDisplayText;
-                      const valueTitle = isNull
-                        ? "NULL"
-                        : isEmptyText
-                          ? "Empty string"
-                          : fullDisplayText.length <= 200
-                            ? fullDisplayText
-                            : "Double-click to inspect";
+                      const valueTitle = isDefault
+                        ? "DEFAULT (column omitted from INSERT)"
+                        : isNull
+                          ? "NULL"
+                          : isEmptyText
+                            ? "Empty string"
+                            : fullDisplayText.length <= 200
+                              ? fullDisplayText
+                              : "Double-click to inspect";
                       const cellTitle = isEditingCell
                         ? undefined
                         : [
                             valueTitle,
+                            isDeleted ? "Row staged for deletion" : null,
                             canPeekReferencedRow && columnForeignKey
                               ? `⌘-click to peek referenced row in ${formatForeignKeyTarget(columnForeignKey)}`
                               : null,
-                            editability.editable
-                              ? editorKind === "bytes"
-                                ? "Binary values are read-only in this version"
-                                : "Double-click or press Enter to edit"
-                              : `Read-only: ${editability.reason}`,
+                            isDeleted
+                              ? "Undo the staged delete to edit this row"
+                              : editability.editable
+                                ? editorKind === "bytes"
+                                  ? "Binary values are read-only in this version"
+                                  : isDefault
+                                    ? "Double-click or press Enter to override DEFAULT"
+                                    : "Double-click or press Enter to edit"
+                                : `Read-only: ${editability.reason}`,
                           ]
                             .filter((part): part is string => part !== null)
                             .join(" · ");
@@ -1465,13 +1794,15 @@ export function ResultsGrid({
                         isEditingCell
                           ? "z-20 overflow-visible border-accent bg-panel shadow-[inset_0_0_0_1px_var(--accent)]"
                           : "overflow-hidden",
-                        !isEditingCell && isEdited
+                        !isEditingCell && showAmberEdit
                           ? "bg-warn/10 shadow-[inset_0_0_0_1px_var(--warn)]"
                           : "",
-                        !isEditingCell && selected && !isEdited
+                        !isEditingCell &&
+                        selected &&
+                        !showAmberEdit
                           ? "bg-[var(--selection)] shadow-[inset_0_0_0_1px_var(--selection-border)]"
                           : "",
-                        !isEditingCell && selected && isEdited
+                        !isEditingCell && selected && showAmberEdit
                           ? "ring-1 ring-inset ring-[var(--selection-border)]"
                           : "",
                       ]
@@ -1496,9 +1827,14 @@ export function ResultsGrid({
                           }
                           onDoubleClick={(event) => {
                             event.stopPropagation();
-                            if (editability.editable && editorKind !== "bytes") {
+                            if (ref.kind === "base" && isDeleted) return;
+                            if (
+                              editability.editable &&
+                              editability.target &&
+                              editorKind !== "bytes"
+                            ) {
                               openEditor(displayRow, colIndex);
-                            } else {
+                            } else if (!isDefault) {
                               openInspector(displayRow, colIndex);
                             }
                           }}
@@ -1514,22 +1850,48 @@ export function ResultsGrid({
                               onDoubleClick={(event) => event.stopPropagation()}
                             >
                               <InlineCellEditor
-                                key={`${editing.rowIndex}:${editing.colIndex}`}
+                                key={`${ref.kind === "draft" ? ref.draftId : ref.originalRow}:${editing.colIndex}`}
                                 kind={editing.kind}
                                 initialCell={editing.cell}
                                 columnName={column.name}
+                                startsNull={editing.isDefault ? false : undefined}
+                                allowDefault={editing.target.kind === "draft"}
+                                onDefault={
+                                  editing.target.kind === "draft"
+                                    ? () => {
+                                        if (editing.target.kind === "draft") {
+                                          setStagedRowCell(
+                                            tabId,
+                                            editing.target.draftId,
+                                            editing.colIndex,
+                                            null,
+                                          );
+                                        }
+                                        setEditing(null);
+                                      }
+                                    : undefined
+                                }
                                 onCommit={(value) => {
-                                  const originalCell = getCell(
-                                    rows[editing.rowIndex],
-                                    editing.colIndex,
-                                  );
-                                  stageEdit(
-                                    tabId,
-                                    editing.rowIndex,
-                                    editing.colIndex,
-                                    originalCell,
-                                    value,
-                                  );
+                                  if (editing.target.kind === "draft") {
+                                    setStagedRowCell(
+                                      tabId,
+                                      editing.target.draftId,
+                                      editing.colIndex,
+                                      value,
+                                    );
+                                  } else {
+                                    const originalCell = getCell(
+                                      rows[editing.target.originalRow],
+                                      editing.colIndex,
+                                    );
+                                    stageEdit(
+                                      tabId,
+                                      editing.target.originalRow,
+                                      editing.colIndex,
+                                      originalCell,
+                                      value,
+                                    );
+                                  }
                                   setEditing(null);
                                 }}
                                 onCancel={() => setEditing(null)}
@@ -1539,16 +1901,40 @@ export function ResultsGrid({
                             <>
                               <span
                                 className={`min-w-0 truncate ${
-                                  isNull
-                                    ? "italic text-faint"
-                                    : isEmptyText
-                                      ? "text-faint"
-                                      : ""
+                                  isDeleted
+                                    ? "line-through"
+                                    : isDefault
+                                      ? "italic text-faint/80"
+                                      : isNull
+                                        ? "italic text-faint"
+                                        : isEmptyText
+                                          ? "text-faint"
+                                          : ""
                                 }`}
                               >
                                 {displayText}
                               </span>
-                              {isEdited ? (
+                              {ref.kind === "draft" && !isDefault ? (
+                                <button
+                                  type="button"
+                                  className="ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-emerald-400/80 hover:bg-emerald-500/20 hover:text-emerald-400"
+                                  title="Reset cell to DEFAULT (omit from INSERT)"
+                                  aria-label={`Reset ${column.name} to DEFAULT`}
+                                  onPointerDown={(event) => event.stopPropagation()}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    setStagedRowCell(
+                                      tabId,
+                                      ref.draftId,
+                                      colIndex,
+                                      null,
+                                    );
+                                  }}
+                                >
+                                  <Icon name="x" size={9} />
+                                </button>
+                              ) : null}
+                              {ref.kind === "base" && showAmberEdit ? (
                                 <button
                                   type="button"
                                   className="ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-warn/90 hover:bg-warn/20 hover:text-warn"
@@ -1557,7 +1943,7 @@ export function ResultsGrid({
                                   onPointerDown={(event) => event.stopPropagation()}
                                   onClick={(event) => {
                                     event.stopPropagation();
-                                    revertEdit(tabId, originalRow, colIndex);
+                                    revertEdit(tabId, ref.originalRow, colIndex);
                                   }}
                                 >
                                   <Icon name="refresh" size={9} />
@@ -1643,6 +2029,104 @@ export function ResultsGrid({
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onContextMenu={(event) => event.preventDefault()}
         >
+          {editability.editable && editability.target ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-emerald-400 hover:bg-emerald-500/10"
+                onClick={handleAddStagedRow}
+              >
+                <Icon name="plus" size={10} />
+                <span>Add Row</span>
+              </button>
+              {contextRowRef?.kind === "base" ? (
+                contextBaseDeleted ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+                    onClick={() => {
+                      if (contextMenu.displayRow !== null) {
+                        handleUndoDeleteRow(contextMenu.displayRow);
+                      }
+                    }}
+                  >
+                    <Icon name="refresh" size={10} className="text-danger" />
+                    <span>Undo Delete Row</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+                      onClick={() => {
+                        if (contextMenu.displayRow !== null) {
+                          handleDuplicateRow(contextMenu.displayRow);
+                        }
+                      }}
+                    >
+                      <Icon name="copy" size={10} className="text-muted" />
+                      <span>Duplicate Row</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-danger hover:bg-danger/10"
+                      onClick={() => {
+                        if (contextMenu.displayRow !== null) {
+                          handleDeleteRow(contextMenu.displayRow);
+                        }
+                      }}
+                    >
+                      <Icon name="trash" size={10} />
+                      <span>Delete Row</span>
+                    </button>
+                  </>
+                )
+              ) : contextRowRef?.kind === "draft" ? (
+                <>
+                  {contextDraft &&
+                  contextMenu.col !== null &&
+                  contextDraftCellExplicit ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+                      onClick={() => {
+                        if (
+                          contextRowRef.kind === "draft" &&
+                          contextMenu.col !== null
+                        ) {
+                          setStagedRowCell(
+                            tabId,
+                            contextRowRef.draftId,
+                            contextMenu.col,
+                            null,
+                          );
+                        }
+                        setContextMenu(null);
+                      }}
+                    >
+                      <Icon name="refresh" size={10} className="text-emerald-400" />
+                      <span>Set Cell to DEFAULT</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-danger hover:bg-danger/10"
+                    onClick={() => handleRemoveDraftRow(contextRowRef.draftId)}
+                  >
+                    <Icon name="trash" size={10} />
+                    <span>Remove Draft Row</span>
+                  </button>
+                </>
+              ) : null}
+              <div role="separator" className="my-1 h-px bg-border" />
+            </>
+          ) : null}
           {contextForeignKeyTarget ? (
             <>
               <button

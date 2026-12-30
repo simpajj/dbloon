@@ -4,10 +4,12 @@ import type {
   ColumnMeta,
   DbDriver,
   QueryBatch,
+  RowDelete,
+  RowInsert,
   RowUpdate,
   UpdateAssignment,
 } from "../bindings";
-import type { StagedEdit } from "../types/ui";
+import type { StagedEdit, StagedInsertRow } from "../types/ui";
 import { formatCellValue } from "./cell";
 import { quoteIdentifier } from "./sql";
 
@@ -95,6 +97,57 @@ export function revertRowInMap(
     }
   }
   return changed ? next : edits;
+}
+
+export type StagedChanges = {
+  edits: Record<string, StagedEdit>;
+  stagedInserts: StagedInsertRow[];
+  stagedDeletes: number[];
+};
+
+export function hasStagedChanges(
+  changes: Pick<StagedChanges, "edits" | "stagedInserts" | "stagedDeletes">,
+): boolean {
+  return (
+    Object.keys(changes.edits).length > 0 ||
+    changes.stagedInserts.length > 0 ||
+    changes.stagedDeletes.length > 0
+  );
+}
+
+export function countStagedChanges(changes: StagedChanges): {
+  insertCount: number;
+  updateCount: number;
+  deleteCount: number;
+} {
+  const deleted = new Set(changes.stagedDeletes);
+  const updatedRows = new Set<number>();
+  for (const edit of Object.values(changes.edits)) {
+    if (!deleted.has(edit.rowIndex)) updatedRows.add(edit.rowIndex);
+  }
+  return {
+    insertCount: changes.stagedInserts.length,
+    updateCount: updatedRows.size,
+    deleteCount: deleted.size,
+  };
+}
+
+/** Builds a draft row for Duplicate Row: copy non-PK values, leave PKs DEFAULT. */
+export function buildDuplicateRowValues(
+  sourceRow: ReadonlyArray<CellValue>,
+  columnCount: number,
+  pkResultIndices: Iterable<number>,
+): Array<CellValue | null> {
+  const pkIndices = new Set(pkResultIndices);
+  const values: Array<CellValue | null> = new Array<CellValue | null>(columnCount);
+  for (let columnIndex = 0; columnIndex < columnCount; columnIndex += 1) {
+    if (pkIndices.has(columnIndex)) {
+      values[columnIndex] = null;
+    } else {
+      values[columnIndex] = sourceRow[columnIndex] ?? { type: "null" };
+    }
+  }
+  return values;
 }
 
 /** Applies committed staged values to the local batch rows and returns new batches. */
@@ -333,14 +386,18 @@ export type UpdateTarget = {
   pkResultIndices: number[];
 };
 
+export type BatchStatementKind = "insert" | "update" | "delete";
+export type BatchParamRole = "value" | "pk" | "insert";
+
 export type UpdateParamPreview = {
   placeholder: string;
   column: string;
-  role: "value" | "pk";
+  role: BatchParamRole;
   value: CellValue;
 };
 
 export type UpdateStatementPreview = {
+  kind: BatchStatementKind;
   rowIndex: number;
   sql: string;
   params: UpdateParamPreview[];
@@ -349,7 +406,11 @@ export type UpdateStatementPreview = {
 export type UpdatePlan = {
   request: BatchUpdateRequest;
   statements: UpdateStatementPreview[];
+  /** Number of staged cell assignments in UPDATE statements. */
   assignmentCount: number;
+  insertCount: number;
+  updateCount: number;
+  deleteCount: number;
 };
 
 export type BuildUpdatePlanResult =
@@ -360,18 +421,19 @@ function placeholderFor(driver: DbDriver, index: number): string {
   return driver === "postgres" ? `$${index}` : `?${index}`;
 }
 
-function buildStatementPreview(
+function qualifiedTableLabel(target: UpdateTarget): string {
+  return target.schema !== null
+    ? `${quoteIdentifier(target.schema)}.${quoteIdentifier(target.table)}`
+    : quoteIdentifier(target.table);
+}
+
+function buildUpdateStatementPreview(
   driver: DbDriver,
   target: UpdateTarget,
   assignments: UpdateAssignment[],
   pkValues: CellValue[],
   rowIndex: number,
 ): UpdateStatementPreview {
-  const qualifiedTable =
-    target.schema !== null
-      ? `${quoteIdentifier(target.schema)}.${quoteIdentifier(target.table)}`
-      : quoteIdentifier(target.table);
-
   let parameterIndex = 1;
   const setClauses: string[] = [];
   const params: UpdateParamPreview[] = [];
@@ -400,34 +462,137 @@ function buildStatementPreview(
   });
 
   return {
+    kind: "update",
     rowIndex,
-    sql: `UPDATE ${qualifiedTable} SET ${setClauses.join(", ")} WHERE ${whereClauses.join(" AND ")}`,
+    sql: `UPDATE ${qualifiedTableLabel(target)} SET ${setClauses.join(", ")} WHERE ${whereClauses.join(" AND ")}`,
     params,
+  };
+}
+
+function buildInsertStatementPreview(
+  driver: DbDriver,
+  target: UpdateTarget,
+  draftRow: StagedInsertRow,
+  draftIndex: number,
+): { statement: UpdateStatementPreview; rowInsert: RowInsert } | { error: string } {
+  if (draftRow.values.length > target.sourceColumns.length) {
+    return {
+      error: `Draft row ${draftIndex + 1} has ${draftRow.values.length} values but the result only maps ${target.sourceColumns.length} columns.`,
+    };
+  }
+  const values: Array<{ column: string; value: CellValue }> = [];
+  const params: UpdateParamPreview[] = [];
+  let parameterIndex = 1;
+  for (let columnIndex = 0; columnIndex < target.sourceColumns.length; columnIndex += 1) {
+    const raw = draftRow.values[columnIndex];
+    // `null`/undefined means SQL DEFAULT: omit the column from the INSERT.
+    if (raw === null || raw === undefined) continue;
+    const column = target.sourceColumns[columnIndex];
+    const placeholder = placeholderFor(driver, parameterIndex);
+    parameterIndex += 1;
+    values.push({ column, value: raw });
+    params.push({ placeholder, column, role: "insert", value: raw });
+  }
+  const table = qualifiedTableLabel(target);
+  let sql: string;
+  if (values.length === 0) {
+    sql = `INSERT INTO ${table} DEFAULT VALUES`;
+  } else {
+    const columnsSql = values
+      .map((entry) => quoteIdentifier(entry.column))
+      .join(", ");
+    const placeholdersSql = values
+      .map((_entry, index) => placeholderFor(driver, index + 1))
+      .join(", ");
+    sql = `INSERT INTO ${table} (${columnsSql}) VALUES (${placeholdersSql})`;
+  }
+  return {
+    statement: {
+      kind: "insert",
+      rowIndex: draftIndex,
+      sql,
+      params,
+    },
+    rowInsert: { values },
+  };
+}
+
+function buildDeleteStatementPreview(
+  driver: DbDriver,
+  target: UpdateTarget,
+  pkValues: CellValue[],
+  rowIndex: number,
+): { statement: UpdateStatementPreview; rowDelete: RowDelete } {
+  const params: UpdateParamPreview[] = [];
+  const whereClauses: string[] = [];
+  target.pkColumns.forEach((column, pkIndex) => {
+    const placeholder = placeholderFor(driver, pkIndex + 1);
+    whereClauses.push(`${quoteIdentifier(column)} = ${placeholder}`);
+    params.push({
+      placeholder,
+      column,
+      role: "pk",
+      value: pkValues[pkIndex] ?? { type: "null" },
+    });
+  });
+  return {
+    statement: {
+      kind: "delete",
+      rowIndex,
+      sql: `DELETE FROM ${qualifiedTableLabel(target)} WHERE ${whereClauses.join(" AND ")}`,
+      params,
+    },
+    rowDelete: { pkValues },
   };
 }
 
 /**
  * Builds both the exact `BatchUpdateRequest` sent to Rust and the
- * statement/parameter preview shown in the modal. Grouping is one UPDATE per
- * affected result row, with assignments ordered by result-column index.
+ * statement/parameter preview shown in the modal. Statements are ordered
+ * UPDATEs, INSERTs, DELETE matching backend execution order. INSERT columns
+ * marked DEFAULT are omitted so database defaults/auto-increment keys apply.
  */
-export function buildUpdatePlan(
+export function buildBatchPlan(
   connectionId: string,
   target: UpdateTarget,
-  edits: Record<string, StagedEdit>,
+  changes: StagedChanges,
   rows: CellValue[][],
   driver: DbDriver,
   databaseName: string | null = null,
 ): BuildUpdatePlanResult {
-  const entries = Object.values(edits).sort(
-    (left, right) =>
-      left.rowIndex - right.rowIndex || left.columnIndex - right.columnIndex,
-  );
-  if (entries.length === 0) {
-    return { ok: false, reason: "No staged changes to commit." };
-  }
   if (target.pkColumns.length === 0) {
     return { ok: false, reason: "The target table has no primary key." };
+  }
+
+  const deletedSet = new Set<number>();
+  for (const rowIndex of changes.stagedDeletes) {
+    if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= rows.length) {
+      return {
+        ok: false,
+        reason: `Staged delete references missing row ${rowIndex + 1}.`,
+      };
+    }
+    if (deletedSet.has(rowIndex)) {
+      return {
+        ok: false,
+        reason: `Row ${rowIndex + 1} is staged for deletion more than once.`,
+      };
+    }
+    deletedSet.add(rowIndex);
+  }
+
+  const entries = Object.values(changes.edits)
+    .filter((edit) => !deletedSet.has(edit.rowIndex))
+    .sort(
+      (left, right) =>
+        left.rowIndex - right.rowIndex || left.columnIndex - right.columnIndex,
+    );
+  if (
+    entries.length === 0 &&
+    changes.stagedInserts.length === 0 &&
+    deletedSet.size === 0
+  ) {
+    return { ok: false, reason: "No staged changes to commit." };
   }
 
   const byRow = new Map<number, StagedEdit[]>();
@@ -453,11 +618,13 @@ export function buildUpdatePlan(
     }
   }
 
-  const rowIndexes = [...byRow.keys()].sort((left, right) => left - right);
-  const requestRows: RowUpdate[] = [];
   const statements: UpdateStatementPreview[] = [];
+  const requestRows: RowUpdate[] = [];
+  const requestInserts: RowInsert[] = [];
+  const requestDeletes: RowDelete[] = [];
   let assignmentCount = 0;
 
+  const rowIndexes = [...byRow.keys()].sort((left, right) => left - right);
   for (const rowIndex of rowIndexes) {
     const rowEdits = (byRow.get(rowIndex) ?? []).slice().sort(
       (left, right) => left.columnIndex - right.columnIndex,
@@ -476,8 +643,34 @@ export function buildUpdatePlan(
     const pkValues: CellValue[] = target.pkResultIndices.map(
       (columnIndex) => baseRow[columnIndex] ?? { type: "null" },
     );
-    statements.push(buildStatementPreview(driver, target, assignments, pkValues, rowIndex));
+    statements.push(
+      buildUpdateStatementPreview(driver, target, assignments, pkValues, rowIndex),
+    );
     requestRows.push({ pkValues, assignments });
+  }
+
+  for (let draftIndex = 0; draftIndex < changes.stagedInserts.length; draftIndex += 1) {
+    const draft = changes.stagedInserts[draftIndex];
+    const built = buildInsertStatementPreview(driver, target, draft, draftIndex);
+    if ("error" in built) {
+      return { ok: false, reason: built.error };
+    }
+    statements.push(built.statement);
+    requestInserts.push(built.rowInsert);
+  }
+
+  const sortedDeletes = [...deletedSet].sort((left, right) => left - right);
+  for (const rowIndex of sortedDeletes) {
+    const baseRow = rows[rowIndex];
+    if (!baseRow) {
+      return { ok: false, reason: `Row ${rowIndex + 1} is no longer available.` };
+    }
+    const pkValues: CellValue[] = target.pkResultIndices.map(
+      (columnIndex) => baseRow[columnIndex] ?? { type: "null" },
+    );
+    const built = buildDeleteStatementPreview(driver, target, pkValues, rowIndex);
+    statements.push(built.statement);
+    requestDeletes.push(built.rowDelete);
   }
 
   return {
@@ -485,14 +678,38 @@ export function buildUpdatePlan(
     plan: {
       request: {
         connectionId,
-        ...(databaseName !== null ? { databaseName } : {}),
+        databaseName,
         schema: target.schema,
         table: target.table,
         pkColumns: [...target.pkColumns],
         rows: requestRows,
-      } as BatchUpdateRequest,
+        inserts: requestInserts,
+        deletes: requestDeletes,
+      },
       statements,
       assignmentCount,
+      insertCount: requestInserts.length,
+      updateCount: requestRows.length,
+      deleteCount: requestDeletes.length,
     },
   };
+}
+
+/** Backward-compatible wrapper for update-only staging. */
+export function buildUpdatePlan(
+  connectionId: string,
+  target: UpdateTarget,
+  edits: Record<string, StagedEdit>,
+  rows: CellValue[][],
+  driver: DbDriver,
+  databaseName: string | null = null,
+): BuildUpdatePlanResult {
+  return buildBatchPlan(
+    connectionId,
+    target,
+    { edits, stagedInserts: [], stagedDeletes: [] },
+    rows,
+    driver,
+    databaseName,
+  );
 }

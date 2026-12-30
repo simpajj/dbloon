@@ -10,7 +10,10 @@ type InlineCellEditorProps = {
   kind: CellEditorKind;
   initialCell: CellValue;
   columnName: string;
+  startsNull?: boolean;
+  allowDefault?: boolean;
   onCommit: (value: CellValue) => void;
+  onDefault?: () => void;
   onCancel: () => void;
 };
 
@@ -37,13 +40,16 @@ export function InlineCellEditor({
   kind,
   initialCell,
   columnName,
+  startsNull,
+  allowDefault = false,
   onCommit,
+  onDefault,
   onCancel,
 }: InlineCellEditorProps) {
-  const startsNull = initialCell.type === "null";
-  const [isNull, setIsNull] = useState(startsNull);
+  const startsAsNull = startsNull ?? initialCell.type === "null";
+  const [isNull, setIsNull] = useState(startsAsNull);
   const [textValue, setTextValue] = useState(() =>
-    startsNull
+    initialCell.type === "null"
       ? kind === "bool"
         ? "false"
         : defaultTextForKind(kind)
@@ -125,6 +131,20 @@ export function InlineCellEditor({
         }
       }}
     >
+      {allowDefault && onDefault ? (
+        <button
+          type="button"
+          className="h-[17px] shrink-0 rounded-[3px] border border-emerald-500/50 bg-emerald-500/15 px-1 font-mono text-[9px] leading-none text-emerald-400 hover:bg-emerald-500/25"
+          title="Use column DEFAULT (omit from INSERT)"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => {
+            setError(null);
+            onDefault();
+          }}
+        >
+          DEFAULT
+        </button>
+      ) : null}
       <button
         type="button"
         className={`h-[17px] shrink-0 rounded-[3px] border px-1 font-mono text-[9px] leading-none ${

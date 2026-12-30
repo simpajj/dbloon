@@ -31,6 +31,12 @@ export type StagedEdit = {
   value: CellValue;
 };
 
+export type StagedInsertRow = {
+  id: string;
+  /** `null` means SQL DEFAULT (column omitted from INSERT); SQL NULL is `{ type: "null" }`. */
+  values: Array<CellValue | null>;
+};
+
 export type ExportJobState = {
   queryId: string;
   format: ExportFormat;
@@ -62,6 +68,9 @@ export type QueryTab = {
   error: AppError | null;
   lastExecutedSql: string | null;
   edits: Record<string, StagedEdit>;
+  stagedInserts: StagedInsertRow[];
+  /** Original flat result-row indexes staged for DELETE. */
+  stagedDeletes: number[];
   reviewOpen: boolean;
   explain: ExplainPlan | null;
   resultView: ResultView;

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { CellValue, QueryBatch } from "../bindings";
+import type { CellValue, ColumnMeta, QueryBatch } from "../bindings";
 import type { ExplainPlan } from "../utils/explain";
 import { editKey } from "../utils/edits";
 import { useQueriesStore } from "./queries";
@@ -68,6 +68,135 @@ describe("staged edits in the queries store", () => {
     useQueriesStore.getState().discardEdits(tabId);
     tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
     expect(tab?.edits).toEqual({});
+  });
+});
+
+describe("staged insert and delete rows in the queries store", () => {
+  const columns: ColumnMeta[] = [
+    { name: "id", typeName: "int8", typeOid: null, nullable: false, primaryKey: true },
+    { name: "email", typeName: "text", typeOid: null, nullable: true, primaryKey: false },
+    { name: "name", typeName: "text", typeOid: null, nullable: true, primaryKey: false },
+  ];
+
+  function seedTab(): string {
+    const tabId = useQueriesStore.getState().createTab("conn-1");
+    const batch: QueryBatch = {
+      queryId: "q1",
+      batchIndex: 0,
+      rows: [
+        [i64("1"), text("old@example.com"), text("Old")],
+        [i64("2"), text("two@example.com"), text("Two")],
+      ],
+    };
+    useQueriesStore.setState((state) => ({
+      tabs: state.tabs.map((tab) =>
+        tab.id === tabId
+          ? { ...tab, columns, batches: [batch], rowCount: 2 }
+          : tab,
+      ),
+    }));
+    return tabId;
+  }
+
+  beforeEach(() => {
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
+  });
+
+  it("adds drafts, edits or resets cells to DEFAULT, duplicates non-PK values, and removes drafts", () => {
+    const tabId = seedTab();
+    const store = useQueriesStore.getState();
+
+    const draftId = store.addStagedRow(tabId);
+    expect(draftId).not.toBeNull();
+    let tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.stagedInserts).toHaveLength(1);
+    expect(tab?.stagedInserts[0].id).toBe(draftId);
+    expect(tab?.stagedInserts[0].values).toEqual([null, null, null]);
+
+    store.setStagedRowCell(tabId, draftId!, 1, text("new@example.com"));
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.stagedInserts[0].values).toEqual([
+      null,
+      text("new@example.com"),
+      null,
+    ]);
+
+    // Explicit SQL NULL is distinct from DEFAULT (null sentinel).
+    store.setStagedRowCell(tabId, draftId!, 1, { type: "null" });
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.stagedInserts[0].values[1]).toEqual({ type: "null" });
+
+    store.setStagedRowCell(tabId, draftId!, 1, null);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.stagedInserts[0].values[1]).toBeNull();
+
+    // Duplicate prefills non-PK columns from the effective row and leaves PKs DEFAULT.
+    store.stageEdit(tabId, 0, 2, text("Old"), text("Edited Old"));
+    const duplicateId = useQueriesStore
+      .getState()
+      .duplicateStagedRow(tabId, 0, [0]);
+    expect(duplicateId).not.toBeNull();
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.stagedInserts).toHaveLength(2);
+    const duplicate = tab?.stagedInserts.find((row) => row.id === duplicateId);
+    expect(duplicate?.values).toEqual([
+      null,
+      text("old@example.com"),
+      text("Edited Old"),
+    ]);
+
+    store.removeStagedRow(tabId, draftId!);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.stagedInserts.map((row) => row.id)).toEqual([duplicateId]);
+  });
+
+  it("stages deletes, clears row edits, supports undo, and discards or commits everything", () => {
+    const tabId = seedTab();
+    let store = useQueriesStore.getState();
+
+    store.stageEdit(tabId, 0, 1, text("old@example.com"), text("edited@example.com"));
+    let tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(Object.keys(tab?.edits ?? {})).toHaveLength(1);
+
+    store.stageDeleteRow(tabId, 0);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.stagedDeletes).toEqual([0]);
+    expect(tab?.edits).toEqual({});
+
+    // Edits on a row staged for deletion are ignored.
+    store.stageEdit(tabId, 0, 1, text("old@example.com"), text("ignored"));
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.edits).toEqual({});
+
+    store.undoDeleteRow(tabId, 0);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.stagedDeletes).toEqual([]);
+
+    store.stageDeleteRow(tabId, 1);
+    const draftId = store.addStagedRow(tabId);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.stagedInserts).toHaveLength(1);
+
+    store.removeStagedRow(tabId, draftId!);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.stagedInserts).toHaveLength(0);
+    expect(tab?.stagedDeletes).toEqual([1]);
+
+    store.stageEdit(tabId, 0, 1, text("old@example.com"), text("edited"));
+    store.discardEdits(tabId);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.edits).toEqual({});
+    expect(tab?.stagedInserts).toEqual([]);
+    expect(tab?.stagedDeletes).toEqual([]);
+
+    store = useQueriesStore.getState();
+    store.addStagedRow(tabId);
+    store.stageDeleteRow(tabId, 0);
+    store.applyCommittedEdits(tabId);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.edits).toEqual({});
+    expect(tab?.stagedInserts).toEqual([]);
+    expect(tab?.stagedDeletes).toEqual([]);
   });
 });
 
