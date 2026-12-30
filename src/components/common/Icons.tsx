@@ -30,7 +30,8 @@ export type IconName =
   | "explain"
   | "download"
   | "history"
-  | "arrowUpRight";
+  | "arrowUpRight"
+  | "filter";
 
 type IconProps = Omit<SVGProps<SVGSVGElement>, "name"> & {
   name: IconName;
@@ -248,6 +249,12 @@ export function Icon({ name, size = 12, ...props }: IconProps) {
       return (
         <svg {...common}>
           <path d="M3.2 8.8L8.8 3.2M4.4 3.2h4.4v4.4" />
+        </svg>
+      );
+    case "filter":
+      return (
+        <svg {...common}>
+          <path d="M1.7 2.3h8.6L7.2 6.3v3.1L4.8 8.2V6.3L1.7 2.3z" />
         </svg>
       );
   }

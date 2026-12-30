@@ -281,3 +281,52 @@ describe("explain state in the queries store", () => {
     expect(tab?.runKind).toBe("query");
   });
 });
+
+describe("per-tab quick-filter state in the queries store", () => {
+  beforeEach(() => {
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
+  });
+
+  it("preserves applied filters and history per tab and clears only the target tab", () => {
+    const first = useQueriesStore.getState().createTab("conn-1", "SELECT * FROM a");
+    const second = useQueriesStore.getState().createTab("conn-1", "SELECT * FROM b");
+    const store = useQueriesStore.getState();
+
+    store.setQuickFilter(first, {
+      filter: "status = 'active'",
+      baseSql: "SELECT * FROM a",
+      sql: "SELECT * FROM a\nWHERE status = 'active'",
+      addToHistory: true,
+    });
+    store.setQuickFilter(second, {
+      filter: "id > 10",
+      baseSql: "SELECT * FROM b",
+      sql: "SELECT * FROM b\nWHERE id > 10",
+      addToHistory: true,
+    });
+    store.setQuickFilter(first, {
+      filter: "total > 100",
+      baseSql: "SELECT * FROM a",
+      sql: "SELECT * FROM a\nWHERE total > 100",
+      addToHistory: true,
+    });
+
+    let tabs = useQueriesStore.getState().tabs;
+    expect(tabs.find((tab) => tab.id === first)?.quickFilter).toBe("total > 100");
+    expect(tabs.find((tab) => tab.id === first)?.quickFilterBaseSql).toBe(
+      "SELECT * FROM a",
+    );
+    expect(tabs.find((tab) => tab.id === first)?.quickFilterHistory).toEqual([
+      "total > 100",
+      "status = 'active'",
+    ]);
+    expect(tabs.find((tab) => tab.id === second)?.quickFilter).toBe("id > 10");
+
+    useQueriesStore.getState().clearQuickFilter(first);
+    tabs = useQueriesStore.getState().tabs;
+    expect(tabs.find((tab) => tab.id === first)?.quickFilter).toBe("");
+    expect(tabs.find((tab) => tab.id === first)?.quickFilterBaseSql).toBeNull();
+    expect(tabs.find((tab) => tab.id === first)?.quickFilterHistory).toHaveLength(2);
+    expect(tabs.find((tab) => tab.id === second)?.quickFilter).toBe("id > 10");
+  });
+});

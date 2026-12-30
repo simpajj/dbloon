@@ -67,6 +67,12 @@ export type QueryTab = {
   stats: QueryStats | null;
   error: AppError | null;
   lastExecutedSql: string | null;
+  /** Last applied quick-filter WHERE expression for this tab (empty = none). */
+  quickFilter: string;
+  /** Base SQL before the quick filter was applied, used to clear/replace it. */
+  quickFilterBaseSql: string | null;
+  /** Recent quick-filter expressions applied on this tab, newest first. */
+  quickFilterHistory: string[];
   edits: Record<string, StagedEdit>;
   stagedInserts: StagedInsertRow[];
   /** Original flat result-row indexes staged for DELETE. */

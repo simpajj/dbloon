@@ -12,6 +12,7 @@ import { Spinner } from "../common/Spinner";
 import { CommitReviewModal } from "./CommitReviewModal";
 import { ErrorBanner } from "./ErrorBanner";
 import { ExplainView } from "./ExplainView";
+import { QuickFilterBar } from "./QuickFilterBar";
 import { ResultsGrid } from "./ResultsGrid";
 import { StatusBar } from "./StatusBar";
 
@@ -91,6 +92,9 @@ export function ResultsPane() {
         stats: active.stats,
         error: active.error,
         lastExecutedSql: active.lastExecutedSql,
+        quickFilter: active.quickFilter,
+        quickFilterBaseSql: active.quickFilterBaseSql,
+        quickFilterHistory: active.quickFilterHistory,
         edits: active.edits,
         stagedInserts: active.stagedInserts,
         stagedDeletes: active.stagedDeletes,
@@ -209,25 +213,41 @@ export function ResultsPane() {
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-hidden">
-        {explainView ? (
-          <ExplainView
-            plan={tab.explain}
-            running={explainRunning}
-            canceling={tab.canceling}
-            error={tab.error}
-          />
-        ) : tab.columns.length > 0 ? (
-          <ResultsGrid
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {!explainView && tab.lastExecutedSql ? (
+          <QuickFilterBar
             key={tab.id}
             tabId={tab.id}
-            tab={tab}
-            editability={editability}
+            sql={tab.lastExecutedSql}
+            baseSql={tab.quickFilterBaseSql}
+            appliedFilter={tab.quickFilter}
+            history={tab.quickFilterHistory}
+            connectionId={tab.connectionId}
+            databaseName={tab.databaseName}
             driver={driver}
+            running={tab.running}
           />
-        ) : (
-          <EmptyResults tab={tab} />
-        )}
+        ) : null}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {explainView ? (
+            <ExplainView
+              plan={tab.explain}
+              running={explainRunning}
+              canceling={tab.canceling}
+              error={tab.error}
+            />
+          ) : tab.columns.length > 0 ? (
+            <ResultsGrid
+              key={tab.id}
+              tabId={tab.id}
+              tab={tab}
+              editability={editability}
+              driver={driver}
+            />
+          ) : (
+            <EmptyResults tab={tab} />
+          )}
+        </div>
       </div>
 
       <StatusBar

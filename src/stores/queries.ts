@@ -61,6 +61,9 @@ function createTabData(
     stats: null,
     error: null,
     lastExecutedSql: null,
+    quickFilter: "",
+    quickFilterBaseSql: null,
+    quickFilterHistory: [],
     edits: {},
     stagedInserts: [],
     stagedDeletes: [],
@@ -95,6 +98,9 @@ function tabFromWorkspace(saved: WorkspaceTab): QueryTab {
     stats: null,
     error: null,
     lastExecutedSql: null,
+    quickFilter: "",
+    quickFilterBaseSql: null,
+    quickFilterHistory: [],
     edits: {},
     stagedInserts: [],
     stagedDeletes: [],
@@ -147,6 +153,16 @@ export type QueriesState = {
   syncConnection: (connectionId: ConnectionId | null) => void;
   clearTabError: (tabId: string) => void;
   setTabError: (tabId: string, error: AppError) => void;
+  setQuickFilter: (
+    tabId: string,
+    update: {
+      filter: string;
+      baseSql: string | null;
+      sql?: string;
+      addToHistory?: boolean;
+    },
+  ) => void;
+  clearQuickFilter: (tabId: string) => void;
 
   beginQuery: (tabId: string, sql: string) => QueryExecutionStart | null;
   beginExplain: (tabId: string, explainSql: string) => QueryExecutionStart | null;
@@ -389,6 +405,46 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         running: false,
         canceling: false,
       })),
+    }));
+  },
+
+  setQuickFilter: (tabId, update) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        const filter = update.filter;
+        const history =
+          update.addToHistory && filter.trim()
+            ? [
+                filter,
+                ...tab.quickFilterHistory.filter((entry) => entry !== filter),
+              ].slice(0, 8)
+            : tab.quickFilterHistory;
+        if (
+          tab.quickFilter === filter &&
+          tab.quickFilterBaseSql === update.baseSql &&
+          tab.quickFilterHistory === history &&
+          (update.sql === undefined || tab.sql === update.sql)
+        ) {
+          return tab;
+        }
+        return {
+          ...tab,
+          quickFilter: filter,
+          quickFilterBaseSql: update.baseSql,
+          quickFilterHistory: history,
+          sql: update.sql === undefined ? tab.sql : update.sql,
+        };
+      }),
+    }));
+  },
+
+  clearQuickFilter: (tabId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.quickFilter === "" && tab.quickFilterBaseSql === null
+          ? tab
+          : { ...tab, quickFilter: "", quickFilterBaseSql: null },
+      ),
     }));
   },
 

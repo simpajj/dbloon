@@ -3,6 +3,7 @@ import type {
   AppError,
   ColumnMeta,
   ConnectionId,
+  DbDriver,
   ForeignKeyMeta,
   NodeId,
   RelationInfo,
@@ -263,6 +264,57 @@ export type QualifiedNodeParts = {
   schema: string | null;
   name: string;
 };
+
+function sameIdentifier(left: string, right: string, driver: DbDriver): boolean {
+  return driver === "sqlite"
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
+}
+
+/**
+ * Looks up already-cached column metadata for a relation in one per-database
+ * schema tree. Used for lightweight quick-filter column suggestions without
+ * issuing extra schema RPCs.
+ */
+export function findCachedRelationColumns(
+  tree: ConnectionTreeState | undefined,
+  schema: string | null,
+  table: string,
+  driver: DbDriver,
+): ColumnMeta[] {
+  if (!tree) return [];
+  let found: ColumnMeta[] = [];
+  const walk = (nodes: SchemaTreeNode[], ancestors: SchemaTreeNode[]): void => {
+    for (const node of nodes) {
+      if (found.length > 0) return;
+      if (isRelationKind(node.kind) && sameIdentifier(node.name, table, driver)) {
+        const qualifier =
+          [...ancestors]
+            .reverse()
+            .find(
+              (ancestor) => ancestor.kind === "schema" || ancestor.kind === "database",
+            )?.name ?? null;
+        const schemaMatches =
+          schema === null ||
+          (qualifier !== null && sameIdentifier(qualifier, schema, driver)) ||
+          (driver === "sqlite" && qualifier === null);
+        if (schemaMatches) {
+          const columns = tree.columnsByNode[node.id];
+          if (columns && columns.length > 0) {
+            found = columns;
+            return;
+          }
+        }
+      }
+      if (node.children && node.children.length > 0) {
+        walk(node.children, [...ancestors, node]);
+        if (found.length > 0) return;
+      }
+    }
+  };
+  walk(tree.roots, []);
+  return found;
+}
 
 export function resolveNodeQualifiedParts(
   roots: SchemaTreeNode[],

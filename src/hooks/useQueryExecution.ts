@@ -47,7 +47,11 @@ async function confirmReadOnlyStatementIfNeeded(params: {
   return !!currentTab && !currentTab.running;
 }
 
-export async function runQueryExecute(tabId: string, sql: string): Promise<void> {
+export async function runQueryExecute(
+  tabId: string,
+  sql: string,
+  options: { preserveQuickFilter?: boolean } = {},
+): Promise<void> {
   const trimmed = sql.trim();
   const queries = useQueriesStore.getState();
   const tab = queries.tabs.find((item) => item.id === tabId);
@@ -93,6 +97,9 @@ export async function runQueryExecute(tabId: string, sql: string): Promise<void>
     queries.setTabConnection(tabId, connectionId, databaseName);
   }
 
+  if (!options.preserveQuickFilter) {
+    useQueriesStore.getState().clearQuickFilter(tabId);
+  }
   const started = useQueriesStore.getState().beginQuery(tabId, trimmed);
   if (!started) return;
 

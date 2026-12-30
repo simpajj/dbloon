@@ -45,6 +45,7 @@ import {
   hasStagedChanges,
   type CellEditorKind,
 } from "../../utils/edits";
+import { QUICK_FILTER_FOCUS_EVENT } from "../../utils/quickFilter";
 import {
   buildForeignKeyLookupSql,
   formatForeignKeyTarget,
@@ -1102,6 +1103,17 @@ export function ResultsGrid({
 
   const handleGridKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     const mod = event.metaKey || event.ctrlKey;
+    if (
+      event.key === "/" &&
+      !mod &&
+      !event.altKey &&
+      !event.shiftKey &&
+      editing === null
+    ) {
+      event.preventDefault();
+      window.dispatchEvent(new Event(QUICK_FILTER_FOCUS_EVENT));
+      return;
+    }
     if (mod && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "c") {
       if (bounds) {
         event.preventDefault();
