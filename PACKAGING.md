@@ -292,6 +292,69 @@ spctl --assess --type execute --verbose=4 /Applications/dbloon.app
 # accepted
 ```
 
+## Automated Releases (GitHub Actions)
+
+`.github/workflows/release.yml` builds and publishes macOS artifacts when a
+semver tag is pushed:
+
+```bash
+git tag vX.Y.Z && git push origin vX.Y.Z
+```
+
+Keep the version in sync in `package.json`, `src-tauri/tauri.conf.json`, and
+`src-tauri/Cargo.toml` before tagging: the workflow fails if those three
+disagree and emits a warning if the `v*` tag does not match the project
+version. You can also run the workflow manually from the Actions tab
+(`workflow_dispatch`) with an optional `tag_name` (defaults to
+`v<package.json version>`) and `prerelease` boolean.
+
+The workflow builds on `macos-latest` for Apple Silicon
+(`aarch64-apple-darwin`) with the pinned Rust toolchain from `.mise.toml`,
+Node 22, and Rust/npm caches. It runs `npx tauri build` and publishes a GitHub
+Release with generated release notes containing:
+
+- `dbloon_<version>_aarch64.dmg`
+- `dbloon_<version>_aarch64.app.tar.gz`
+- `SHA256SUMS.txt` (SHA-256 checksums for all uploaded artifacts)
+
+Apple Silicon-only keeps CI fast; Intel or universal builds can be added by
+installing `x86_64-apple-darwin` as well and using a `universal-apple-darwin`
+target (or an x86_64 matrix entry), at the cost of a longer build.
+
+### Optional signing and notarization secrets
+
+When signing secrets are absent, the workflow falls back to an unsigned/ad-hoc
+`--no-sign` DMG and adds a Gatekeeper quarantine note to the release body.
+Unsigned CI builds still work out of the box for initial public releases. To
+enable full Developer ID signing and notarization, configure these repository
+secrets:
+
+| Secret | Purpose |
+|---|---|
+| `APPLE_CERTIFICATE` | Base64-encoded Developer ID Application `.p12` (`base64 < cert.p12`) |
+| `APPLE_CERTIFICATE_PASSWORD` | Password for the `.p12` |
+| `APPLE_SIGNING_IDENTITY` | e.g. `Developer ID Application: Your Name (TEAMID)` |
+| `APPLE_ID` | Apple ID email (notarization via Apple ID) |
+| `APPLE_PASSWORD` | App-specific password |
+| `APPLE_TEAM_ID` | Apple Developer Team ID |
+
+For CI, App Store Connect API key notarization is preferred. Configure these
+instead of the Apple ID trio:
+
+| Secret | Purpose |
+|---|---|
+| `APPLE_API_ISSUER` | App Store Connect API issuer UUID |
+| `APPLE_API_KEY` | API key ID |
+| `APPLE_API_KEY_P8` | Contents of `AuthKey_<key-id>.p8` (the workflow writes it to a temporary file and sets `APPLE_API_KEY_PATH`) |
+
+If only some signing secrets are set, the workflow warns and builds unsigned
+instead of failing. Unsigned builds require users to clear Gatekeeper
+quarantine after installing:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/dbloon.app
+```
+
 ## Gatekeeper troubleshooting
 
 | Symptom | Cause | Fix |

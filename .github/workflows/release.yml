@@ -1,0 +1,308 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag (for example v0.1.0). Defaults to v<package.json version>."
+        required: false
+        type: string
+      prerelease:
+        description: "Publish as a prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS DMG (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Apple Silicon default keeps the release job fast. To add Intel or a
+          # universal binary, add an x86_64-apple-darwin entry (or use
+          # universal-apple-darwin) and install both Rust targets.
+          - target: aarch64-apple-darwin
+            arch: aarch64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.0"
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Resolve release tag and check versions
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          pkg_version="$(node -p "require('./package.json').version")"
+          conf_version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          cargo_version="$(awk -F'"' '/^version = / {print $2; exit}' src-tauri/Cargo.toml)"
+
+          echo "package.json=$pkg_version tauri.conf.json=$conf_version Cargo.toml=$cargo_version"
+          if [[ "$pkg_version" != "$conf_version" || "$pkg_version" != "$cargo_version" ]]; then
+            echo "::error::Version mismatch between package.json ($pkg_version), src-tauri/tauri.conf.json ($conf_version), and src-tauri/Cargo.toml ($cargo_version)."
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ -n "$INPUT_TAG_NAME" ]]; then
+              tag="$INPUT_TAG_NAME"
+            elif [[ "$REF_TYPE" == "tag" ]]; then
+              tag="$REF_NAME"
+            else
+              tag="v${pkg_version}"
+            fi
+            prerelease="${INPUT_PRERELEASE:-false}"
+          else
+            tag="$REF_NAME"
+            case "$tag" in
+              *-*) prerelease=true ;;
+              *) prerelease=false ;;
+            esac
+          fi
+
+          if [[ "$tag" == v* ]]; then
+            tag_version="${tag#v}"
+            if [[ "$tag_version" == "$pkg_version" ]]; then
+              echo "Release tag $tag matches project version $pkg_version."
+            else
+              echo "::warning::Release tag $tag does not match project version $pkg_version (package.json, tauri.conf.json, Cargo.toml)."
+            fi
+          else
+            echo "::warning::Release tag '$tag' does not start with 'v'; skipping tag/version match check."
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$pkg_version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - name: Configure optional macOS signing and notarization
+        id: signing
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_PATH_SECRET: ${{ secrets.APPLE_API_KEY_PATH }}
+        run: |
+          set -euo pipefail
+
+          signing_enabled=false
+          notarization_enabled=false
+
+          if [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$APPLE_SIGNING_IDENTITY" ]]; then
+            signing_enabled=true
+          elif [[ -n "$APPLE_CERTIFICATE$APPLE_CERTIFICATE_PASSWORD$APPLE_SIGNING_IDENTITY" ]]; then
+            echo "::warning::Apple signing secrets are partially configured (need APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, and APPLE_SIGNING_IDENTITY); falling back to an unsigned build."
+          fi
+
+          if [[ "$signing_enabled" == "true" ]]; then
+            {
+              echo "APPLE_CERTIFICATE<<__DBLOON_CERT_EOF__"
+              printf '%s\n' "$APPLE_CERTIFICATE"
+              echo "__DBLOON_CERT_EOF__"
+              echo "APPLE_CERTIFICATE_PASSWORD<<__DBLOON_CERT_PASSWORD_EOF__"
+              printf '%s\n' "$APPLE_CERTIFICATE_PASSWORD"
+              echo "__DBLOON_CERT_PASSWORD_EOF__"
+              echo "APPLE_SIGNING_IDENTITY<<__DBLOON_SIGNING_IDENTITY_EOF__"
+              printf '%s\n' "$APPLE_SIGNING_IDENTITY"
+              echo "__DBLOON_SIGNING_IDENTITY_EOF__"
+            } >> "$GITHUB_ENV"
+
+            if [[ -n "$APPLE_API_ISSUER" && -n "$APPLE_API_KEY" ]]; then
+              if [[ -n "$APPLE_API_KEY_PATH_SECRET" && -f "$APPLE_API_KEY_PATH_SECRET" ]]; then
+                echo "APPLE_API_ISSUER=$APPLE_API_ISSUER" >> "$GITHUB_ENV"
+                echo "APPLE_API_KEY=$APPLE_API_KEY" >> "$GITHUB_ENV"
+                echo "APPLE_API_KEY_PATH=$APPLE_API_KEY_PATH_SECRET" >> "$GITHUB_ENV"
+                notarization_enabled=true
+              elif [[ -n "$APPLE_API_KEY_P8" ]]; then
+                api_key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+                printf '%s\n' "$APPLE_API_KEY_P8" > "$api_key_path"
+                chmod 600 "$api_key_path"
+                echo "APPLE_API_ISSUER=$APPLE_API_ISSUER" >> "$GITHUB_ENV"
+                echo "APPLE_API_KEY=$APPLE_API_KEY" >> "$GITHUB_ENV"
+                echo "APPLE_API_KEY_PATH=$api_key_path" >> "$GITHUB_ENV"
+                notarization_enabled=true
+              fi
+            fi
+
+            if [[ "$notarization_enabled" != "true" && -n "$APPLE_ID" && -n "$APPLE_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+              {
+                echo "APPLE_ID<<__DBLOON_APPLE_ID_EOF__"
+                printf '%s\n' "$APPLE_ID"
+                echo "__DBLOON_APPLE_ID_EOF__"
+                echo "APPLE_PASSWORD<<__DBLOON_APPLE_PASSWORD_EOF__"
+                printf '%s\n' "$APPLE_PASSWORD"
+                echo "__DBLOON_APPLE_PASSWORD_EOF__"
+                echo "APPLE_TEAM_ID<<__DBLOON_TEAM_ID_EOF__"
+                printf '%s\n' "$APPLE_TEAM_ID"
+                echo "__DBLOON_TEAM_ID_EOF__"
+              } >> "$GITHUB_ENV"
+              notarization_enabled=true
+            fi
+
+            if [[ "$notarization_enabled" != "true" ]]; then
+              echo "::warning::Apple signing secrets are configured, but notarization credentials are incomplete; the app will be signed but not notarized."
+            fi
+          else
+            if [[ -n "$APPLE_API_ISSUER$APPLE_API_KEY$APPLE_API_KEY_P8$APPLE_API_KEY_PATH_SECRET$APPLE_ID$APPLE_PASSWORD$APPLE_TEAM_ID" ]]; then
+              echo "::warning::Apple notarization secrets are configured without signing secrets; skipping signing and notarization."
+            fi
+            echo "Apple Developer ID secrets are not configured; building an unsigned DMG (--no-sign)."
+          fi
+
+          echo "signing_enabled=$signing_enabled" >> "$GITHUB_OUTPUT"
+          echo "notarization_enabled=$notarization_enabled" >> "$GITHUB_OUTPUT"
+
+      - name: Build macOS app and DMG
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          SIGNING_ENABLED: ${{ steps.signing.outputs.signing_enabled }}
+        run: |
+          set -euo pipefail
+
+          args=(--target "$TARGET" --ci)
+          if [[ "$SIGNING_ENABLED" != "true" ]]; then
+            args+=(--no-sign)
+          fi
+
+          echo "Running: npx tauri build ${args[*]}"
+          npx tauri build "${args[@]}"
+
+      - name: Collect artifacts and generate checksums
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          bundle_dir="src-tauri/target/${TARGET}/release/bundle"
+          if [[ ! -d "$bundle_dir" ]]; then
+            bundle_dir="src-tauri/target/release/bundle"
+          fi
+
+          app_path="$bundle_dir/macos/dbloon.app"
+          if [[ ! -d "$app_path" ]]; then
+            echo "::error::Expected app bundle not found at $app_path"
+            exit 1
+          fi
+
+          dmg_path="$(find "$bundle_dir/dmg" -maxdepth 1 -type f -name '*.dmg' | sort | head -n 1)"
+          if [[ -z "$dmg_path" || ! -f "$dmg_path" ]]; then
+            echo "::error::Expected DMG not found under $bundle_dir/dmg"
+            exit 1
+          fi
+
+          mkdir -p release-assets
+          cp "$dmg_path" release-assets/
+
+          app_archive="dbloon_${VERSION}_${ARCH}.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "release-assets/${app_archive}" -C "$bundle_dir/macos" dbloon.app
+
+          (
+            cd release-assets
+            shasum -a 256 *.dmg *.app.tar.gz > SHA256SUMS.txt
+          )
+
+          echo "Release artifacts:"
+          ls -lh release-assets
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: dbloon ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*.dmg
+            release-assets/*.app.tar.gz
+            release-assets/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add unsigned build note to release
+        if: steps.signing.outputs.signing_enabled != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          body_file="$(mktemp)"
+          gh release view "$TAG" --json body --jq '.body // ""' > "$body_file"
+          if grep -qF '<!-- unsigned-build-note -->' "$body_file"; then
+            echo "Unsigned build note already present in release body."
+            exit 0
+          fi
+
+          cat >> "$body_file" <<'EOF'
+
+          ---
+
+          <!-- unsigned-build-note -->
+          ### Unsigned build
+
+          This release was built without an Apple Developer ID certificate and was not notarized. macOS Gatekeeper may block the app on first launch.
+
+          Drag `dbloon.app` from the DMG into `/Applications`, then clear the quarantine attribute:
+
+          ```bash
+          xattr -dr com.apple.quarantine /Applications/dbloon.app
+          open /Applications/dbloon.app
+          ```
+
+          Alternatively, right-click the app in Finder and choose **Open**.
+          EOF
+
+          gh release edit "$TAG" --notes-file "$body_file"
