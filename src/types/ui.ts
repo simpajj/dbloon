@@ -5,6 +5,7 @@ import type {
   ConnectionConfig,
   ConnectionId,
   ExportFormat,
+  LocalQueryResult,
   QueryBatch,
   QueryExportResult,
   QueryStats,
@@ -56,6 +57,22 @@ export type ExportJobState = {
   result: QueryExportResult | null;
 };
 
+export type LocalSqlState = {
+  /** Whether the Local SQL bar is open for this tab. */
+  open: boolean;
+  /** Result version whose snapshot is ready in the backend, or null. */
+  snapshotVersion: number | null;
+  /** Snapshot creation is in flight. */
+  preparing: boolean;
+  /** A local snapshot query is in flight. */
+  running: boolean;
+  /** Input SQL in the Local SQL bar. */
+  sql: string;
+  /** Latest local query output; null shows the original remote result set. */
+  result: LocalQueryResult | null;
+  error: AppError | null;
+};
+
 export type VirtualColumn = {
   id: string;
   /** Result-column index of the source JSON/JSONB (or JSON text) cell. */
@@ -84,6 +101,10 @@ export type QueryTab = {
   virtualColumns: VirtualColumn[];
   batches: QueryBatch[];
   rowCount: number;
+  /** Monotonic per-tab identifier for the currently loaded remote result set. */
+  resultVersion: number;
+  /** Local SQL (in-memory SQLite) bar/snapshot state; never persisted. */
+  localSql: LocalSqlState;
   stats: QueryStats | null;
   error: AppError | null;
   lastExecutedSql: string | null;

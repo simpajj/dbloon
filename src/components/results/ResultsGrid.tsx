@@ -308,6 +308,10 @@ export function ResultsGrid({
   tab,
   editability,
   driver,
+  localSqlEnabled,
+  localSqlOpen,
+  localResultActive,
+  onToggleLocalSql,
 }: {
   tabId: string;
   tab: Pick<
@@ -329,6 +333,10 @@ export function ResultsGrid({
   >;
   editability: EditabilityState;
   driver: DbDriver;
+  localSqlEnabled: boolean;
+  localSqlOpen: boolean;
+  localResultActive: boolean;
+  onToggleLocalSql: () => void;
 }) {
   const columns = tab.columns;
   const virtualColumns = tab.virtualColumns;
@@ -579,7 +587,8 @@ export function ResultsGrid({
         !tab.connectionId ||
         !tab.lastExecutedSql ||
         tab.running ||
-        tab.exportState?.running
+        tab.exportState?.running ||
+        localResultActive
       ) {
         return;
       }
@@ -587,7 +596,13 @@ export function ResultsGrid({
     };
     window.addEventListener(EXPORT_REQUEST_EVENT, onExportRequest);
     return () => window.removeEventListener(EXPORT_REQUEST_EVENT, onExportRequest);
-  }, [tab.connectionId, tab.lastExecutedSql, tab.running, tab.exportState?.running]);
+  }, [
+    tab.connectionId,
+    tab.lastExecutedSql,
+    tab.running,
+    tab.exportState?.running,
+    localResultActive,
+  ]);
 
   useEffect(() => {
     if (!dragging) return;
@@ -1658,6 +1673,27 @@ export function ResultsGrid({
             <Icon name="stats" size={10} />
             Profile
           </button>
+          <button
+            type="button"
+            className={`btn h-[19px] px-1.5 text-[10px] ${
+              localSqlOpen
+                ? "border-accent/40 bg-accent/10 text-accent hover:bg-accent/15"
+                : "btn-ghost"
+            }`}
+            disabled={!localSqlEnabled}
+            aria-pressed={localSqlOpen}
+            title={
+              !localSqlEnabled
+                ? "Run a query that returns rows to query the loaded results locally"
+                : localSqlOpen
+                  ? "Close Local SQL and drop the in-memory result snapshot"
+                  : "Filter loaded results with local SQL (in-memory SQLite, no remote query)"
+            }
+            onClick={onToggleLocalSql}
+          >
+            <Icon name="code" size={10} />
+            Local SQL
+          </button>
           <div ref={copyMenuRef} className="relative z-30 flex shrink-0 items-center">
             <button
               type="button"
@@ -1785,14 +1821,17 @@ export function ResultsGrid({
                 !tab.connectionId ||
                 !tab.lastExecutedSql ||
                 tab.running ||
-                !!tab.exportState?.running
+                !!tab.exportState?.running ||
+                localResultActive
               }
               title={
-                !tab.connectionId || !tab.lastExecutedSql
-                  ? "Run a query before exporting"
-                  : tab.running
-                    ? "Wait for the query to finish before exporting"
-                    : "Export query results to CSV, JSON, or JSON Lines"
+                localResultActive
+                  ? "Reset or close Local SQL to export the remote result set"
+                  : !tab.connectionId || !tab.lastExecutedSql
+                    ? "Run a query before exporting"
+                    : tab.running
+                      ? "Wait for the query to finish before exporting"
+                      : "Export query results to CSV, JSON, or JSON Lines"
               }
               aria-haspopup="menu"
               aria-expanded={exportMenuOpen}

@@ -1,7 +1,15 @@
 import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
-import type { ColumnMeta, DbDriver } from "../../bindings";
-import { useTabEditability } from "../../hooks/useEditability";
+import type {
+  ColumnMeta,
+  DbDriver,
+  QueryBatch,
+  QueryStats,
+} from "../../bindings";
+import {
+  useTabEditability,
+  type EditabilityState,
+} from "../../hooks/useEditability";
 import { useConnectionsStore } from "../../stores/connections";
 import { useQueriesStore } from "../../stores/queries";
 import type { QueryTab } from "../../types/ui";
@@ -12,11 +20,21 @@ import { Spinner } from "../common/Spinner";
 import { CommitReviewModal } from "./CommitReviewModal";
 import { ErrorBanner } from "./ErrorBanner";
 import { ExplainView } from "./ExplainView";
+import { LocalSqlBar } from "./LocalSqlBar";
 import { QuickFilterBar } from "./QuickFilterBar";
 import { ResultsGrid } from "./ResultsGrid";
 import { StatusBar } from "./StatusBar";
 
 const NO_COLUMNS: ColumnMeta[] = [];
+const NO_EDITABILITY: EditabilityState = {
+  editable: false,
+  loading: false,
+  reason: "Local SQL results are read-only.",
+  target: null,
+  table: null,
+  relation: null,
+  sourceColumns: null,
+};
 
 function EmptyResults({
   tab,
@@ -90,6 +108,7 @@ export function ResultsPane() {
         virtualColumns: active.virtualColumns,
         batches: active.batches,
         rowCount: active.rowCount,
+        localSql: active.localSql,
         stats: active.stats,
         error: active.error,
         lastExecutedSql: active.lastExecutedSql,
@@ -112,6 +131,8 @@ export function ResultsPane() {
   const clearTabError = useQueriesStore((state) => state.clearTabError);
   const setReviewOpen = useQueriesStore((state) => state.setReviewOpen);
   const setResultView = useQueriesStore((state) => state.setResultView);
+  const openLocalSql = useQueriesStore((state) => state.openLocalSql);
+  const closeLocalSql = useQueriesStore((state) => state.closeLocalSql);
 
   const driver: DbDriver = useConnectionsStore((state) => {
     if (!tab?.connectionId) return "postgres";
@@ -126,10 +147,34 @@ export function ResultsPane() {
     running: tab?.running ?? false,
   });
 
+  const localResult = tab?.localSql.result ?? null;
+  const activeSql = localResult
+    ? tab?.localSql.sql ?? null
+    : tab?.lastExecutedSql ?? null;
   const readOnly = useMemo(
-    () => (tab?.lastExecutedSql ? isReadOnlySql(tab.lastExecutedSql) : true),
-    [tab?.lastExecutedSql],
+    () => (activeSql ? isReadOnlySql(activeSql) : true),
+    [activeSql],
   );
+  const localBatch = useMemo<QueryBatch | null>(() => {
+    if (!tab || !localResult) return null;
+    return {
+      queryId: `${tab.id}:local`,
+      batchIndex: 0,
+      rows: localResult.rows,
+    };
+  }, [tab?.id, localResult]);
+  const localStats = useMemo<QueryStats | null>(() => {
+    if (!tab || !localResult) return null;
+    return {
+      queryId: tab.queryId ?? "",
+      rowsReturned: localResult.rows.length,
+      rowsAffected: null,
+      durationMs: localResult.durationMs,
+      canceled: false,
+      truncated: localResult.truncated,
+      rowCap: localResult.rows.length,
+    };
+  }, [tab?.queryId, localResult]);
   const batches = tab?.batches;
   const baseRows = useMemo(
     () => (batches ? batches.flatMap((batch) => batch.rows) : []),
@@ -140,8 +185,42 @@ export function ResultsPane() {
     return <div className="flex h-full items-center justify-center text-[11px] text-faint" />;
   }
 
-  const stats = tab.stats;
+  const localResultActive = localResult !== null;
+  const displayColumns = localResult ? localResult.columns : tab.columns;
+  const displayBatches = localResult
+    ? localBatch
+      ? [localBatch]
+      : []
+    : tab.batches;
+  const displayRowCount = localResult ? localResult.rows.length : tab.rowCount;
+  const displayStats = localResult ? localStats : tab.stats;
+  const stats = displayStats;
   const truncatedMutating = !!stats?.truncated && !readOnly;
+  const localSqlText = tab.localSql.sql.trim() || tab.lastExecutedSql;
+  const gridTab = localResult
+    ? {
+        ...tab,
+        columns: localResult.columns,
+        virtualColumns: [],
+        batches: displayBatches,
+        rowCount: displayRowCount,
+        stats: displayStats,
+        lastExecutedSql: localSqlText,
+        localFilters: [],
+        edits: {},
+        stagedInserts: [],
+        stagedDeletes: [],
+      }
+    : tab;
+  const statusTab = localResult
+    ? {
+        ...tab,
+        rowCount: displayRowCount,
+        stats: displayStats,
+        lastExecutedSql: localSqlText,
+      }
+    : tab;
+  const gridEditability = localResultActive ? NO_EDITABILITY : editability;
   const explainView = tab.resultView === "explain";
   const explainRunning = tab.running && tab.runKind === "explain";
   const showResultTabs =
@@ -217,7 +296,13 @@ export function ResultsPane() {
       ) : null}
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {!explainView && tab.lastExecutedSql ? (
+        {!explainView && tab.localSql.open ? (
+          <LocalSqlBar
+            key={`${tab.id}:local`}
+            tabId={tab.id}
+            state={tab.localSql}
+          />
+        ) : !explainView && tab.lastExecutedSql ? (
           <QuickFilterBar
             key={tab.id}
             tabId={tab.id}
@@ -239,13 +324,25 @@ export function ResultsPane() {
               canceling={tab.canceling}
               error={tab.error}
             />
-          ) : tab.columns.length > 0 ? (
+          ) : displayColumns.length > 0 ? (
             <ResultsGrid
               key={tab.id}
               tabId={tab.id}
-              tab={tab}
-              editability={editability}
+              tab={gridTab}
+              editability={gridEditability}
               driver={driver}
+              localSqlEnabled={
+                !tab.running && tab.columns.length > 0 && tab.rowCount > 0
+              }
+              localSqlOpen={tab.localSql.open}
+              localResultActive={localResultActive}
+              onToggleLocalSql={() => {
+                if (tab.localSql.open) {
+                  closeLocalSql(tab.id);
+                } else {
+                  openLocalSql(tab.id);
+                }
+              }}
             />
           ) : (
             <EmptyResults tab={tab} />
@@ -254,8 +351,8 @@ export function ResultsPane() {
       </div>
 
       <StatusBar
-        tab={tab}
-        columnCount={tab.columns.length}
+        tab={statusTab}
+        columnCount={displayColumns.length}
         view={tab.resultView}
         plan={tab.explain}
         runKind={tab.runKind}
@@ -263,6 +360,7 @@ export function ResultsPane() {
 
       {tab.reviewOpen &&
       !explainView &&
+      !localResultActive &&
       tab.connectionId &&
       editability.editable &&
       editability.target &&

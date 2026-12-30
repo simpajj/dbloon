@@ -1,12 +1,14 @@
 //! Connection manager and live session registry.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use rusqlite::types::Value as SqliteValue;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -19,17 +21,24 @@ use crate::db::postgres::connect::{open_postgres, probe_postgres};
 use crate::db::postgres::ssh::SshTunnel;
 use crate::db::schema::{NodeKey, NodeRegistry};
 use crate::db::sqlite::connect::{open_sqlite, probe_sqlite};
+use crate::db::sqlite::query::map_sqlite_error;
+use crate::db::sqlite::value::decode_row;
 use crate::db::{ActiveConnection, DriverOutcome, PostgresSession, SqliteSession};
 use crate::error::{AppError, ErrorCode};
 use crate::history::{HistoryStore, NewHistoryEntry, HISTORY_FILE_NAME};
-use crate::models::query::{QueryEvent, QueryId, QueryRequest, QueryStats};
-use crate::models::{
-    BatchUpdateRequest, BatchUpdateResult, ColumnMeta, ConnectionConfig, ConnectionId,
-    ConnectionInfo, ConnectionTestResult, DbDriver, ExportFormat, ForeignKeyMeta,
-    HistoryStatus, ImportRequest, ImportResult, PgSessionInfo, QueryExportResult,
-    QueryHistoryEntry, RelationInfo, SchemaNode, SshAuthMethod, Workbook, WorkbookQuery,
-    WorkspaceTab,
+use crate::models::query::{
+    LocalQueryResult, QueryEvent, QueryId, QueryRequest, QueryStats, DEFAULT_ROW_CAP,
+    MAX_ROW_CAP,
 };
+use crate::models::{
+    BatchUpdateRequest, BatchUpdateResult, CellValue, ColumnMeta, ConnectionConfig,
+    ConnectionId, ConnectionInfo, ConnectionTestResult, DbDriver, ExportFormat,
+    ForeignKeyMeta, HistoryStatus, ImportRequest, ImportResult, PgSessionInfo,
+    QueryExportResult, QueryHistoryEntry, RelationInfo, SchemaNode, SshAuthMethod, Workbook,
+    WorkbookQuery, WorkspaceTab,
+};
+use crate::util::encoding::base64_decode;
+use crate::util::sql::{leading_keyword, split_statements};
 use crate::workspace::{WorkspaceStore, WORKSPACE_FILE_NAME};
 
 const CONNECTIONS_FILE_VERSION: u32 = 1;
@@ -37,6 +46,9 @@ const CONNECTIONS_FILE_NAME: &str = "connections.json";
 /// Upper bound for a user query/execution to wait behind a brief in-flight
 /// schema operation before surfacing `connectionBusy`.
 const SCHEMA_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum number of in-memory result snapshots retained in the backend. Older
+/// snapshots are evicted when this bound is exceeded.
+pub const MAX_LOCAL_RESULT_SNAPSHOTS: usize = 16;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ConnectionFile {
@@ -228,6 +240,224 @@ fn validate_query_request(request: &QueryRequest) -> Result<u32, AppError> {
     Ok(row_cap)
 }
 
+#[derive(Default)]
+struct LocalResultStoreInner {
+    snapshots: HashMap<String, Arc<Mutex<Connection>>>,
+    order: VecDeque<String>,
+}
+
+/// Bounded registry of in-memory SQLite connections holding result snapshots.
+#[derive(Default)]
+struct LocalResultStore {
+    inner: Mutex<LocalResultStoreInner>,
+}
+
+impl LocalResultStore {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&self, snapshot_id: String, connection: Connection) -> Result<(), AppError> {
+        let mut inner = lock(&self.inner, "local result snapshots")?;
+        if inner.snapshots.remove(&snapshot_id).is_some() {
+            inner.order.retain(|entry| entry != &snapshot_id);
+        }
+        while inner.snapshots.len() >= MAX_LOCAL_RESULT_SNAPSHOTS {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            inner.snapshots.remove(&oldest);
+        }
+        inner
+            .snapshots
+            .insert(snapshot_id.clone(), Arc::new(Mutex::new(connection)));
+        inner.order.push_back(snapshot_id);
+        Ok(())
+    }
+
+    fn get(&self, snapshot_id: &str) -> Result<Arc<Mutex<Connection>>, AppError> {
+        let inner = lock(&self.inner, "local result snapshots")?;
+        inner
+            .snapshots
+            .get(snapshot_id)
+            .cloned()
+            .ok_or_else(|| local_result_snapshot_not_found(snapshot_id))
+    }
+
+    fn remove(&self, snapshot_id: &str) -> Result<bool, AppError> {
+        let mut inner = lock(&self.inner, "local result snapshots")?;
+        let removed = inner.snapshots.remove(snapshot_id).is_some();
+        inner.order.retain(|entry| entry != snapshot_id);
+        Ok(removed)
+    }
+
+    fn clear(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.snapshots.clear();
+            inner.order.clear();
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|inner| inner.snapshots.len())
+            .unwrap_or(0)
+    }
+}
+
+fn local_result_snapshot_not_found(snapshot_id: &str) -> AppError {
+    AppError::invalid_request(format!(
+        "Result snapshot '{snapshot_id}' was not found. Re-open Local SQL to rebuild it."
+    ))
+}
+
+fn quote_sqlite_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn snapshot_column_decl_type(
+    column: &ColumnMeta,
+    column_index: usize,
+    rows: &[Vec<CellValue>],
+) -> &'static str {
+    let mut groups = 0u8;
+    for row in rows {
+        let group = match row.get(column_index) {
+            Some(CellValue::I64(_)) | Some(CellValue::Bool(_)) => 1,
+            Some(CellValue::F64(_)) => 2,
+            Some(CellValue::Bytes(_)) => 4,
+            Some(CellValue::Text(_)) | Some(CellValue::Json(_)) => 8,
+            Some(CellValue::Null) | None => 0,
+        };
+        groups |= group;
+    }
+    match groups {
+        0 => {
+            let type_name = column.type_name.to_ascii_lowercase();
+            if type_name.contains("int") || type_name.contains("bool") {
+                "INTEGER"
+            } else if type_name.contains("real")
+                || type_name.contains("floa")
+                || type_name.contains("doub")
+            {
+                "REAL"
+            } else if type_name.contains("blob")
+                || type_name.contains("bytea")
+                || type_name.contains("binary")
+            {
+                "BLOB"
+            } else {
+                "TEXT"
+            }
+        }
+        1 => "INTEGER",
+        2 => "REAL",
+        4 => "BLOB",
+        8 => "TEXT",
+        // Mixed storage classes use BLOB (NONE) affinity so SQLite never
+        // coerces values; each CellValue keeps its exact storage class.
+        _ => "BLOB",
+    }
+}
+
+fn sqlite_value_from_cell(cell: &CellValue) -> Result<SqliteValue, String> {
+    match cell {
+        CellValue::Null => Ok(SqliteValue::Null),
+        CellValue::Bool(value) => Ok(SqliteValue::Integer(if *value { 1 } else { 0 })),
+        CellValue::I64(text) => text
+            .parse::<i64>()
+            .map(SqliteValue::Integer)
+            .map_err(|_| format!("Invalid i64 decimal string '{text}'.")),
+        CellValue::F64(value) => {
+            if value.is_finite() {
+                Ok(SqliteValue::Real(*value))
+            } else {
+                Err("Non-finite f64 values cannot be stored in a result snapshot.".to_owned())
+            }
+        }
+        CellValue::Text(text) | CellValue::Json(text) => Ok(SqliteValue::Text(text.clone())),
+        CellValue::Bytes(encoded) => base64_decode(encoded)
+            .map(SqliteValue::Blob)
+            .map_err(|error| format!("Invalid base64 bytes value: {error}")),
+    }
+}
+
+fn validate_local_result_sql(sql: &str) -> Result<(), AppError> {
+    let statements = split_statements(sql);
+    if statements.is_empty() {
+        return Err(AppError::invalid_request("SQL must contain a statement."));
+    }
+    if statements.len() > 1 {
+        return Err(AppError::invalid_request(
+            "Only one SQL statement is allowed per execution.",
+        ));
+    }
+    let keyword = leading_keyword(sql)
+        .ok_or_else(|| AppError::invalid_request("SQL must contain a statement."))?;
+    match keyword.as_str() {
+        "SELECT" | "WITH" | "VALUES" => Ok(()),
+        other => Err(AppError::invalid_request(format!(
+            "Local SQL is read-only; '{other}' statements are not allowed."
+        ))),
+    }
+}
+
+fn execute_local_result_query(
+    connection: &Mutex<Connection>,
+    sql: &str,
+    row_cap: u32,
+) -> Result<LocalQueryResult, AppError> {
+    let started = Instant::now();
+    let connection = connection
+        .lock()
+        .map_err(|_| AppError::internal("The local result snapshot lock was poisoned."))?;
+    let mut statement = connection.prepare(sql).map_err(|error| map_sqlite_error(&error))?;
+    if !statement.readonly() {
+        return Err(AppError::invalid_request(
+            "Local SQL is read-only; writing statements are not allowed.",
+        ));
+    }
+    let columns: Vec<ColumnMeta> = statement
+        .columns()
+        .map(|column| ColumnMeta {
+            name: column.name().to_owned(),
+            type_name: column.decl_type().unwrap_or("").to_owned(),
+            type_oid: None,
+            nullable: None,
+            primary_key: false,
+        })
+        .collect();
+    let mut rows = statement.query([]).map_err(|error| map_sqlite_error(&error))?;
+    let cap = usize::try_from(row_cap).unwrap_or(usize::MAX);
+    let mut out_rows = Vec::new();
+    let mut truncated = false;
+    while out_rows.len() < cap {
+        match rows.next().map_err(|error| map_sqlite_error(&error))? {
+            Some(row) => out_rows.push(decode_row(row)?),
+            None => break,
+        }
+    }
+    if out_rows.len() == cap
+        && rows
+            .next()
+            .map_err(|error| map_sqlite_error(&error))?
+            .is_some()
+    {
+        truncated = true;
+    }
+    drop(rows);
+    drop(statement);
+    drop(connection);
+    Ok(LocalQueryResult {
+        columns,
+        rows: out_rows,
+        duration_ms: elapsed_ms(started),
+        truncated,
+    })
+}
+
 /// Owns persisted non-secret connection metadata and live database sessions.
 ///
 /// Managed by Tauri as `Arc<ConnectionManager>`. Internal mutexes are only held
@@ -250,6 +480,10 @@ pub struct ConnectionManager {
     /// Serializes tunnel creation so concurrent database sessions cannot spawn
     /// duplicate ssh children for the same connection.
     ssh_tunnel_start_lock: tokio::sync::Mutex<()>,
+    /// In-memory SQLite snapshots of loaded query results, keyed by snapshot id
+    /// (the frontend uses the tab id). Connections are bounded and dropped on
+    /// tab close, new remote query results, or Local SQL exit.
+    local_results: LocalResultStore,
 }
 
 impl ConnectionManager {
@@ -273,12 +507,146 @@ impl ConnectionManager {
             active_queries: Arc::new(Mutex::new(HashMap::new())),
             ssh_tunnels: Mutex::new(HashMap::new()),
             ssh_tunnel_start_lock: tokio::sync::Mutex::new(()),
+            local_results: LocalResultStore::new(),
         })
     }
 
     /// Default metadata file path inside a platform app config directory.
     pub fn config_path_in(config_dir: &Path) -> PathBuf {
         config_dir.join(CONNECTIONS_FILE_NAME)
+    }
+
+    /// Creates (or replaces) an in-memory `results` table snapshot containing
+    /// the supplied columns and rows. Column declarations preserve lossless cell
+    /// storage classes; all rows are inserted in one transaction.
+    pub fn result_snapshot_create(
+        &self,
+        snapshot_id: impl Into<String>,
+        columns: Vec<ColumnMeta>,
+        rows: Vec<Vec<CellValue>>,
+    ) -> Result<(), AppError> {
+        let snapshot_id = snapshot_id.into();
+        if snapshot_id.trim().is_empty() {
+            return Err(AppError::invalid_request(
+                "snapshotId must not be empty.",
+            ));
+        }
+        if columns.is_empty() {
+            return Err(AppError::invalid_request(
+                "Result snapshot requires at least one column.",
+            ));
+        }
+        for (row_index, row) in rows.iter().enumerate() {
+            if row.len() != columns.len() {
+                return Err(AppError::invalid_request(format!(
+                    "Snapshot row {} has {} cells, but {} columns were provided.",
+                    row_index + 1,
+                    row.len(),
+                    columns.len()
+                )));
+            }
+        }
+
+        let mut connection = Connection::open_in_memory().map_err(|error| {
+            AppError::new(
+                ErrorCode::QueryFailed,
+                format!("Could not open in-memory result snapshot: {error}"),
+            )
+        })?;
+        let declared_types: Vec<&'static str> = columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| snapshot_column_decl_type(column, index, &rows))
+            .collect();
+        let table_columns = columns
+            .iter()
+            .zip(declared_types.iter())
+            .map(|(column, declared)| {
+                format!(
+                    "{} {declared}",
+                    quote_sqlite_identifier(&column.name)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let create_sql = format!("CREATE TABLE \"results\" ({table_columns})");
+        let placeholders = (1..=columns.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let insert_sql = format!("INSERT INTO \"results\" VALUES ({placeholders})");
+
+        let transaction = connection
+            .transaction()
+            .map_err(|error| map_sqlite_error(&error))?;
+        transaction
+            .execute_batch(&create_sql)
+            .map_err(|error| map_sqlite_error(&error))?;
+        {
+            let mut statement = transaction
+                .prepare(&insert_sql)
+                .map_err(|error| map_sqlite_error(&error))?;
+            for (row_index, row) in rows.iter().enumerate() {
+                let mut values = Vec::with_capacity(columns.len());
+                for (column_index, cell) in row.iter().enumerate() {
+                    let value = sqlite_value_from_cell(cell).map_err(|message| {
+                        AppError::invalid_request(format!(
+                            "Snapshot row {} column '{}': {message}",
+                            row_index + 1,
+                            columns[column_index].name
+                        ))
+                    })?;
+                    values.push(value);
+                }
+                statement
+                    .execute(rusqlite::params_from_iter(values.iter()))
+                    .map_err(|error| map_sqlite_error(&error))?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|error| map_sqlite_error(&error))?;
+        self.local_results.insert(snapshot_id, connection)
+    }
+
+    /// Executes one read-only SQL statement against an in-memory result
+    /// snapshot using `spawn_blocking`, returning all rows up to the effective
+    /// row cap.
+    pub async fn result_snapshot_query(
+        &self,
+        snapshot_id: impl AsRef<str>,
+        sql: impl AsRef<str>,
+        row_cap: Option<u32>,
+    ) -> Result<LocalQueryResult, AppError> {
+        let snapshot_id = snapshot_id.as_ref();
+        let sql = sql.as_ref();
+        validate_local_result_sql(sql)?;
+        let row_cap = match row_cap {
+            None => DEFAULT_ROW_CAP,
+            Some(0) => {
+                return Err(AppError::invalid_request(
+                    "rowCap must be at least 1 (or omitted for the default).",
+                ))
+            }
+            Some(cap) => cap.min(MAX_ROW_CAP),
+        };
+        let connection = self.local_results.get(snapshot_id)?;
+        let sql = sql.to_owned();
+        tokio::task::spawn_blocking(move || {
+            execute_local_result_query(&connection, &sql, row_cap)
+        })
+        .await
+        .map_err(|error| {
+            AppError::internal(format!(
+                "Local result query task failed to complete: {error}"
+            ))
+        })?
+    }
+
+    /// Drops an in-memory result snapshot. Idempotent for unknown IDs.
+    pub fn result_snapshot_drop(&self, snapshot_id: impl AsRef<str>) -> Result<(), AppError> {
+        self.local_results.remove(snapshot_id.as_ref())?;
+        Ok(())
     }
 
     /// Lists recorded query history, optionally filtered by search and connection.
@@ -1749,6 +2117,7 @@ impl ConnectionManager {
         for tunnel in tunnels {
             tunnel.shutdown();
         }
+        self.local_results.clear();
     }
 
     /// Requests cancellation of an active query. Returns `true` if the query
@@ -4724,5 +5093,349 @@ mod tests {
             .expect_err("read-only import");
         assert_eq!(read_only.code, ErrorCode::InvalidRequest);
         assert!(read_only.message.contains("read-only"));
+    }
+
+    fn result_snapshot_manager() -> (tempfile::TempDir, Arc<ConnectionManager>) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config_path = ConnectionManager::config_path_in(temp.path());
+        let manager = Arc::new(
+            ConnectionManager::load(config_path, Arc::new(MemoryCredentialStore::default()))
+                .expect("load manager"),
+        );
+        (temp, manager)
+    }
+
+    fn snapshot_columns(specs: &[(&str, &str)]) -> Vec<ColumnMeta> {
+        specs
+            .iter()
+            .map(|(name, type_name)| ColumnMeta {
+                name: (*name).to_owned(),
+                type_name: (*type_name).to_owned(),
+                type_oid: None,
+                nullable: None,
+                primary_key: false,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn local_result_snapshot_preserves_i64_precision_and_storage_classes() {
+        let (_temp, manager) = result_snapshot_manager();
+        let columns = snapshot_columns(&[
+            ("id", "int8"),
+            ("min_val", "int8"),
+            ("max_val", "int8"),
+            ("ratio", "float8"),
+            ("flag", "bool"),
+            ("payload", "bytea"),
+            ("meta", "jsonb"),
+            ("note", "text"),
+        ]);
+        let rows = vec![
+            vec![
+                CellValue::from_i64(1),
+                CellValue::from_i64(i64::MIN),
+                CellValue::from_i64(i64::MAX),
+                CellValue::F64(1.25),
+                CellValue::Bool(true),
+                CellValue::Bytes("3q2+7w==".to_owned()),
+                CellValue::Json("{\"id\":9223372036854775807}".to_owned()),
+                CellValue::Text("hello".to_owned()),
+            ],
+            vec![
+                CellValue::from_i64(2),
+                CellValue::Null,
+                CellValue::Null,
+                CellValue::F64(-3.5),
+                CellValue::Bool(false),
+                CellValue::Bytes(String::new()),
+                CellValue::Json("null".to_owned()),
+                CellValue::Text(String::new()),
+            ],
+        ];
+        manager
+            .result_snapshot_create("tab-1", columns, rows)
+            .expect("create snapshot");
+
+        let result = manager
+            .result_snapshot_query(
+                "tab-1",
+                "SELECT id, min_val, max_val, ratio, flag, payload, meta, note FROM results ORDER BY id",
+                None,
+            )
+            .await
+            .expect("query snapshot");
+        assert_eq!(
+            result
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "id", "min_val", "max_val", "ratio", "flag", "payload", "meta", "note"
+            ]
+        );
+        assert_eq!(
+            result.rows[0],
+            vec![
+                CellValue::I64("1".to_owned()),
+                CellValue::I64(i64::MIN.to_string()),
+                CellValue::I64(i64::MAX.to_string()),
+                CellValue::F64(1.25),
+                CellValue::I64("1".to_owned()),
+                CellValue::Bytes("3q2+7w==".to_owned()),
+                CellValue::Text("{\"id\":9223372036854775807}".to_owned()),
+                CellValue::Text("hello".to_owned()),
+            ]
+        );
+        assert_eq!(
+            result.rows[1],
+            vec![
+                CellValue::I64("2".to_owned()),
+                CellValue::Null,
+                CellValue::Null,
+                CellValue::F64(-3.5),
+                CellValue::I64("0".to_owned()),
+                CellValue::Bytes(String::new()),
+                CellValue::Text("null".to_owned()),
+                CellValue::Text(String::new()),
+            ]
+        );
+
+        let storage_classes = manager
+            .result_snapshot_query(
+                "tab-1",
+                "SELECT typeof(id), typeof(ratio), typeof(flag), typeof(payload), typeof(meta), typeof(note) FROM results LIMIT 1",
+                None,
+            )
+            .await
+            .expect("typeof query");
+        assert_eq!(
+            storage_classes.rows[0],
+            vec![
+                CellValue::Text("integer".to_owned()),
+                CellValue::Text("real".to_owned()),
+                CellValue::Text("integer".to_owned()),
+                CellValue::Text("blob".to_owned()),
+                CellValue::Text("text".to_owned()),
+                CellValue::Text("text".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_result_snapshot_supports_group_by_aggregation_and_windows() {
+        let (_temp, manager) = result_snapshot_manager();
+        let columns = snapshot_columns(&[("dept", "text"), ("amount", "int8")]);
+        let rows = vec![
+            vec![CellValue::Text("eng".to_owned()), CellValue::from_i64(10)],
+            vec![CellValue::Text("ops".to_owned()), CellValue::from_i64(5)],
+            vec![CellValue::Text("eng".to_owned()), CellValue::from_i64(20)],
+        ];
+        manager
+            .result_snapshot_create("tab-agg", columns, rows)
+            .expect("create snapshot");
+
+        let grouped = manager
+            .result_snapshot_query(
+                "tab-agg",
+                "SELECT dept, COUNT(*) AS n, SUM(amount) AS total FROM results GROUP BY dept ORDER BY dept",
+                None,
+            )
+            .await
+            .expect("group by query");
+        assert_eq!(
+            grouped.rows,
+            vec![
+                vec![
+                    CellValue::Text("eng".to_owned()),
+                    CellValue::I64("2".to_owned()),
+                    CellValue::I64("30".to_owned()),
+                ],
+                vec![
+                    CellValue::Text("ops".to_owned()),
+                    CellValue::I64("1".to_owned()),
+                    CellValue::I64("5".to_owned()),
+                ],
+            ]
+        );
+
+        let windowed = manager
+            .result_snapshot_query(
+                "tab-agg",
+                "WITH ranked AS (SELECT dept, amount, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount DESC) AS rn FROM results) SELECT dept, amount, rn FROM ranked WHERE rn = 1 ORDER BY dept",
+                None,
+            )
+            .await
+            .expect("window query");
+        assert_eq!(
+            windowed.rows,
+            vec![
+                vec![
+                    CellValue::Text("eng".to_owned()),
+                    CellValue::I64("20".to_owned()),
+                    CellValue::I64("1".to_owned()),
+                ],
+                vec![
+                    CellValue::Text("ops".to_owned()),
+                    CellValue::I64("5".to_owned()),
+                    CellValue::I64("1".to_owned()),
+                ],
+            ]
+        );
+
+        let capped = manager
+            .result_snapshot_query("tab-agg", "SELECT amount FROM results ORDER BY amount", Some(2))
+            .await
+            .expect("capped query");
+        assert!(capped.truncated);
+        assert_eq!(capped.rows.len(), 2);
+
+        let zero_cap = manager
+            .result_snapshot_query("tab-agg", "SELECT amount FROM results", Some(0))
+            .await
+            .expect_err("zero cap must be rejected");
+        assert_eq!(zero_cap.code, ErrorCode::InvalidRequest);
+    }
+
+    #[tokio::test]
+    async fn local_result_snapshot_handles_nulls_and_rejects_writes() {
+        let (_temp, manager) = result_snapshot_manager();
+        let columns = snapshot_columns(&[("id", "int8"), ("label", "text"), ("score", "int8")]);
+        let rows = vec![
+            vec![
+                CellValue::from_i64(1),
+                CellValue::Text("present".to_owned()),
+                CellValue::from_i64(10),
+            ],
+            vec![CellValue::from_i64(2), CellValue::Null, CellValue::Null],
+            vec![
+                CellValue::from_i64(3),
+                CellValue::Text(String::new()),
+                CellValue::Null,
+            ],
+        ];
+        manager
+            .result_snapshot_create("tab-null", columns, rows)
+            .expect("create snapshot");
+
+        let nulls = manager
+            .result_snapshot_query(
+                "tab-null",
+                "SELECT id FROM results WHERE score IS NULL ORDER BY id",
+                None,
+            )
+            .await
+            .expect("null query");
+        assert_eq!(
+            nulls.rows,
+            vec![
+                vec![CellValue::I64("2".to_owned())],
+                vec![CellValue::I64("3".to_owned())],
+            ]
+        );
+        let counts = manager
+            .result_snapshot_query(
+                "tab-null",
+                "SELECT COUNT(*) AS total, COUNT(score) AS scored, COUNT(label) AS labeled FROM results",
+                None,
+            )
+            .await
+            .expect("count query");
+        assert_eq!(
+            counts.rows[0],
+            vec![
+                CellValue::I64("3".to_owned()),
+                CellValue::I64("1".to_owned()),
+                CellValue::I64("2".to_owned()),
+            ]
+        );
+
+        for sql in [
+            "INSERT INTO results VALUES (4, 'x', 1)",
+            "UPDATE results SET score = 1",
+            "DELETE FROM results",
+            "DROP TABLE results",
+            "CREATE TABLE other (id INTEGER)",
+            "ALTER TABLE results ADD COLUMN extra TEXT",
+            "ATTACH DATABASE ':memory:' AS other",
+            "PRAGMA writable_schema = ON",
+            "SELECT * FROM results; SELECT 1",
+            "WITH x AS (SELECT 1) INSERT INTO results (id, label, score) SELECT 4, 'x', 1",
+            "",
+            "   -- only comment",
+        ] {
+            let error = manager
+                .result_snapshot_query("tab-null", sql, None)
+                .await
+                .expect_err(sql);
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{sql}");
+        }
+
+        // Trailing semicolons/comments remain valid and the snapshot still works.
+        for sql in [
+            "SELECT id FROM results ORDER BY id;",
+            "SELECT id FROM results ORDER BY id; -- trailing comment",
+            "WITH x AS (SELECT 1 AS v) SELECT v FROM x",
+            "VALUES (1)",
+        ] {
+            manager
+                .result_snapshot_query("tab-null", sql, None)
+                .await
+                .expect(sql);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_result_snapshot_cleanup_drop_shutdown_and_cap() {
+        let (_temp, manager) = result_snapshot_manager();
+        let columns = snapshot_columns(&[("id", "int8")]);
+        let rows = vec![vec![CellValue::from_i64(7)]];
+
+        manager
+            .result_snapshot_create("snap-a", columns.clone(), rows.clone())
+            .expect("create a");
+        manager
+            .result_snapshot_query("snap-a", "SELECT id FROM results", None)
+            .await
+            .expect("query a");
+        manager.result_snapshot_drop("snap-a").expect("drop a");
+        let missing = manager
+            .result_snapshot_query("snap-a", "SELECT id FROM results", None)
+            .await
+            .expect_err("dropped snapshot must not be queryable");
+        assert_eq!(missing.code, ErrorCode::InvalidRequest);
+        assert!(missing.message.contains("not found"));
+        manager
+            .result_snapshot_drop("snap-a")
+            .expect("drop is idempotent");
+
+        manager
+            .result_snapshot_create("snap-shutdown", columns.clone(), rows.clone())
+            .expect("create shutdown");
+        manager.shutdown();
+        let cleared = manager
+            .result_snapshot_query("snap-shutdown", "SELECT id FROM results", None)
+            .await
+            .expect_err("shutdown must clear snapshots");
+        assert_eq!(cleared.code, ErrorCode::InvalidRequest);
+
+        for index in 0..=MAX_LOCAL_RESULT_SNAPSHOTS {
+            manager
+                .result_snapshot_create(format!("cap-{index}"), columns.clone(), rows.clone())
+                .expect("create capped snapshot");
+        }
+        assert_eq!(manager.local_results.len(), MAX_LOCAL_RESULT_SNAPSHOTS);
+        let evicted = manager
+            .result_snapshot_query("cap-0", "SELECT id FROM results", None)
+            .await
+            .expect_err("oldest snapshot is evicted");
+        assert_eq!(evicted.code, ErrorCode::InvalidRequest);
+        let newest_id = format!("cap-{MAX_LOCAL_RESULT_SNAPSHOTS}");
+        let newest = manager
+            .result_snapshot_query(&newest_id, "SELECT id FROM results", None)
+            .await
+            .expect("newest snapshot remains");
+        assert_eq!(newest.rows, vec![vec![CellValue::I64("7".to_owned())]]);
     }
 }

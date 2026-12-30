@@ -4,13 +4,21 @@ import type {
   CellValue,
   ConnectionId,
   ExportFormat,
+  LocalQueryResult,
   QueryEvent,
   QueryExportResult,
   QueryParam,
   QueryRequest,
   WorkspaceTab,
 } from "../bindings";
+import { createAppError, normalizeAppError } from "../api/invoke";
+import {
+  resultSnapshotCreate,
+  resultSnapshotDrop,
+  resultSnapshotQuery,
+} from "../api/localResults";
 import type {
+  LocalSqlState,
   ParameterPromptState,
   QueryTab,
   ResultView,
@@ -35,6 +43,20 @@ import {
 
 let tabSequence = 0;
 let titleSequence = 0;
+
+export const DEFAULT_LOCAL_SQL = "SELECT * FROM results ";
+
+export function createLocalSqlState(): LocalSqlState {
+  return {
+    open: false,
+    snapshotVersion: null,
+    preparing: false,
+    running: false,
+    sql: DEFAULT_LOCAL_SQL,
+    result: null,
+    error: null,
+  };
+}
 
 type CreateTabOptions = {
   databaseName?: string | null;
@@ -69,6 +91,8 @@ function createTabData(
     virtualColumns: [],
     batches: [],
     rowCount: 0,
+    resultVersion: 0,
+    localSql: createLocalSqlState(),
     stats: null,
     error: null,
     lastExecutedSql: null,
@@ -111,6 +135,8 @@ function tabFromWorkspace(saved: WorkspaceTab): QueryTab {
     virtualColumns: [],
     batches: [],
     rowCount: 0,
+    resultVersion: 0,
+    localSql: createLocalSqlState(),
     stats: null,
     error: null,
     lastExecutedSql: null,
@@ -194,6 +220,21 @@ export type QueriesState = {
   setLocalFilter: (tabId: string, filter: LocalFilter) => void;
   removeLocalFilter: (tabId: string, columnIndex: number) => void;
   clearLocalFilters: (tabId: string) => void;
+
+  openLocalSql: (tabId: string) => void;
+  closeLocalSql: (tabId: string) => void;
+  setLocalSqlText: (tabId: string, sql: string) => void;
+  beginLocalSnapshot: (tabId: string, resultVersion: number) => void;
+  completeLocalSnapshot: (tabId: string, resultVersion: number) => void;
+  failLocalSnapshot: (
+    tabId: string,
+    resultVersion: number,
+    error: AppError,
+  ) => void;
+  beginLocalQuery: (tabId: string) => void;
+  completeLocalQuery: (tabId: string, result: LocalQueryResult) => void;
+  failLocalQuery: (tabId: string, error: AppError) => void;
+  resetLocalResult: (tabId: string) => void;
   addVirtualColumn: (tabId: string, input: AddVirtualColumnInput) => string | null;
   removeVirtualColumn: (tabId: string, virtualColumnId: string) => void;
 
@@ -283,6 +324,14 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     const state = get();
     const index = state.tabs.findIndex((tab) => tab.id === tabId);
     if (index === -1) return state.activeTabId;
+    const closingTab = state.tabs[index];
+    if (
+      closingTab.localSql.open ||
+      closingTab.localSql.snapshotVersion !== null ||
+      closingTab.localSql.preparing
+    ) {
+      dropLocalResultSnapshot(closingTab.id);
+    }
     const remaining = state.tabs.filter((tab) => tab.id !== tabId);
     if (remaining.length === 0) {
       set({ tabs: [], activeTabId: null });
@@ -544,6 +593,196 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     }));
   },
 
+  openLocalSql: (tabId) => {
+    const tab = get().tabs.find((item) => item.id === tabId);
+    if (
+      !tab ||
+      tab.localSql.open ||
+      tab.running ||
+      tab.columns.length === 0 ||
+      tab.rowCount === 0
+    ) {
+      return;
+    }
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (item) => ({
+        ...item,
+        localSql: {
+          ...item.localSql,
+          open: true,
+          error: null,
+          result: null,
+          sql: item.localSql.sql.trim()
+            ? item.localSql.sql
+            : DEFAULT_LOCAL_SQL,
+        },
+      })),
+    }));
+    void ensureLocalSnapshot(tabId);
+  },
+
+  closeLocalSql: (tabId) => {
+    const tab = get().tabs.find((item) => item.id === tabId);
+    if (!tab) return;
+    const shouldDrop =
+      tab.localSql.open ||
+      tab.localSql.snapshotVersion !== null ||
+      tab.localSql.preparing;
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (item) => ({
+        ...item,
+        localSql: createLocalSqlState(),
+      })),
+    }));
+    if (shouldDrop) dropLocalResultSnapshot(tabId);
+  },
+
+  setLocalSqlText: (tabId, sql) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        !tab.localSql.open || tab.localSql.sql === sql
+          ? tab
+          : { ...tab, localSql: { ...tab.localSql, sql } },
+      ),
+    }));
+  },
+
+  beginLocalSnapshot: (tabId, resultVersion) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (
+          !tab.localSql.open ||
+          tab.resultVersion !== resultVersion ||
+          tab.localSql.preparing
+        ) {
+          return tab;
+        }
+        return {
+          ...tab,
+          localSql: {
+            ...tab.localSql,
+            preparing: true,
+            snapshotVersion: null,
+            error: null,
+          },
+        };
+      }),
+    }));
+  },
+
+  completeLocalSnapshot: (tabId, resultVersion) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (
+          !tab.localSql.open ||
+          tab.resultVersion !== resultVersion
+        ) {
+          return tab;
+        }
+        return {
+          ...tab,
+          localSql: {
+            ...tab.localSql,
+            preparing: false,
+            snapshotVersion: resultVersion,
+            error: null,
+          },
+        };
+      }),
+    }));
+  },
+
+  failLocalSnapshot: (tabId, resultVersion, error) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (
+          !tab.localSql.open ||
+          tab.resultVersion !== resultVersion
+        ) {
+          return tab;
+        }
+        return {
+          ...tab,
+          localSql: {
+            ...tab.localSql,
+            preparing: false,
+            snapshotVersion: null,
+            error,
+          },
+        };
+      }),
+    }));
+  },
+
+  beginLocalQuery: (tabId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        !tab.localSql.open
+          ? tab
+          : {
+              ...tab,
+              localSql: {
+                ...tab.localSql,
+                running: true,
+                error: null,
+              },
+            },
+      ),
+    }));
+  },
+
+  completeLocalQuery: (tabId, result) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        !tab.localSql.open
+          ? tab
+          : {
+              ...tab,
+              localSql: {
+                ...tab.localSql,
+                running: false,
+                result,
+                error: null,
+              },
+            },
+      ),
+    }));
+  },
+
+  failLocalQuery: (tabId, error) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        !tab.localSql.open
+          ? tab
+          : {
+              ...tab,
+              localSql: {
+                ...tab.localSql,
+                running: false,
+                error,
+              },
+            },
+      ),
+    }));
+  },
+
+  resetLocalResult: (tabId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.localSql.result === null && tab.localSql.error === null
+          ? tab
+          : {
+              ...tab,
+              localSql: {
+                ...tab.localSql,
+                result: null,
+                error: null,
+              },
+            },
+      ),
+    }));
+  },
+
   addVirtualColumn: (tabId, input) => {
     const tab = get().tabs.find((item) => item.id === tabId);
     if (!tab) return null;
@@ -632,6 +871,13 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
       rowCap: null,
       params: params ?? null,
     };
+    if (
+      tab.localSql.open ||
+      tab.localSql.snapshotVersion !== null ||
+      tab.localSql.preparing
+    ) {
+      dropLocalResultSnapshot(tabId);
+    }
     set((current) => ({
       tabs: mapTab(current.tabs, tabId, (item) => ({
         ...item,
@@ -643,6 +889,8 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         virtualColumns: [],
         batches: [],
         rowCount: 0,
+        resultVersion: item.resultVersion + 1,
+        localSql: createLocalSqlState(),
         stats: null,
         error: null,
         lastExecutedSql: sql,
@@ -1050,3 +1298,121 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     }));
   },
 }));
+
+const localSnapshotPromises = new Map<string, Promise<boolean>>();
+
+function dropLocalResultSnapshot(snapshotId: string): void {
+  void resultSnapshotDrop(snapshotId).catch(() => undefined);
+}
+
+/**
+ * Lazily creates the in-memory SQLite result snapshot for a tab at most once
+ * per `(tabId, resultVersion)`. Concurrent callers share one in-flight create.
+ */
+export async function ensureLocalSnapshot(tabId: string): Promise<boolean> {
+  const existing = localSnapshotPromises.get(tabId);
+  if (existing) return existing;
+  const state = useQueriesStore.getState();
+  const tab = state.tabs.find((item) => item.id === tabId);
+  if (
+    !tab ||
+    !tab.localSql.open ||
+    tab.columns.length === 0 ||
+    tab.rowCount === 0
+  ) {
+    return false;
+  }
+  if (tab.localSql.snapshotVersion === tab.resultVersion) return true;
+  const rows = tab.batches.flatMap((batch) => batch.rows);
+  if (rows.length === 0) return false;
+  const columns = tab.columns;
+  const version = tab.resultVersion;
+  state.beginLocalSnapshot(tabId, version);
+  const promise = (async () => {
+    try {
+      await resultSnapshotCreate(tabId, columns, rows);
+      const current = useQueriesStore
+        .getState()
+        .tabs.find((item) => item.id === tabId);
+      if (
+        !current ||
+        !current.localSql.open ||
+        current.resultVersion !== version
+      ) {
+        dropLocalResultSnapshot(tabId);
+        return false;
+      }
+      useQueriesStore.getState().completeLocalSnapshot(tabId, version);
+      return true;
+    } catch (error) {
+      const current = useQueriesStore
+        .getState()
+        .tabs.find((item) => item.id === tabId);
+      if (
+        current &&
+        current.localSql.open &&
+        current.resultVersion === version
+      ) {
+        useQueriesStore
+          .getState()
+          .failLocalSnapshot(tabId, version, normalizeAppError(error));
+      }
+      return false;
+    } finally {
+      localSnapshotPromises.delete(tabId);
+    }
+  })();
+  localSnapshotPromises.set(tabId, promise);
+  return promise;
+}
+
+/** Runs the Local SQL bar query against the tab's in-memory snapshot. */
+export async function runLocalSqlQuery(tabId: string): Promise<void> {
+  const initial = useQueriesStore.getState();
+  const tab = initial.tabs.find((item) => item.id === tabId);
+  if (!tab || !tab.localSql.open || tab.localSql.running) return;
+  const sql = tab.localSql.sql.trim();
+  if (!sql) {
+    initial.failLocalQuery(
+      tabId,
+      createAppError("invalidRequest", "SQL must contain a statement."),
+    );
+    return;
+  }
+  const ready = await ensureLocalSnapshot(tabId);
+  if (!ready) return;
+  const current = useQueriesStore
+    .getState()
+    .tabs.find((item) => item.id === tabId);
+  if (!current || !current.localSql.open || current.localSql.running) return;
+  const version = current.resultVersion;
+  useQueriesStore.getState().beginLocalQuery(tabId);
+  try {
+    const result = await resultSnapshotQuery(tabId, sql, null);
+    const latest = useQueriesStore
+      .getState()
+      .tabs.find((item) => item.id === tabId);
+    if (
+      !latest ||
+      !latest.localSql.open ||
+      latest.resultVersion !== version
+    ) {
+      return;
+    }
+    useQueriesStore.getState().completeLocalQuery(tabId, result);
+  } catch (error) {
+    const latest = useQueriesStore
+      .getState()
+      .tabs.find((item) => item.id === tabId);
+    if (
+      !latest ||
+      !latest.localSql.open ||
+      latest.resultVersion !== version
+    ) {
+      return;
+    }
+    useQueriesStore
+      .getState()
+      .failLocalQuery(tabId, normalizeAppError(error));
+  }
+}

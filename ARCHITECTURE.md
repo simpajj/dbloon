@@ -23,7 +23,7 @@ src-tauri/src/
 ├── lib.rs                       # Tauri builder, state management, command registration, menu/event wiring
 ├── menu.rs                      # Native macOS menu bar + menu-action event bridge
 ├── window_state.rs              # Window geometry/maximized persistence + monitor-bounds clamping
-├── state.rs                     # ConnectionManager: saved metadata JSON + live sessions + SSH tunnel registry + export/import orchestration + shutdown
+├── state.rs                     # ConnectionManager: saved metadata JSON + live sessions + SSH tunnel registry + bounded in-memory result snapshots + export/import orchestration + shutdown
 ├── history.rs                   # Local app-private query history SQLite store (history.db)
 ├── workspace.rs                 # Local workspace tabs + connection-independent workbooks SQLite store (workspace.db)
 ├── credentials.rs               # CredentialStore trait + macOS Keychain (keyring) store for DB passwords and `ssh:<id>` secrets
@@ -34,7 +34,7 @@ src-tauri/src/
 │   ├── connection.rs            # ConnectionConfig, DbDriver, SslMode, ConnectionInfo, ...
 │   ├── schema.rs                # SchemaNode, SchemaNodeKind, ColumnMeta, RelationInfo, ForeignKeyMeta
 │   ├── value.rs                 # CellValue and constructors / decimal & base64 helpers
-│   ├── query.rs                 # QueryRequest, QueryParam, QueryBatch, QueryEvent, QueryStats, limits
+│   ├── query.rs                 # QueryRequest, QueryParam, QueryBatch, QueryEvent, QueryStats, LocalQueryResult, limits
 │   ├── update.rs                # BatchUpdateRequest + RowUpdate/RowInsert/RowDelete + Result
 │   ├── history.rs               # QueryHistoryEntry, HistoryStatus
 │   ├── export.rs                # ExportFormat, QueryExportResult
@@ -49,6 +49,7 @@ src-tauri/src/
 │   ├── schema.rs                # schema_get_roots / children / columns / ddl / relation_info / foreign_keys
 │   ├── update.rs                # execute_batch_update
 │   ├── query.rs                 # query_execute / query_cancel
+│   ├── local_results.rs         # result_snapshot_create / result_snapshot_query / result_snapshot_drop
 │   ├── history.rs               # history_list / history_delete / history_clear
 │   ├── export.rs                # query_export
 │   ├── import.rs                # table_import / import_preview_file
@@ -121,6 +122,7 @@ src/
 │   ├── sessions.ts              # pg_list_sessions / pg_cancel_backend / pg_terminate_backend wrappers
 │   ├── schema.ts                # schema_* wrappers (including relation metadata)
 │   ├── query.ts                 # query_execute with Channel<QueryEvent> lifecycle, query_cancel
+│   ├── localResults.ts          # result_snapshot_create / result_snapshot_query / result_snapshot_drop wrappers
 │   ├── update.ts                # execute_batch_update wrapper
 │   ├── history.ts               # history_list / history_delete / history_clear
 │   ├── export.ts                # Native save dialog + query_export wrapper
@@ -134,7 +136,7 @@ src/
 │   ├── tableExports.ts          # Full-table export job/toast lifecycle
 │   ├── workbooks.ts             # Connection-independent workbooks + saved queries
 │   ├── readOnlyGuard.ts         # Pending read-only confirmation prompt state (Run Anyway / Cancel)
-│   └── queries.ts               # Query tabs (custom title, connection, database, workbook link), in-flight status, result state, staged edits/inserts/deletes, virtual columns, explain plans, parameter prompt/values, export state, opt-in profile bars, local filters
+│   └── queries.ts               # Query tabs (custom title, connection, database, workbook link), in-flight status, result state/version, Local SQL snapshot state, staged edits/inserts/deletes, virtual columns, explain plans, parameter prompt/values, export state, opt-in profile bars, local filters
 │
 ├── hooks/
 │   ├── useQueryExecution.ts     # Starts a query/explain, consumes events, invokes cancel
@@ -153,7 +155,7 @@ src/
 │   ├── sessions/                # SessionsModal live PostgreSQL session/lock viewer
 │   ├── editor/                  # SQL editor, selection/cursor statement extraction, Explain/Format triggers, parameter prompt modal, database switcher
 │   ├── workbooks/               # Workbooks sidebar panel + Save to Workbook modal
-│   ├── results/                 # Virtualized grid, quick-filter bar, column profile popover/bars, local filter chips, inline editor, commit modal, inspector, FK peek drawer, explain tree, export toolbar
+│   ├── results/                 # Virtualized grid, quick-filter bar, Local SQL bar, column profile popover/bars, local filter chips, inline editor, commit modal, inspector, FK peek drawer, explain tree, export toolbar
 │   └── common/                  # Buttons, dialogs, spinners, error banner, QuickSwitcher modal
 │
 ├── utils/
@@ -652,7 +654,16 @@ export type QueryEvent =
   | { type: "batch"; batch: QueryBatch }
   | { type: "finished"; queryId: QueryId; stats: QueryStats }
   | { type: "failed"; queryId: QueryId; error: AppError };
+
+export type LocalQueryResult = {
+  columns: ColumnMeta[];
+  rows: CellValue[][];
+  durationMs: number;
+  truncated: boolean;
+};
 ```
+
+`LocalQueryResult` is the return type of `result_snapshot_query` (Rust model in `models/query.rs`, generated binding in `src/bindings/LocalQueryResult.ts`). Its `rows` use the same lossless tagged `CellValue` transport as streamed query batches.
 
 Event contract:
 
@@ -1197,6 +1208,30 @@ pub async fn query_cancel(
     query_id: QueryId,
 ) -> Result<bool, AppError>;
 
+// Query-Your-Results (in-memory SQLite snapshots) -----------------------------
+
+#[tauri::command]
+pub async fn result_snapshot_create(
+    state: State<'_, Arc<ConnectionManager>>,
+    snapshot_id: String,
+    columns: Vec<ColumnMeta>,
+    rows: Vec<Vec<CellValue>>,
+) -> Result<(), AppError>;
+
+#[tauri::command]
+pub async fn result_snapshot_query(
+    state: State<'_, Arc<ConnectionManager>>,
+    snapshot_id: String,
+    sql: String,
+    row_cap: Option<u32>,
+) -> Result<LocalQueryResult, AppError>;
+
+#[tauri::command]
+pub fn result_snapshot_drop(
+    state: State<'_, Arc<ConnectionManager>>,
+    snapshot_id: String,
+) -> Result<(), AppError>;
+
 // Safe inline cell editing -----------------------------------------------------
 
 #[tauri::command]
@@ -1356,6 +1391,9 @@ pub fn workbook_reorder_queries(
 | `schema_get_foreign_keys` *(implemented)* | Returns column-to-column `ForeignKeyMeta` rows for `schema`/`table` (schema optional for PostgreSQL search-path visibility, ignored/`main` for SQLite). PostgreSQL joins `pg_constraint` (`contype = 'f'`) with `pg_attribute`/`pg_class`/`pg_namespace` using bound catalog parameters and pairs composite `conkey`/`confkey` arrays by ordinality. SQLite queries `PRAGMA foreign_key_list("quoted_table")` with safely doubled identifier quotes, expands composite FKs in `(id, seq)` order, and resolves omitted target columns from the parent primary key. Uses the same schema mutex/busy semantics as other schema commands. |
 | `query_execute` *(implemented)* | Targets `request.databaseName` if set (lazily opening/reusing that database session), otherwise the connection's configured database; validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), another user query is already in flight (`connectionBusy`; a query arriving behind a brief schema lookup waits up to 5s before `connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
 | `query_cancel` *(implemented)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
+| `result_snapshot_create` *(implemented)* | Creates or replaces an in-memory `rusqlite::Connection` (`Connection::open_in_memory()`) keyed by `snapshotId`, creates a `results` table with quoted column names, and inserts all supplied rows inside one transaction with a prepared insert statement. Column declarations follow lossless cell storage classes: `i64`/`bool` → `INTEGER` (i64 parsed as `i64`, never `f64`; bool 1/0), `f64` → `REAL`, `bytes` → `BLOB` (base64 decoded), `text`/`json` → `TEXT`; mixed storage classes use no-coercion BLOB affinity and all-NULL columns fall back to `ColumnMeta.typeName` hints. Rejects empty ids/columns, mismatched row widths, invalid i64/base64/non-finite values with `invalidRequest`. The backend keeps at most `MAX_LOCAL_RESULT_SNAPSHOTS` (16) connections and evicts the oldest on overflow. |
+| `result_snapshot_query` *(implemented)* | Executes one read-only SQL statement against snapshot `snapshotId` inside `spawn_blocking`, using the existing SQLite `ValueRef` → `CellValue` decoder (`decode_row`) and `DEFAULT_ROW_CAP` / `MAX_ROW_CAP` semantics (`rowCap: null` default, `0` rejected, larger values clamped). Rejects empty/comment-only, multi-statement, non-`SELECT`/`WITH`/`VALUES` (DML/DDL/ATTACH/PRAGMA) input with `invalidRequest` before preparation and additionally verifies `Statement::readonly()`; unknown/dropped snapshots return `invalidRequest` (`not found`). Returns `LocalQueryResult { columns, rows, durationMs, truncated }`; row-cap truncation stops after the effective cap and reports `truncated: true`. |
+| `result_snapshot_drop` *(implemented)* | Removes the snapshot entry and drops its in-memory SQLite connection immediately. Idempotent for unknown snapshot ids. Called by the frontend when a tab closes, a new remote query replaces its results (`beginQuery`), or the user closes/exits Local SQL mode; `ConnectionManager::shutdown` also clears all snapshots. |
 | `execute_batch_update` *(implemented)* | Validates `BatchUpdateRequest`, waits briefly (up to 5s) for an in-flight schema operation, then claims the session's single execution slot (busy with a query/update → `connectionBusy`), rejects read-only connections (`session.info.readOnly`, covering SQLite's driver flag and PostgreSQL's guardrail) with `invalidRequest` before any write, and executes the mixed `rows` (UPDATE), `inserts` (INSERT), and `deletes` (DELETE) in one transaction (`BEGIN`/`COMMIT` on PostgreSQL; `rusqlite::Transaction` on SQLite) with bound parameters only. INSERT omits DEFAULT columns (and emits `DEFAULT VALUES` when none are supplied); each `UPDATE` and `DELETE` must affect **exactly 1 row**, and each INSERT must affect 1 row. 0 or >1 rows, any SQL error, or a commit failure rolls the entire transaction back and returns `AppError` (`queryFailed`). Returns `BatchUpdateResult { rowsUpdated, rowsInserted, rowsDeleted }` (decimal strings). |
 | `table_import` *(implemented)* | Validates `ImportRequest` (non-empty ids/table/path, valid CSV delimiter, non-empty unique mapped target columns, JSON/JSONL `sourceName` keys) and existing source file, resolves/opens the target database session, rejects read-only connections (`invalidRequest`) before any write, then waits briefly (up to 5s) behind an in-flight schema operation and claims the session's single execution slot (`connectionBusy` on overlap) while registering `queryId` in `active_queries` so `query_cancel(queryId)` cancels it. Emits throttled `ImportProgress { queryId, rowsProcessed, elapsedMs }` (every ~500 rows or ~120 ms, plus a final update). PostgreSQL CSV with `mode = useCopy` and `onError = rollback` streams mapped rows into `COPY "schema"."table" ("col", ...) FROM STDIN WITH (FORMAT csv)` through `tokio-postgres`'s `copy_in` sink (64 KiB chunks, NULL as unquoted empty, every non-NULL quoted) inside `BEGIN`/`COMMIT`; JSON/JSONL, skip mode, and `mode = transactional` use batches of parameterized text-format `INSERT`s inside one transaction (per-row `SAVEPOINT` in skip mode). SQLite always uses one `BEGIN`/`COMMIT` transaction with one prepared parameterized `INSERT` (per-row `SAVEPOINT` in skip mode). Any error in rollback mode or cancellation rolls back the entire transaction and returns a structured `AppError` (row context preserved) or `ImportResult { canceled: true, rowsImported: 0 }`; skip mode commits successful rows and reports `rowsSkipped`. `usedCopy` reports whether server-side COPY performed the import. |
 | `import_preview_file` *(implemented)* | Streams at most `limit + 1` rows (default 20, max 100) from a CSV/JSON/JSONL file on a blocking worker without loading the whole file, returning detected column names/keys (generated `column_N` names for headerless CSV), sample values (`null` for NULL/missing, strings for values/nested JSON), and `truncated`. CSV parsing supports RFC 4180 quoting/escaped quotes/embedded commas and newlines with configurable single-character delimiter (and UTF-8 BOM stripping); JSON expects a top-level array of objects; JSONL expects one object per non-empty line. Malformed files return `queryFailed` with row/line context; unreadable paths return `storageFailed`. |
@@ -1364,7 +1402,7 @@ pub fn workbook_reorder_queries(
 | `history_clear` *(implemented)* | Deletes all history, or only rows for optional `connectionId`; returns the number of removed entries. |
 | `query_export` *(implemented)* | Validates non-empty `queryId`, SQL, and destination path; waits briefly (up to 5s) behind an in-flight schema operation, then claims the same per-session single execution slot and registers `queryId` in `active_queries` (duplicate/active/busy → `invalidRequest`/`connectionBusy`) so `query_cancel(queryId)` cancels it. Streams rows from the live driver directly to a sibling temporary file via a 64 KiB buffered writer, with no `DEFAULT_ROW_CAP`/`MAX_ROW_CAP` limit, then atomically renames to `destinationPath` on success. CSV/JSON/JSONL formatting preserves `CellValue` precision (see §6.9). Cancellation returns `QueryExportResult { canceled: true, bytesWritten: 0 }`; both cancellation and errors remove the temporary/partial file. SQL/prepare/stream errors return `AppError` (`queryFailed`); file I/O errors return `storageFailed`. |
 
-Tauri argument names on the JS side: `connectionId`, `databaseName`, `pid`, `nodeId`, `queryId`, `request`, `onEvent`, `onProgress`, `config`, `password`, `passwordOverride`, `sshSecret`, `sshSecretOverride`, `format`, `destinationPath`, `sourcePath`, `hasHeader`, `delimiter`, `search`, `limit`, `id`, `tabs`, `activeTabId`, `workbookId`, `queryId`, `queryIds`, `title`, `sql`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
+Tauri argument names on the JS side: `connectionId`, `databaseName`, `pid`, `nodeId`, `queryId`, `request`, `onEvent`, `onProgress`, `config`, `password`, `passwordOverride`, `sshSecret`, `sshSecretOverride`, `format`, `destinationPath`, `sourcePath`, `hasHeader`, `delimiter`, `search`, `limit`, `id`, `tabs`, `activeTabId`, `workbookId`, `queryId`, `queryIds`, `title`, `sql`, `snapshotId`, `columns`, `rows`, `rowCap`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
 
 EXPLAIN adds no backend commands: the frontend wraps the extracted statement in driver-specific EXPLAIN syntax and sends it through the existing `query_execute` / `query_cancel` pipeline.
 
@@ -1437,6 +1475,22 @@ export async function queryExecute(
 
 export const queryCancel = (queryId: QueryId) =>
   invoke<boolean>("query_cancel", { queryId });
+
+// Local result snapshot wrappers
+export const resultSnapshotCreate = (
+  snapshotId: string,
+  columns: ColumnMeta[],
+  rows: CellValue[][],
+) => invoke<void>("result_snapshot_create", { snapshotId, columns, rows });
+
+export const resultSnapshotQuery = (
+  snapshotId: string,
+  sql: string,
+  rowCap: number | null = null,
+) => invoke<LocalQueryResult>("result_snapshot_query", { snapshotId, sql, rowCap });
+
+export const resultSnapshotDrop = (snapshotId: string) =>
+  invoke<void>("result_snapshot_drop", { snapshotId });
 
 // Inline editing wrappers
 
@@ -1800,6 +1854,12 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 **Click-to-filter local chips (`stores/queries.ts`, `LocalFilterStrip.tsx`).** Clicking a popover value row/bar (including `NULL`) applies an instant local client-side filter over the loaded result rows (`QueryTab.localFilters`, one filter per column; clicking the active value again or `×` removes it). Active filters are ANDed and reduce the grid's visible row indices without any SQL rewrite or database round-trip; sort order, selection, edits, copy, and row numbers continue to use original row indices. A slim strip above the grid shows active filter chips (`column = value` / `column IS NULL`) with a one-click `×` per chip, a `Clear` action, and `filtered of total` row counts. Local filters are per-tab in-memory state and are cleared whenever a new query starts (`beginQuery`); the profile bar toggle remains per tab.
 
+### 6.25 Query-Your-Results (in-memory SQLite Local SQL)
+
+**Backend (`state.rs::LocalResultStore`, `commands/local_results.rs`).** `ConnectionManager.local_results` holds a bounded map of `snapshot_id` → `Arc<Mutex<rusqlite::Connection>>` where each connection is created with `Connection::open_in_memory()`. `result_snapshot_create` builds `CREATE TABLE "results"` with double-quoted column identifiers matching `ColumnMeta.name` (embedded quotes doubled), assigns lossless storage-class affinities based on the supplied `CellValue` variants (`i64`/`bool` → `INTEGER`, `f64` → `REAL`, `bytes` → `BLOB`, `text`/`json` → `TEXT`; mixed classes use no-coercion BLOB affinity and all-NULL columns infer from `typeName`), and inserts all rows in a single transaction through one prepared `INSERT INTO "results" VALUES (?1, ...)` statement. `i64` decimal strings are parsed with Rust `parse::<i64>()` (never through `f64`), bools bind as `1`/`0`, bytes decode from base64, JSON stays raw text, and `Null` binds SQL `NULL`. `result_snapshot_query` validates exactly one statement, allows only read-only leading keywords (`SELECT`/`WITH`/`VALUES`), rejects DML/DDL/ATTACH/PRAGMA and multi-statement input as `invalidRequest`, verifies `Statement::readonly()` inside `spawn_blocking`, and decodes rows through the existing `db/sqlite/value.rs::decode_row` using `DEFAULT_ROW_CAP`/`MAX_ROW_CAP` and the same row-cap truncation semantics. `result_snapshot_drop` removes the entry and frees the connection; `shutdown()` clears all snapshots, and insertion evicts the oldest snapshot when the 16-snapshot bound is exceeded.
+
+**Frontend (`stores/queries.ts`, `api/localResults.ts`, `components/results/LocalSqlBar.tsx`, `ResultsPane.tsx`, `ResultsGrid.tsx`).** The results toolbar adds a compact **Local SQL** toggle, enabled only when the tab has loaded rows (`columns.length > 0 && rowCount > 0`) and no remote query is running. Opening it is lazy: zero snapshot IPC occurs until the user clicks it. The store then calls `result_snapshot_create` once per `(tabId, resultVersion)` using the tab id as `snapshot_id` and the currently loaded remote columns/rows (`tab.batches`), deduplicating concurrent creates. A slim single-line SQL bar appears above the grid pre-filled with `SELECT * FROM results `; `⌘↵` (or **Run**) invokes `result_snapshot_query` with `rowCap: null` while the input is disabled only during a local run. When a result exists, the grid renders the local columns/rows (read-only, with local editing/export disabled), and the bar shows a subtle badge such as `Local · 42 rows · 1.2ms` (plus `truncated` when capped) with **Reset**, which clears the local result and restores the original remote rows/columns without re-querying. Closing the bar/toggle exits Local SQL mode and calls `result_snapshot_drop`; the store also drops snapshots and resets `localSql` state whenever `beginQuery` starts a fresh remote query (incrementing `resultVersion`) or `closeTab` closes the tab. Snapshot creation failures and query errors render inline in the bar; local query errors never replace the original remote result state.
+
 ## 7. Data-safety invariants to test
 
 - `CellValue` serialization tests: `INT8::MAX`/`MIN`, arbitrary-precision `NUMERIC`, SQLite `i64::MAX`/`MIN` must appear as JSON **strings** inside tagged cells, never JSON numbers.
@@ -1807,6 +1867,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 - TypeScript wrappers compile against the checked-in generated bindings; `utils/cell.ts` never calls `Number()` on `I64`, `rowsAffected`, or `Json` numeric fields.
 - Unrecognized PostgreSQL OID test: a query selecting an extension type (e.g. `citext`, `ltree`, or `vector` when installed) returns `CellValue::Text` rather than failing at `prepare`; supported types still use strict decoders.
 - SQLite single-statement test: `SELECT 1; SELECT 2` is rejected as `invalidRequest` even though `prepare` would accept the first statement; `SELECT 1; -- trailing comment` and a trailing semicolon are accepted.
+- Query-Your-Results snapshot tests (`state.rs`, queries store): `result_snapshot_create` preserves `i64::MAX`/`i64::MIN` as exact integers and round-trips `f64`/text/JSON/bytes/NULL storage classes; `GROUP BY` aggregation, CTEs, and window functions run against `results`; `NULL` filtering/counting works; `INSERT`/`UPDATE`/`DELETE`/`DROP`/`CREATE`/`ALTER`/`ATTACH`/`PRAGMA`, mutating CTEs, multi-statement input, and empty SQL are rejected as `invalidRequest` without damaging the snapshot; `result_snapshot_query` enforces row caps/truncation; `result_snapshot_drop` is idempotent and frees the snapshot, `shutdown` clears snapshots, the 16-snapshot cap evicts the oldest, and the frontend lazily creates one snapshot per `(tabId, resultVersion)` and drops it on exit/new query/tab close.
 - Frontend numeric test: sorting `I64` values uses `BigInt`, not string/`Number`, and values beyond `Number.MAX_SAFE_INTEGER` retain their order and exact display.
 - Cancellation tests: long `pg_sleep` query cancels via `CancelToken`; SQLite long recursive query cancels via `InterruptHandle`/progress handler; cancelled query yields `Finished { canceled: true }` and later queries on the same connection still work if the connection remained healthy.
 - Row-cap tests: result with exactly cap rows is not truncated; cap + 1 rows yields `truncated: true`, no extra row, and a clean connection for the next query; PostgreSQL mutating `RETURNING` statement aborted at cap does not leave partial changes.
@@ -1844,7 +1905,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 ## 9. Current implementation
 
-- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords and `ssh:<id>` secrets in the macOS Keychain via `keyring`, native `/usr/bin/ssh` tunnels for PostgreSQL connections, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, live PostgreSQL session/lock inspection with backend cancel/terminate, schema introspection, DDL reconstruction/viewing, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, CSV/JSON/JSONL table import with preview/mapping, transactional SQLite inserts, and PostgreSQL server-side `COPY ... FROM STDIN`, workspace tabs, and connection-independent workbooks.
-- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting and JSON/JSONB virtual columns (inspector tree promotion + dialect SQL path copy, lossless sorting/copying), opt-in lazy column profiling with on-demand stats popovers, inline visible-header distribution bars and local click-to-filter chips, connection management with environment badges, read-only guardrails, and collapsible SSH tunnel settings plus sidebar SSH badges, Keychain-backed credential prompts, lazy per-database schema browsing, live PostgreSQL sessions/lock viewer with auto-refresh and confirmation-guarded backend cancel/terminate, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, schema-tree **Import Data…** modal with file picking, case-insensitive auto-mapping, mapped preview, fast PostgreSQL COPY toggle, live progress/cancel, and table preview, a per-tab column quick-filter bar with cached-column suggestions, parameter prompt with per-tab last-used values, persistent tabs, workbooks, and a native macOS menu bar.
+- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords and `ssh:<id>` secrets in the macOS Keychain via `keyring`, native `/usr/bin/ssh` tunnels for PostgreSQL connections, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, live PostgreSQL session/lock inspection with backend cancel/terminate, schema introspection, DDL reconstruction/viewing, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, CSV/JSON/JSONL table import with preview/mapping, transactional SQLite inserts, and PostgreSQL server-side `COPY ... FROM STDIN`, workspace tabs, and connection-independent workbooks, plus bounded Query-Your-Results in-memory SQLite snapshots (`result_snapshot_create/query/drop`).
+- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting and JSON/JSONB virtual columns (inspector tree promotion + dialect SQL path copy, lossless sorting/copying), opt-in lazy column profiling with on-demand stats popovers, inline visible-header distribution bars and local click-to-filter chips, connection management with environment badges, read-only guardrails, and collapsible SSH tunnel settings plus sidebar SSH badges, Keychain-backed credential prompts, lazy per-database schema browsing, live PostgreSQL sessions/lock viewer with auto-refresh and confirmation-guarded backend cancel/terminate, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, schema-tree **Import Data…** modal with file picking, case-insensitive auto-mapping, mapped preview, fast PostgreSQL COPY toggle, live progress/cancel, and table preview, a per-tab column quick-filter bar with cached-column suggestions, a lazy Query-Your-Results Local SQL bar over loaded results with row/time badge, Reset, and automatic snapshot cleanup, parameter prompt with per-tab last-used values, persistent tabs, workbooks, and a native macOS menu bar.
 - **Desktop integration:** macOS menu actions and shortcuts, persisted window geometry, graceful shutdown that cancels active work, and `.app`/`.dmg` packaging documented in `PACKAGING.md`.
-- **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, parameter binding/rewriting, schema introspection, mixed atomic batch INSERT/UPDATE/DELETE writes and rollback, read-only rejection, history, export, table import (CSV quoted commas/newlines, skipped columns, JSON/JSONL, atomic type/constraint rollback, skip-mode savepoints, preview, cancellation, progress, connection busy/read-only), workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, JSON path parsing/extraction and virtual-column SQL path formatting, column profiling/local filtering (NULL %, BigInt ordering, top-5 frequencies, oversized/bytes guardrails, cache invalidation, local filters), SQL utilities, parameter detection/input conversion, editability, quick-filter SQL rewriting/validation, staged edits/inserts/deletes, mixed SQL diff previews, Copy-as SQL, SQL formatting (PostgreSQL/SQLite dialects, dollar-quoted bodies, placeholders, graceful fallback), EXPLAIN parsing, quick switcher, export flows, import mapping helpers, tabs, and workbooks.
+- **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, parameter binding/rewriting, schema introspection, mixed atomic batch INSERT/UPDATE/DELETE writes and rollback, read-only rejection, history, export, table import (CSV quoted commas/newlines, skipped columns, JSON/JSONL, atomic type/constraint rollback, skip-mode savepoints, preview, cancellation, progress, connection busy/read-only), workspace and workbook persistence, local result snapshot fidelity/aggregation/read-only validation/cleanup/caps, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, JSON path parsing/extraction and virtual-column SQL path formatting, column profiling/local filtering (NULL %, BigInt ordering, top-5 frequencies, oversized/bytes guardrails, cache invalidation, local filters), SQL utilities, parameter detection/input conversion, editability, quick-filter SQL rewriting/validation, staged edits/inserts/deletes, mixed SQL diff previews, Copy-as SQL, SQL formatting (PostgreSQL/SQLite dialects, dollar-quoted bodies, placeholders, graceful fallback), EXPLAIN parsing, quick switcher, export flows, import mapping helpers, Local SQL snapshot lifecycle/drop behavior, tabs, and workbooks.

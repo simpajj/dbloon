@@ -5,6 +5,7 @@ pub mod connection;
 pub mod export;
 pub mod history;
 pub mod import;
+pub mod local_results;
 pub mod query;
 pub mod schema;
 pub mod session;

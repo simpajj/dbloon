@@ -23,7 +23,7 @@ pub use import::{
     ColumnMapping, ImportErrorMode, ImportMode, ImportPreview, ImportProgress, ImportRequest,
     ImportResult,
 };
-pub use query::QueryParam;
+pub use query::{LocalQueryResult, QueryParam};
 pub use history::{HistoryStatus, QueryHistoryEntry};
 pub use schema::{
     ColumnMeta, ForeignKeyMeta, NodeId, RelationInfo, SchemaNode, SchemaNodeKind,

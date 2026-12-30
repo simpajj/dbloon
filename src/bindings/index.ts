@@ -24,6 +24,7 @@ export type { ImportProgress } from "./ImportProgress";
 export type { ImportRequest } from "./ImportRequest";
 export type { ImportResult } from "./ImportResult";
 export type { InsertValue } from "./InsertValue";
+export type { LocalQueryResult } from "./LocalQueryResult";
 export type { PgSessionInfo } from "./PgSessionInfo";
 export type { QueryBatch } from "./QueryBatch";
 export type { QueryExportResult } from "./QueryExportResult";

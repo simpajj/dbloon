@@ -64,6 +64,18 @@ impl QueryRequest {
     }
 }
 
+/// Result of a read-only SQL query executed against an in-memory result
+/// snapshot (`result_snapshot_query`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalQueryResult {
+    pub columns: Vec<ColumnMeta>,
+    pub rows: Vec<Vec<CellValue>>,
+    pub duration_ms: u64,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
