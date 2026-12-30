@@ -10,6 +10,9 @@
   </p>
 </div>
 
+> [!CAUTION]
+> **Read before using:** Almost all code and documentation in this repository were written by DeepSeek. I supervise it closely, read the diffs, review the design, and test attentively—but if you run this against anything important without testing it extensively on your own hardware and databases first, you are insane. If LLM-coded projects scare you, please move on.
+
 <!-- Optional: add a screenshot once you capture one -->
 <!-- <p align="center"><img src="assets/screenshot.png" alt="dbloon screenshot" width="880" /></p> -->
 
