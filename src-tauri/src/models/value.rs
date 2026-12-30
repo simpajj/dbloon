@@ -52,6 +52,7 @@ impl CellValue {
 #[cfg(test)]
 mod tests {
     use super::CellValue;
+    use proptest::prelude::*;
     use serde_json::{json, Value};
 
     #[test]
@@ -112,6 +113,76 @@ mod tests {
             let encoded = serde_json::to_string(&value).expect("serialize cell");
             let decoded: CellValue = serde_json::from_str(&encoded).expect("deserialize cell");
             assert_eq!(decoded, value);
+        }
+    }
+
+    fn i64_strategy() -> impl Strategy<Value = i64> {
+        prop_oneof![
+            Just(i64::MIN),
+            Just(i64::MAX),
+            Just(0),
+            Just(-1),
+            Just(1),
+            any::<i64>(),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn i64_cells_round_trip_as_json_strings(value in i64_strategy()) {
+            let expected = value.to_string();
+            let cell = CellValue::from_i64(value);
+            let encoded = serde_json::to_value(&cell).expect("serialize i64");
+            prop_assert_eq!(encoded.get("type").and_then(Value::as_str), Some("i64"));
+            prop_assert_eq!(
+                encoded.get("value").and_then(Value::as_str),
+                Some(expected.as_str())
+            );
+            prop_assert!(!encoded.get("value").is_some_and(Value::is_number));
+
+            let serialized = serde_json::to_string(&cell).expect("serialize i64 text");
+            let reparsed: Value = serde_json::from_str(&serialized).expect("parse i64 json");
+            prop_assert_eq!(
+                reparsed.get("value").and_then(Value::as_str),
+                Some(expected.as_str())
+            );
+            let decoded: CellValue =
+                serde_json::from_str(&serialized).expect("deserialize i64 cell");
+            prop_assert_eq!(decoded, cell);
+        }
+
+        #[test]
+        fn float_guard_never_puts_non_finite_in_f64_cells(bits in any::<u64>()) {
+            let value = f64::from_bits(bits);
+            let cell = CellValue::from_f64(value);
+            match &cell {
+                CellValue::F64(stored) => {
+                    prop_assert!(stored.is_finite());
+                    prop_assert_eq!(stored.to_bits(), value.to_bits());
+                }
+                CellValue::Text(text) => {
+                    prop_assert!(!value.is_finite());
+                    let expected = if value.is_nan() {
+                        "NaN"
+                    } else if value.is_sign_positive() {
+                        "Infinity"
+                    } else {
+                        "-Infinity"
+                    };
+                    prop_assert_eq!(text.as_str(), expected);
+                }
+                other => prop_assert!(false, "unexpected cell value: {other:?}"),
+            }
+
+            let encoded = serde_json::to_value(&cell).expect("serialize float cell");
+            if matches!(cell, CellValue::F64(_)) {
+                prop_assert!(
+                    encoded
+                        .get("value")
+                        .and_then(Value::as_f64)
+                        .is_some_and(f64::is_finite)
+                );
+            }
         }
     }
 }

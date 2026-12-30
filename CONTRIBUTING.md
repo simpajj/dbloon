@@ -36,6 +36,31 @@ npx vitest run
 npm run build
 ```
 
+## Property-based and fuzz testing
+
+Rust property tests use `proptest` and run automatically as part of
+`cargo test` (default: 256 cases per property). To run more cases locally:
+
+```bash
+cd src-tauri
+PROPTEST_CASES=2000 cargo test
+```
+
+Frontend property tests use `fast-check` and run automatically as part of
+`npx vitest run`.
+
+An optional `cargo-fuzz` harness lives in `src-tauri/fuzz/`. It is a standalone
+crate excluded from the normal stable-Rust checks above. To run the fuzz
+targets, install nightly Rust and `cargo-fuzz`:
+
+```bash
+rustup toolchain install nightly
+cargo install cargo-fuzz
+cd src-tauri
+cargo +nightly fuzz run fuzz_sql_splitter
+cargo +nightly fuzz run fuzz_pg_numeric
+```
+
 ## Generated bindings
 
 Rust is the source of truth for IPC types. The files in `src/bindings/` are

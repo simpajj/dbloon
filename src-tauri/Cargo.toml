@@ -36,4 +36,5 @@ keyring = { version = "3.6.3", features = ["apple-native"] }
 tauri-plugin-dialog = "2"
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3.20"

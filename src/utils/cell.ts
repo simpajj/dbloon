@@ -167,6 +167,7 @@ export function compareCells(a: CellValue, b: CellValue, direction: "asc" | "des
     return aNull ? 1 : -1;
   }
   const result = compareNonNull(a, b);
+  if (result === 0) return 0;
   return direction === "desc" ? -result : result;
 }
 

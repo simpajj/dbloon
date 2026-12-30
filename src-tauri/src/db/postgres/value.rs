@@ -560,6 +560,7 @@ fn civil_from_days(days_since_unix_epoch: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn numeric_bytes(weight: i16, sign: u16, dscale: i16, digits: &[u16]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -733,5 +734,75 @@ mod tests {
                 .expect("timestamptz"),
             CellValue::Text("2024-01-02 03:04:05+00".into())
         );
+    }
+
+    fn expected_numeric(digits: &[u16], weight: i16, negative: bool, dscale: i16) -> String {
+        let any_nonzero = digits.iter().any(|&digit| digit != 0);
+        let weight = i32::from(weight);
+        let ndigits = i32::try_from(digits.len()).expect("test digit count");
+        let min_exponent = if digits.is_empty() {
+            0
+        } else {
+            weight - (ndigits - 1)
+        };
+        let base_scale = u32::try_from((-4 * min_exponent).max(0)).expect("base scale");
+        let mut abs_scaled_common = 0u128;
+        for (index, &digit) in digits.iter().enumerate() {
+            let exponent = weight - i32::try_from(index).expect("digit index");
+            let power = u32::try_from(4 * exponent + i32::try_from(base_scale).expect("scale"))
+                .expect("non-negative power");
+            abs_scaled_common += u128::from(digit) * 10u128.pow(power);
+        }
+        let dscale_u = u32::try_from(dscale).expect("dscale");
+        let abs_scaled = if dscale_u >= base_scale {
+            abs_scaled_common * 10u128.pow(dscale_u - base_scale)
+        } else {
+            abs_scaled_common / 10u128.pow(base_scale - dscale_u)
+        };
+        let mut magnitude = abs_scaled.to_string();
+        if dscale > 0 {
+            let scale = usize::try_from(dscale).expect("dscale");
+            if magnitude.len() <= scale {
+                magnitude = format!("{}{}", "0".repeat(scale + 1 - magnitude.len()), magnitude);
+            }
+            let split = magnitude.len() - scale;
+            magnitude.insert(split, '.');
+        }
+        if negative && any_nonzero {
+            format!("-{magnitude}")
+        } else {
+            magnitude
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn numeric_decoder_never_panics_on_arbitrary_bytes(
+            raw in prop::collection::vec(any::<u8>(), 0..96)
+        ) {
+            let _ = decode_numeric_binary(&raw);
+        }
+
+        #[test]
+        fn numeric_decoder_formats_generated_payloads_exactly(
+            digits in prop::collection::vec(0u16..10_000, 0..=5),
+            weight in -1i16..=4,
+            negative in any::<bool>(),
+            dscale in 0i16..=10,
+        ) {
+            let sign = if negative { 0x4000 } else { 0x0000 };
+            let raw = numeric_bytes(weight, sign, dscale, &digits);
+            let decoded = decode_numeric_binary(&raw)
+                .map_err(|error| TestCaseError::fail(format!("valid numeric rejected: {error}")))?;
+            let expected = expected_numeric(&digits, weight, negative, dscale);
+            prop_assert_eq!(decoded.as_str(), expected.as_str());
+
+            let any_nonzero = digits.iter().any(|&digit| digit != 0);
+            prop_assert_eq!(decoded.starts_with('-'), negative && any_nonzero);
+            match decoded.split_once('.') {
+                Some((_, fraction)) => prop_assert_eq!(fraction.len(), usize::try_from(dscale).expect("dscale")),
+                None => prop_assert_eq!(dscale, 0),
+            }
+        }
     }
 }

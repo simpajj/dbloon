@@ -25,3 +25,9 @@ workspace.db
 *.key
 *.cer
 *.mobileprovision
+
+# cargo-fuzz build artifacts and generated corpus
+/src-tauri/fuzz/target
+/src-tauri/fuzz/corpus
+/src-tauri/fuzz/artifacts
+/src-tauri/fuzz/Cargo.lock

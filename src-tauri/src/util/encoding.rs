@@ -123,7 +123,8 @@ pub fn finite_f64(value: f64) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_decode, base64_encode};
+    use super::{base64_decode, base64_encode, finite_f64};
+    use proptest::prelude::*;
 
     #[test]
     fn base64_encoding_matches_rfc4648_vectors() {
@@ -154,5 +155,38 @@ mod tests {
         assert!(base64_decode("****").is_err());
         assert!(base64_decode("A===").is_err());
         assert!(base64_decode("Zm=8").is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn base64_round_trips_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+            let encoded = base64_encode(&bytes);
+            prop_assert_eq!(encoded.len() % 4, 0);
+            prop_assert!(
+                encoded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            );
+            let decoded = base64_decode(&encoded)
+                .map_err(TestCaseError::fail)?;
+            prop_assert_eq!(decoded, bytes);
+        }
+
+        #[test]
+        fn base64_decode_never_panics_on_arbitrary_text(text in any::<String>()) {
+            let _ = base64_decode(&text);
+        }
+
+        #[test]
+        fn finite_f64_guard_filters_non_finite_bits(bits in any::<u64>()) {
+            let value = f64::from_bits(bits);
+            match finite_f64(value) {
+                Some(finite) => {
+                    prop_assert!(value.is_finite());
+                    prop_assert_eq!(finite.to_bits(), value.to_bits());
+                }
+                None => prop_assert!(!value.is_finite()),
+            }
+        }
     }
 }

@@ -189,6 +189,11 @@ fn push_statement(spans: &mut Vec<StatementSpan>, sql: &str, start: usize, end: 
 
 fn dollar_tag_open_end(bytes: &[u8], start: usize) -> Option<usize> {
     let len = bytes.len();
+    // A dollar-quote tag must not be part of a preceding identifier (for
+    // example `foo$bar$` is an identifier, not a dollar-quoted string).
+    if start > 0 && is_identifier_continue(bytes[start - 1]) {
+        return None;
+    }
     let mut j = start + 1;
     if j >= len {
         return None;
@@ -210,9 +215,14 @@ fn dollar_tag_open_end(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
+fn is_identifier_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || !byte.is_ascii()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn splits_plain_statements_and_ignores_trailing_semicolons() {
@@ -263,5 +273,115 @@ mod tests {
             Some("SELECT")
         );
         assert_eq!(leading_keyword("-- only comment").as_deref(), None);
+    }
+
+    #[test]
+    fn dollar_tag_after_identifier_does_not_start_dollar_quote() {
+        let sql = "SELECT foo$bar$ FROM t; SELECT 2";
+        assert_eq!(
+            split_statements(sql),
+            vec!["SELECT foo$bar$ FROM t", "SELECT 2"]
+        );
+    }
+
+    fn token_sql_strategy() -> impl Strategy<Value = String> {
+        let tokens = vec![
+            "'", "\"", "--", "/*", "*/", "$$", "$tag$", "$fn_1$", "$1", ";", "\0", "SELECT", " ",
+            "\n", "\r", "é", "🚀", "((", "))",
+        ];
+        prop::collection::vec(
+            prop_oneof![
+                prop::sample::select(tokens).prop_map(str::to_owned),
+                any::<char>().prop_map(|ch| ch.to_string()),
+            ],
+            0..48,
+        )
+        .prop_map(|parts| parts.concat())
+    }
+
+    fn arbitrary_sql_string() -> impl Strategy<Value = String> {
+        prop_oneof![any::<String>(), token_sql_strategy()]
+    }
+
+    proptest! {
+        #[test]
+        fn split_statement_spans_are_valid_for_arbitrary_sql(sql in arbitrary_sql_string()) {
+            let spans = split_statement_spans(&sql);
+            let _ = leading_keyword(&sql);
+
+            for span in &spans {
+                prop_assert!(span.start < span.end);
+                prop_assert!(span.end <= sql.len());
+                prop_assert!(sql.is_char_boundary(span.start));
+                prop_assert!(sql.is_char_boundary(span.end));
+                prop_assert!(!span.sql.is_empty());
+                prop_assert_eq!(span.sql.as_str(), sql[span.start..span.end].trim());
+            }
+            for pair in spans.windows(2) {
+                prop_assert!(pair[0].end < pair[1].start);
+            }
+        }
+
+        #[test]
+        fn semicolons_inside_single_quoted_strings_do_not_split(content in any::<String>()) {
+            let escaped = format!("pre;{content};post").replace('\'', "''");
+            let first = format!("SELECT '{escaped}'");
+            let sql = format!("{first}; SELECT 2");
+            let spans = split_statement_spans(&sql);
+            prop_assert_eq!(spans.len(), 2);
+            prop_assert_eq!(spans[0].sql.as_str(), first.as_str());
+            prop_assert_eq!(spans[1].sql.as_str(), "SELECT 2");
+        }
+
+        #[test]
+        fn semicolons_inside_double_quoted_identifiers_do_not_split(content in any::<String>()) {
+            let escaped = format!("pre;{content};post").replace('"', "\"\"");
+            let first = format!("SELECT \"{escaped}\"");
+            let sql = format!("{first}; SELECT 2");
+            let spans = split_statement_spans(&sql);
+            prop_assert_eq!(spans.len(), 2);
+            prop_assert_eq!(spans[0].sql.as_str(), first.as_str());
+            prop_assert_eq!(spans[1].sql.as_str(), "SELECT 2");
+        }
+
+        #[test]
+        fn semicolons_inside_line_comments_do_not_split(content in any::<String>()) {
+            let clean = format!("pre;{content};post")
+                .replace('\n', " ")
+                .replace('\r', " ");
+            let first = format!("-- {clean}\nSELECT 1");
+            let sql = format!("{first}; SELECT 2");
+            let spans = split_statement_spans(&sql);
+            prop_assert_eq!(spans.len(), 2);
+            prop_assert_eq!(spans[0].sql.as_str(), first.as_str());
+            prop_assert_eq!(spans[1].sql.as_str(), "SELECT 2");
+        }
+
+        #[test]
+        fn semicolons_inside_block_comments_do_not_split(content in any::<String>()) {
+            let clean = format!("pre;{content};post")
+                .replace("/*", "/ *")
+                .replace("*/", "* /");
+            let first = format!("SELECT /* {clean} */ 1");
+            let sql = format!("{first}; SELECT 2");
+            let spans = split_statement_spans(&sql);
+            prop_assert_eq!(spans.len(), 2);
+            prop_assert_eq!(spans[0].sql.as_str(), first.as_str());
+            prop_assert_eq!(spans[1].sql.as_str(), "SELECT 2");
+        }
+
+        #[test]
+        fn semicolons_inside_dollar_quoted_bodies_do_not_split(
+            content in any::<String>(),
+            tag in prop::sample::select(vec!["$$", "$tag$", "$fn_1$"]),
+        ) {
+            let body = format!("pre;{content};post").replace(tag, "");
+            let first = format!("SELECT {tag}{body}{tag}");
+            let sql = format!("{first}; SELECT 2");
+            let spans = split_statement_spans(&sql);
+            prop_assert_eq!(spans.len(), 2);
+            prop_assert_eq!(spans[0].sql.as_str(), first.as_str());
+            prop_assert_eq!(spans[1].sql.as_str(), "SELECT 2");
+        }
     }
 }

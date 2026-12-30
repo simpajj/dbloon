@@ -1,0 +1,33 @@
+[package]
+name = "dbloon-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.dbloon]
+path = ".."
+
+# Standalone workspace so the fuzz crate never interferes with the main
+# package or normal stable-Rust `cargo test` / `cargo clippy` runs.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_sql_splitter"
+path = "fuzz_targets/fuzz_sql_splitter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pg_numeric"
+path = "fuzz_targets/fuzz_pg_numeric.rs"
+test = false
+doc = false
+bench = false
