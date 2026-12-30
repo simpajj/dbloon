@@ -8,6 +8,7 @@ pub mod export;
 pub mod history;
 pub mod query;
 pub mod schema;
+pub mod session;
 pub mod update;
 pub mod value;
 pub mod workspace;
@@ -22,6 +23,7 @@ pub use history::{HistoryStatus, QueryHistoryEntry};
 pub use schema::{
     ColumnMeta, ForeignKeyMeta, NodeId, RelationInfo, SchemaNode, SchemaNodeKind,
 };
+pub use session::PgSessionInfo;
 pub use update::{
     BatchUpdateRequest, BatchUpdateResult, InsertValue, RowDelete, RowInsert, RowUpdate,
     UpdateAssignment,

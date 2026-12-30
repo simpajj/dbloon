@@ -5,6 +5,7 @@ import { Icon } from "../common/Icons";
 import { Modal } from "../common/Modal";
 import { Spinner } from "../common/Spinner";
 import { SchemaTree } from "../schema/SchemaTree";
+import { SessionsModal } from "../sessions/SessionsModal";
 import { WorkbooksPanel } from "../workbooks/WorkbooksPanel";
 import { useDatabases } from "../../hooks/useDatabases";
 import { useQueryExecution } from "../../hooks/useQueryExecution";
@@ -53,6 +54,7 @@ export function Sidebar() {
   const selectDatabase = useSchemaTreeStore((state) => state.selectDatabase);
 
   const [sidebarView, setSidebarView] = useState<"schema" | "workbooks">("schema");
+  const [sessionsOpen, setSessionsOpen] = useState(false);
   const configuredDatabase = configuredDatabaseName(activeConfig);
   const selectedDatabase =
     activeConfig?.driver === "postgres"
@@ -86,6 +88,12 @@ export function Sidebar() {
     setTestResult(null);
     setTestError(null);
   }, [activeId]);
+
+  useEffect(() => {
+    if (!connected || activeConfig?.driver !== "postgres") {
+      setSessionsOpen(false);
+    }
+  }, [connected, activeConfig?.driver]);
 
   useEffect(() => {
     if (!connectionMenuOpen) return;
@@ -384,15 +392,28 @@ export function Sidebar() {
         </div>
 
         {connected ? (
-          <button
-            type="button"
-            className="btn w-full"
-            onClick={() => void handleDisconnect()}
-            disabled={disconnecting}
-          >
-            {disconnecting ? <Spinner /> : <Icon name="unplug" />}
-            Disconnect
-          </button>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              className="btn min-w-0 flex-1"
+              onClick={() => void handleDisconnect()}
+              disabled={disconnecting}
+            >
+              {disconnecting ? <Spinner /> : <Icon name="unplug" />}
+              Disconnect
+            </button>
+            {activeConfig?.driver === "postgres" ? (
+              <button
+                type="button"
+                className="btn min-w-0 flex-1"
+                title="Inspect live PostgreSQL sessions and locks"
+                onClick={() => setSessionsOpen(true)}
+              >
+                <Icon name="activity" />
+                Sessions
+              </button>
+            ) : null}
+          </div>
         ) : (
           <button
             type="button"
@@ -529,6 +550,21 @@ export function Sidebar() {
           Create a connection to get started.
         </div>
       )}
+
+      {sessionsOpen &&
+      activeId &&
+      activeConfig &&
+      session &&
+      activeConfig.driver === "postgres" ? (
+        <SessionsModal
+          connectionId={activeId}
+          connectionName={activeConfig.name || "Untitled"}
+          databaseName={selectedDatabase ?? null}
+          environment={connectionEnvironment(activeConfig)}
+          readOnly={!!activeConfig.readOnly || !!session.readOnly}
+          onClose={() => setSessionsOpen(false)}
+        />
+      ) : null}
 
       {deleteTarget ? (
         <Modal

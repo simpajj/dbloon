@@ -19,14 +19,14 @@ use crate::db::postgres::connect::{open_postgres, probe_postgres};
 use crate::db::schema::{NodeKey, NodeRegistry};
 use crate::db::sqlite::connect::{open_sqlite, probe_sqlite};
 use crate::db::{ActiveConnection, DriverOutcome, PostgresSession, SqliteSession};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorCode};
 use crate::history::{HistoryStore, NewHistoryEntry, HISTORY_FILE_NAME};
 use crate::models::query::{QueryEvent, QueryId, QueryRequest, QueryStats};
 use crate::models::{
     BatchUpdateRequest, BatchUpdateResult, ColumnMeta, ConnectionConfig, ConnectionId,
     ConnectionInfo, ConnectionTestResult, DbDriver, ExportFormat, ForeignKeyMeta,
-    HistoryStatus, QueryExportResult, QueryHistoryEntry, RelationInfo, SchemaNode, Workbook,
-    WorkbookQuery, WorkspaceTab,
+    HistoryStatus, PgSessionInfo, QueryExportResult, QueryHistoryEntry, RelationInfo, SchemaNode,
+    Workbook, WorkbookQuery, WorkspaceTab,
 };
 use crate::workspace::{WorkspaceStore, WORKSPACE_FILE_NAME};
 
@@ -232,6 +232,9 @@ pub struct ConnectionManager {
     workspace: WorkspaceStore,
     metadata: Mutex<BTreeMap<ConnectionId, ConnectionConfig>>,
     active: Mutex<HashMap<SessionKey, Arc<ActiveSession>>>,
+    /// Dedicated PostgreSQL connections used for live session inspection and
+    /// backend control so they keep working while the user's session is busy.
+    monitors: Mutex<HashMap<SessionKey, Arc<ActiveSession>>>,
     connecting: Mutex<HashSet<SessionKey>>,
     active_queries: Arc<Mutex<HashMap<QueryId, ActiveQuery>>>,
 }
@@ -252,6 +255,7 @@ impl ConnectionManager {
             workspace,
             metadata: Mutex::new(metadata),
             active: Mutex::new(HashMap::new()),
+            monitors: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
             active_queries: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -423,20 +427,7 @@ impl ConnectionManager {
     /// active session for the connection. Idempotent for unknown IDs.
     pub fn delete_connection(&self, connection_id: &str) -> Result<(), AppError> {
         self.cancel_queries_for_connection(connection_id)?;
-        let sessions = {
-            let mut active = lock(&self.active, "active connections")?;
-            let keys: Vec<SessionKey> = active
-                .keys()
-                .filter(|key| key.connection_id == connection_id)
-                .cloned()
-                .collect();
-            keys.into_iter()
-                .filter_map(|key| active.remove(&key))
-                .collect::<Vec<_>>()
-        };
-        for session in sessions {
-            close_session(session);
-        }
+        self.close_connection_sessions(connection_id)?;
 
         let mut metadata = lock(&self.metadata, "connection metadata")?;
         if let Some(removed) = metadata.remove(connection_id) {
@@ -543,19 +534,40 @@ impl ConnectionManager {
     /// unknown/already-closed IDs.
     pub fn disconnect(&self, connection_id: &str) -> Result<(), AppError> {
         self.cancel_queries_for_connection(connection_id)?;
-        let sessions = {
+        self.close_connection_sessions(connection_id)
+    }
+
+    fn close_connection_sessions(&self, connection_id: &str) -> Result<(), AppError> {
+        let (sessions, monitors) = {
             let mut active = lock(&self.active, "active connections")?;
             let keys: Vec<SessionKey> = active
                 .keys()
                 .filter(|key| key.connection_id == connection_id)
                 .cloned()
                 .collect();
-            keys.into_iter()
+            let sessions = keys
+                .into_iter()
                 .filter_map(|key| active.remove(&key))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let monitors = {
+                let mut monitor_map = lock(&self.monitors, "monitor sessions")?;
+                let monitor_keys: Vec<SessionKey> = monitor_map
+                    .keys()
+                    .filter(|key| key.connection_id == connection_id)
+                    .cloned()
+                    .collect();
+                monitor_keys
+                    .into_iter()
+                    .filter_map(|key| monitor_map.remove(&key))
+                    .collect::<Vec<_>>()
+            };
+            (sessions, monitors)
         };
         for session in sessions {
             close_session(session);
+        }
+        for monitor in monitors {
+            close_session(monitor);
         }
         Ok(())
     }
@@ -581,6 +593,87 @@ impl ConnectionManager {
     pub fn is_query_active(&self, query_id: &str) -> Result<bool, AppError> {
         let registry = lock(&self.active_queries, "active queries")?;
         Ok(registry.contains_key(query_id))
+    }
+
+    /// Returns a dedicated PostgreSQL monitoring connection for the requested
+    /// connection/database. It is separate from the user's live session so
+    /// session inspection and cancellation still work while a long query is
+    /// running on that session.
+    async fn postgres_admin_session(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+    ) -> Result<Arc<ActiveSession>, AppError> {
+        let config = self.saved_config(connection_id)?;
+        if !matches!(config, ConnectionConfig::Postgres { .. }) {
+            return Err(postgres_session_admin_unsupported());
+        }
+        if !self.is_connected(connection_id)? {
+            return Err(AppError::connection_not_found(connection_id));
+        }
+        let key = SessionKey {
+            connection_id: connection_id.to_owned(),
+            database: resolve_session_database(&config, database_name)?,
+        };
+
+        let existing = {
+            let mut monitor_map = lock(&self.monitors, "monitor sessions")?;
+            match monitor_map.get(&key).cloned() {
+                Some(session)
+                    if session.healthy.load(Ordering::SeqCst)
+                        && match &session.connection {
+                            ActiveConnection::Postgres(postgres) => {
+                                !postgres.client.is_closed()
+                            }
+                            ActiveConnection::Sqlite(_) => false,
+                        } =>
+                {
+                    Some(session)
+                }
+                Some(_) => {
+                    monitor_map.remove(&key);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(session) = existing {
+            return Ok(session);
+        }
+
+        let opened = self.open_session(&config, Some(key.database.as_str())).await?;
+        let session = Arc::new(opened);
+
+        let replaced = {
+            let active = lock(&self.active, "active connections")?;
+            if !active
+                .keys()
+                .any(|item| item.connection_id == connection_id)
+            {
+                drop(active);
+                drop(session);
+                return Err(AppError::connection_not_found(connection_id));
+            }
+            let mut monitor_map = lock(&self.monitors, "monitor sessions")?;
+            if let Some(existing) = monitor_map.get(&key).cloned() {
+                let usable = existing.healthy.load(Ordering::SeqCst)
+                    && match &existing.connection {
+                        ActiveConnection::Postgres(postgres) => !postgres.client.is_closed(),
+                        ActiveConnection::Sqlite(_) => false,
+                    };
+                if usable {
+                    drop(monitor_map);
+                    drop(active);
+                    close_session(session);
+                    return Ok(existing);
+                }
+            }
+            monitor_map.insert(key, Arc::clone(&session))
+        };
+        if let Some(old) = replaced {
+            close_session(old);
+        }
+        Ok(session)
     }
 
     fn saved_config(&self, connection_id: &str) -> Result<ConnectionConfig, AppError> {
@@ -719,6 +812,68 @@ impl ConnectionManager {
         drop(guard);
 
         Ok(session)
+    }
+
+    /// Lists live PostgreSQL sessions from `pg_stat_activity`, ordered with
+    /// blocked/active/longest-running sessions first. SQLite connections return
+    /// a clean `unsupported` error.
+    pub async fn pg_list_sessions(
+        &self,
+        connection_id: &str,
+        database_name: Option<&str>,
+    ) -> Result<Vec<PgSessionInfo>, AppError> {
+        let session = self
+            .postgres_admin_session(connection_id, database_name)
+            .await?;
+        let _guard = acquire_schema_op(&session).await?;
+        match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::session::list_sessions(&postgres.client).await
+            }
+            ActiveConnection::Sqlite(_) => Err(postgres_session_admin_unsupported()),
+        }
+    }
+
+    /// Requests cancellation of another backend via `pg_cancel_backend(pid)`.
+    pub async fn pg_cancel_backend(
+        &self,
+        connection_id: &str,
+        pid: i32,
+    ) -> Result<bool, AppError> {
+        if pid <= 0 {
+            return Err(AppError::invalid_request(
+                "Backend PID must be a positive integer.",
+            ));
+        }
+        let session = self.postgres_admin_session(connection_id, None).await?;
+        let _guard = acquire_schema_op(&session).await?;
+        match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::session::cancel_backend(&postgres.client, pid).await
+            }
+            ActiveConnection::Sqlite(_) => Err(postgres_session_admin_unsupported()),
+        }
+    }
+
+    /// Terminates another backend via `pg_terminate_backend(pid)`.
+    pub async fn pg_terminate_backend(
+        &self,
+        connection_id: &str,
+        pid: i32,
+    ) -> Result<bool, AppError> {
+        if pid <= 0 {
+            return Err(AppError::invalid_request(
+                "Backend PID must be a positive integer.",
+            ));
+        }
+        let session = self.postgres_admin_session(connection_id, None).await?;
+        let _guard = acquire_schema_op(&session).await?;
+        match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::session::terminate_backend(&postgres.client, pid).await
+            }
+            ActiveConnection::Sqlite(_) => Err(postgres_session_admin_unsupported()),
+        }
     }
 
     /// Lists selectable databases for a connection. PostgreSQL queries
@@ -1437,14 +1592,20 @@ impl ConnectionManager {
             query.request_cancel_sync();
         }
 
-        let sessions: Vec<Arc<ActiveSession>> = {
+        let (sessions, monitors): (Vec<Arc<ActiveSession>>, Vec<Arc<ActiveSession>>) = {
             let mut active = self
                 .active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            active.drain().map(|(_, session)| session).collect()
+            let sessions = active.drain().map(|(_, session)| session).collect();
+            let mut monitor_map = self
+                .monitors
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let monitors = monitor_map.drain().map(|(_, session)| session).collect();
+            (sessions, monitors)
         };
-        for session in sessions {
+        for session in sessions.into_iter().chain(monitors) {
             session.healthy.store(false, Ordering::SeqCst);
             close_session(session);
         }
@@ -1623,6 +1784,13 @@ impl ConnectionManager {
             }
         }
     }
+}
+
+fn postgres_session_admin_unsupported() -> AppError {
+    AppError::new(
+        ErrorCode::Unsupported,
+        "Live session inspection and backend control are only available for PostgreSQL connections.",
+    )
 }
 
 fn close_session(session: Arc<ActiveSession>) {
@@ -1905,6 +2073,37 @@ mod tests {
             );
         }
         manager.disconnect(&id).expect("disconnect read-only");
+    }
+
+    #[tokio::test]
+    async fn postgres_session_admin_commands_reject_sqlite_connections() {
+        let (_temp, manager, connection_id) = sqlite_query_manager().await;
+        let list_error = manager
+            .pg_list_sessions(&connection_id, None)
+            .await
+            .expect_err("pg_list_sessions must reject SQLite connections");
+        assert_eq!(list_error.code, ErrorCode::Unsupported);
+        assert!(list_error.message.contains("PostgreSQL"));
+
+        let cancel_error = manager
+            .pg_cancel_backend(&connection_id, 4242)
+            .await
+            .expect_err("pg_cancel_backend must reject SQLite connections");
+        assert_eq!(cancel_error.code, ErrorCode::Unsupported);
+        assert!(cancel_error.message.contains("PostgreSQL"));
+
+        let terminate_error = manager
+            .pg_terminate_backend(&connection_id, 4242)
+            .await
+            .expect_err("pg_terminate_backend must reject SQLite connections");
+        assert_eq!(terminate_error.code, ErrorCode::Unsupported);
+        assert!(terminate_error.message.contains("PostgreSQL"));
+
+        let unknown_error = manager
+            .pg_list_sessions("missing-connection", None)
+            .await
+            .expect_err("unknown connection must fail cleanly");
+        assert_eq!(unknown_error.code, ErrorCode::ConnectionNotFound);
     }
 
     async fn sqlite_query_manager() -> (tempfile::TempDir, Arc<ConnectionManager>, String) {

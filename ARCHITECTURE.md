@@ -38,11 +38,13 @@ src-tauri/src/
 │   ├── update.rs                # BatchUpdateRequest + RowUpdate/RowInsert/RowDelete + Result
 │   ├── history.rs               # QueryHistoryEntry, HistoryStatus
 │   ├── export.rs                # ExportFormat, QueryExportResult
+│   ├── session.rs               # PgSessionInfo (pg_stat_activity + blocking PIDs)
 │   └── workspace.rs             # WorkspaceTab, Workbook, WorkbookQuery
 │
 ├── commands/                    # Thin Tauri command adapters only (no driver logic)
 │   ├── mod.rs
 │   ├── connection.rs            # list/save/delete/test/connect/disconnect
+│   ├── session.rs               # pg_list_sessions / pg_cancel_backend / pg_terminate_backend
 │   ├── schema.rs                # schema_get_roots / children / columns / ddl / relation_info / foreign_keys
 │   ├── update.rs                # execute_batch_update
 │   ├── query.rs                 # query_execute / query_cancel
@@ -59,7 +61,7 @@ src-tauri/src/
 │   │   ├── mod.rs
 │   │   ├── connect.rs           # Config building, connect, connection future supervision
 │   │   ├── tls.rs               # PgTlsFactory: SslMode -> MakeTlsConnect (rustls / NoTls)
-│   │   ├── session.rs           # Per-connection actor, mailbox, serialized operations
+│   │   ├── session.rs           # pg_stat_activity inspection + pg_cancel/terminate backend
 │   │   ├── schema.rs            # pg_catalog introspection
 │   │   ├── query.rs             # prepare, stream, batching, row cap, cancel handling
 │   │   ├── catalog.rs           # pg_type metadata cache / type resolution
@@ -110,6 +112,7 @@ src/
 ├── api/                         # Typed wrappers around Tauri invoke + Channel
 │   ├── invoke.ts                # invoke<T>() helper; normalizes thrown values to AppError
 │   ├── connections.ts           # connection_* wrappers
+│   ├── sessions.ts              # pg_list_sessions / pg_cancel_backend / pg_terminate_backend wrappers
 │   ├── schema.ts                # schema_* wrappers (including relation metadata)
 │   ├── query.ts                 # query_execute with Channel<QueryEvent> lifecycle, query_cancel
 │   ├── update.ts                # execute_batch_update wrapper
@@ -140,6 +143,7 @@ src/
 │   ├── layout/                  # App shell, split panes, tabs
 │   ├── connections/             # Connection dialog/list (no password persistence)
 │   ├── schema/                  # Schema tree + sidebar database switcher, ExportTableModal, DdlViewerModal, TableExportToasts
+│   ├── sessions/                # SessionsModal live PostgreSQL session/lock viewer
 │   ├── editor/                  # SQL editor, selection/cursor statement extraction, Explain/Format triggers, parameter prompt modal, database switcher
 │   ├── workbooks/               # Workbooks sidebar panel + Save to Workbook modal
 │   ├── results/                 # Virtualized grid, quick-filter bar, inline editor, commit modal, inspector, FK peek drawer, explain tree, export toolbar
@@ -158,6 +162,7 @@ src/
 │   ├── explain.ts               # EXPLAIN SQL wrappers + PostgreSQL/SQLite plan parsers
 │   ├── exportTable.ts           # Quoted export SELECT builder/validation + filename helper
 │   ├── environment.ts           # Environment labels, derived colors, alert badges
+│   ├── sessions.ts              # Session filtering/sorting, state tones, duration formatting
 │   ├── readOnlyGuard.ts         # Read-only connection classification + statement confirmation rule
 │   ├── quickFilter.ts           # Single-table SELECT WHERE inject/replace/clear helper + table metadata builder
 │   └── quickSwitcher.ts         # Loaded relation flattening, token matching, SQL snippets
@@ -902,6 +907,47 @@ IPC models (`models/workspace.rs`, ts-rs exported): `WorkspaceTab { id, title, c
 - **Per-tab database switcher.** Every query tab has a `database_name` (persisted in `workspace_tabs.database_name`). The editor toolbar renders a compact dropdown loaded from `list_databases(connection_id)` (`pg_catalog.pg_database WHERE datistemplate = false AND datallowconn = true ORDER BY datname` for PostgreSQL; `["main"]` for SQLite, shown as a disabled single option). `query_execute` (`QueryRequest.database_name`), `schema_*` (`database_name` argument), `execute_batch_update` (`BatchUpdateRequest.database_name`), and `query_export` (`database_name` argument) all target the tab database, defaulting to the connection's configured database when omitted.
 - **PostgreSQL `(connection_id, database)` sessions.** PostgreSQL binds a connection to one database at connect time, so the backend does **not** issue `USE <db>`; instead live sessions are stored in `HashMap<SessionKey { connection_id, database }, Arc<ActiveSession>>`. `connect(connection_id)` opens the configured default database; operating on another database lazily opens/reuses a separate session keyed by `(connection_id, database)` using the same saved config (database overridden) and macOS Keychain password. SQLite resolves every request to `(connection_id, "main")`. `disconnect(connection_id)` closes all sessions for that connection. Schema node registries and busy/schema-operation slots are per session, so queries/schema work on different databases of the same connection are isolated; cancellation handles remain registered per query and `cancel_queries_for_connection` cancels all in-flight work for a connection.
 
+### 4.9 PostgreSQL live sessions
+
+`models/session.rs` defines `PgSessionInfo` (ts-rs exported to `src/bindings/PgSessionInfo.ts`). All fields serialize in camelCase; optional fields serialize as explicit `null`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct PgSessionInfo {
+    pub pid: i32,
+    pub database_name: Option<String>,
+    pub username: Option<String>,
+    pub application_name: Option<String>,
+    pub client_addr: Option<String>,
+    pub state: Option<String>,
+    pub wait_event_type: Option<String>,
+    pub wait_event: Option<String>,
+    pub blocking_pids: Vec<i32>,
+    pub duration_ms: Option<String>, // elapsed query/transaction milliseconds
+    pub query: Option<String>,
+}
+```
+
+```ts
+export type PgSessionInfo = {
+  pid: number;
+  databaseName: string | null;
+  username: string | null;
+  applicationName: string | null;
+  clientAddr: string | null;
+  state: string | null;
+  waitEventType: string | null;
+  waitEvent: string | null;
+  blockingPids: Array<number>;
+  durationMs: string | null; // exact decimal milliseconds, never a JSON number
+  query: string | null;
+};
+```
+
+`blockingPids` comes from `pg_blocking_pids(pid)` when the server provides it, otherwise an empty array. `durationMs` is elapsed milliseconds since `COALESCE(query_start, xact_start, backend_start)` as a decimal string.
+
 ## 5. Tauri commands
 
 All commands are registered in `lib.rs` with `tauri::generate_handler![...]`; no SQL plugin is registered. Command arguments are camelCase on the JS side.
@@ -956,6 +1002,29 @@ pub async fn list_databases(
     state: State<'_, Arc<ConnectionManager>>,
     connection_id: ConnectionId,
 ) -> Result<Vec<String>, AppError>;
+
+// PostgreSQL live sessions / locks -------------------------------------------
+
+#[tauri::command]
+pub async fn pg_list_sessions(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: ConnectionId,
+    database_name: Option<String>,
+) -> Result<Vec<PgSessionInfo>, AppError>;
+
+#[tauri::command]
+pub async fn pg_cancel_backend(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: ConnectionId,
+    pid: i32,
+) -> Result<bool, AppError>;
+
+#[tauri::command]
+pub async fn pg_terminate_backend(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: ConnectionId,
+    pid: i32,
+) -> Result<bool, AppError>;
 
 // Schema introspection --------------------------------------------------------
 // All schema commands accept optional database_name (defaults to configured DB).
@@ -1156,6 +1225,9 @@ pub fn workbook_reorder_queries(
 | `connect` | Connects a saved connection by id using saved metadata and its Keychain password (if any), then registers the live session. Already connected → returns existing `ConnectionInfo`. Concurrent connect for the same id → `connectionBusy`. SQLite honors `readOnly` / `createIfMissing` (opening `SQLITE_OPEN_READ_ONLY` when read-only). PostgreSQL sessions opened from a `readOnly`-flagged config execute `SET default_transaction_read_only = on` and report `ConnectionInfo.readOnly = true`. |
 | `disconnect` | Idempotent: closes every live `(connection_id, database)` session for id; saved metadata and credentials remain. No-op for unknown IDs. |
 | `list_databases` | Lists selectable databases: PostgreSQL queries `pg_database` where `datistemplate = false AND datallowconn = true ORDER BY datname`; SQLite returns `["main"]`. Database switching uses a lazily opened/reused session keyed by `(connectionId, databaseName)`, never `USE <db>`. |
+| `pg_list_sessions` *(implemented)* | PostgreSQL only; SQLite (or unknown connections) returns a clean `unsupported` / `connectionNotFound` error. Uses a dedicated monitoring connection (keyed by `(connectionId, databaseName)`, lazily opened from saved config + Keychain and closed on disconnect/delete/shutdown) so inspection works while a user query is in flight. Queries `pg_stat_activity`, augments with `pg_blocking_pids(pid)` when available (empty array fallback), excludes only the monitoring backend itself (`a.pid <> pg_backend_pid()`), and orders blocked, active, idle-in-transaction, then longest-running sessions first. Idle sessions are included by default (the UI hides them optionally). `durationMs` is exact elapsed milliseconds as a string. |
+| `pg_cancel_backend` *(implemented)* | PostgreSQL only; SQLite → `unsupported`. Validates `pid > 0` (`invalidRequest`), then runs `SELECT pg_catalog.pg_cancel_backend($1)` on the monitoring connection and returns the boolean result. Permission/role failures surface as `queryFailed` with PostgreSQL SQLSTATE preserved (e.g. `42501`). |
+| `pg_terminate_backend` *(implemented)* | PostgreSQL only; SQLite → `unsupported`. Validates `pid > 0` (`invalidRequest`), then runs `SELECT pg_catalog.pg_terminate_backend($1)` on the monitoring connection and returns the boolean result. Permission/role failures surface as `queryFailed` with PostgreSQL SQLSTATE preserved. The UI requires explicit confirmation with production/read-only warnings before calling it. |
 | `workspace_load_tabs` / `workspace_save_tabs` | Loads workspace tabs ordered by `sortOrder`, or atomically replaces all persisted tabs + active tab in `<app-config-dir>/workspace.db`. No result rows are stored. |
 | `workbook_list` / `workbook_list_queries` / `workbook_create` / `workbook_rename` / `workbook_delete` / `workbook_save_query` / `workbook_update_query` / `workbook_delete_query` / `workbook_reorder_queries` | Connection-independent workbook CRUD and saved-query ordering in `workspace.db`. Deleting a workbook cascades to its saved queries. |
 | `schema_get_roots` *(implemented)* | Returns root `SchemaNode`s with `parentId: null`. Schema operations serialize via a per-session `tokio::sync::Mutex` and return `connectionBusy` only when a user query is in flight. |
@@ -1172,7 +1244,7 @@ pub fn workbook_reorder_queries(
 | `history_clear` *(implemented)* | Deletes all history, or only rows for optional `connectionId`; returns the number of removed entries. |
 | `query_export` *(implemented)* | Validates non-empty `queryId`, SQL, and destination path; waits briefly (up to 5s) behind an in-flight schema operation, then claims the same per-session single execution slot and registers `queryId` in `active_queries` (duplicate/active/busy → `invalidRequest`/`connectionBusy`) so `query_cancel(queryId)` cancels it. Streams rows from the live driver directly to a sibling temporary file via a 64 KiB buffered writer, with no `DEFAULT_ROW_CAP`/`MAX_ROW_CAP` limit, then atomically renames to `destinationPath` on success. CSV/JSON/JSONL formatting preserves `CellValue` precision (see §6.9). Cancellation returns `QueryExportResult { canceled: true, bytesWritten: 0 }`; both cancellation and errors remove the temporary/partial file. SQL/prepare/stream errors return `AppError` (`queryFailed`); file I/O errors return `storageFailed`. |
 
-Tauri argument names on the JS side: `connectionId`, `databaseName`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`, `format`, `destinationPath`, `search`, `limit`, `id`, `tabs`, `activeTabId`, `workbookId`, `queryId`, `queryIds`, `title`, `sql`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
+Tauri argument names on the JS side: `connectionId`, `databaseName`, `pid`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`, `format`, `destinationPath`, `search`, `limit`, `id`, `tabs`, `activeTabId`, `workbookId`, `queryId`, `queryIds`, `title`, `sql`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
 
 EXPLAIN adds no backend commands: the frontend wraps the extracted statement in driver-specific EXPLAIN syntax and sends it through the existing `query_execute` / `query_cancel` pipeline.
 
@@ -1199,6 +1271,19 @@ export const connect = (connectionId: ConnectionId) =>
 
 export const disconnect = (connectionId: ConnectionId) =>
   invoke<void>("disconnect", { connectionId });
+
+// PostgreSQL live session wrappers
+
+export const listPgSessions = (
+  connectionId: ConnectionId,
+  databaseName: string | null,
+) => invoke<PgSessionInfo[]>("pg_list_sessions", { connectionId, databaseName });
+
+export const cancelPgBackend = (connectionId: ConnectionId, pid: number) =>
+  invoke<boolean>("pg_cancel_backend", { connectionId, pid });
+
+export const terminatePgBackend = (connectionId: ConnectionId, pid: number) =>
+  invoke<boolean>("pg_terminate_backend", { connectionId, pid });
 
 // Schema and query wrappers
 
@@ -1503,6 +1588,12 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 **DDL modal (`components/schema/DdlViewerModal.tsx`, `stores/schemaTree.ts::getDdl`).** The modal requests `schema_get_ddl(connectionId, databaseName, nodeId)` through the per-`(connectionId, databaseName)` schema operation queue so the DDL lookup serializes with other schema RPCs and participates in the `waitForSchemaOperations` query barrier. Loading shows a spinner; failures (catalog lookup or `connectionBusy`) render the structured `ErrorBanner` with Retry. The loaded DDL is displayed in a syntax-highlighted, read-only CodeMirror 6 SQL editor using the same theme/highlighting as the query editor (PostgreSQL vs SQLite dialect chosen from the connection driver). Footer actions are **Copy SQL** (clipboard with inline Copied/failure feedback) and **Open in New Tab**, which creates a new query tab bound to the same `(connectionId, databaseName)` containing the DDL text (titled `<object> DDL`) for editing into a migration script, then closes the modal.
 
+### 6.20 Live Session / Lock Viewer (`pg_stat_activity`)
+
+**Backend (`db/postgres/session.rs`, `commands/session.rs`, `state.rs`).** `pg_list_sessions` runs against a dedicated PostgreSQL monitoring connection stored in `ConnectionManager.monitors` (keyed like live sessions by `(connection_id, database)`) so it keeps working even when the user's own session is busy with a long query; monitor connections are lazily opened using saved metadata + Keychain credentials and closed by `disconnect`, `delete_connection`, and `shutdown`. The list query reads `pg_catalog.pg_stat_activity` for all visible databases (optional `databaseName` selects the connection database used for inspection), casts `client_addr` to text, computes exact millisecond durations from `COALESCE(query_start, xact_start, backend_start)`, detects `pg_blocking_pids` support via `pg_proc` and falls back to `ARRAY[]::integer[]`, and excludes only the monitoring backend itself. Rows are ordered blocked first, then active, then `idle in transaction*`, then longest-running. SQLite connections return `unsupported`. `pg_cancel_backend` / `pg_terminate_backend` validate a positive PID and invoke the corresponding PostgreSQL functions via bound parameters on the monitor connection; PostgreSQL permission errors keep their SQLSTATE and surface as `queryFailed` (`42501` gets inline permission guidance in the UI).
+
+**Frontend (`components/sessions/SessionsModal.tsx`, `components/layout/Sidebar.tsx`, `utils/sessions.ts`, `api/sessions.ts`).** A **Sessions** button appears next to **Disconnect** in the sidebar only for connected PostgreSQL connections. It opens a wide modal with a compact sortable table (`PID`, color-coded `State` pill, `Duration`, `User`, `Database`, `App`, `Wait / Blocking PIDs`, truncated `Query`, per-row `Cancel`/`Terminate` actions). Clicking a row reveals the full SQL text and session metadata. Waiting/blocked sessions are red, `idle in transaction` is amber, active is green, and plain idle is muted. Controls: **Refresh**, auto-refresh (`Off` / `2s` / `5s`; timer is cleared on unmount so it pauses when the modal closes), **Hide idle** (on by default; only plain `idle` rows are hidden, `idle in transaction` is retained), and a case-insensitive filter over user, database, app, and query text. `utils/sessions.ts` holds the pure filtering/sorting/formatting/tone helpers. **Cancel** calls `pg_cancel_backend`; **Terminate** first opens a dedicated confirmation modal (replacing the table view; `Esc` returns to the list) that shows the target PID/state/user/database/app/duration/query and prominently warns for `production` connections and read-only connections before calling `pg_terminate_backend`. Errors render inline through `ErrorBanner`; SQLSTATE `42501` adds a note that inspecting/cancelling other roles requires a superuser or `pg_signal_backend` membership.
+
 ## 7. Data-safety invariants to test
 
 - `CellValue` serialization tests: `INT8::MAX`/`MIN`, arbitrary-precision `NUMERIC`, SQLite `i64::MAX`/`MIN` must appear as JSON **strings** inside tagged cells, never JSON numbers.
@@ -1531,6 +1622,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 - Foreign-key tests: SQLite integration tests verify `PRAGMA foreign_key_list` target table/columns (composite pairs, implicit target PK, quoted identifiers, case-insensitive table lookup); frontend tests cover FK column lookup/mapping, per-scope cache isolation/invalidation, and literal-safe lookup SQL generation including `i64::MAX`, escaped strings/identifiers, dialect booleans, and `NULL`.
 - macOS polish tests: menu action id ↔ serialization round-trips, menu event payload parsing, keyboard-to-action mapping, per-action duplicate suppression, window geometry clamping/recentering for disconnected monitors and corrupt-state rejection, and `ConnectionManager::shutdown` cancelling an active query and closing all sessions idempotently.
 - Parameter binding tests: frontend `utils/params.ts` covers named `:param`, positional `$1`, deduplication/order, and ignoring `::cast`, `:=`, strings, comments, quoted identifiers, and dollar quotes; Rust unit tests cover placeholder scanning/rewriting and binding validation; SQLite integration tests execute parameterized queries with `i64::MAX`, `NULL`, and quote-containing text, verifying `:name` inside string literals/comments is ignored and missing bindings reject with `invalidRequest`.
+- Live session / lock viewer tests: Rust tests verify `pg_list_sessions` / `pg_cancel_backend` / `pg_terminate_backend` reject SQLite connections with a clean `unsupported` error and unknown connections with `connectionNotFound`, and verify `PgSessionInfo` serializes camelCase fields with explicit nulls, `blockingPids`, and string `durationMs`. Frontend tests cover hide-idle filtering (retaining `idle in transaction`), search across user/database/app/query, numeric duration sorting with nulls last, state-tone classification (blocked/waiting, active, idle in transaction, idle), and duration formatting.
 
 ## 8. Out of scope
 
@@ -1542,7 +1634,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 ## 9. Current implementation
 
-- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, schema introspection, DDL reconstruction/viewing, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
-- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting, connection management with environment badges and read-only guardrails, Keychain-backed credential prompts, lazy per-database schema browsing, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, a per-tab column quick-filter bar with cached-column suggestions, parameter prompt with per-tab last-used values, persistent tabs, workbooks, and a native macOS menu bar.
+- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, live PostgreSQL session/lock inspection with backend cancel/terminate, schema introspection, DDL reconstruction/viewing, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
+- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting, connection management with environment badges and read-only guardrails, Keychain-backed credential prompts, lazy per-database schema browsing, live PostgreSQL sessions/lock viewer with auto-refresh and confirmation-guarded backend cancel/terminate, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, a per-tab column quick-filter bar with cached-column suggestions, parameter prompt with per-tab last-used values, persistent tabs, workbooks, and a native macOS menu bar.
 - **Desktop integration:** macOS menu actions and shortcuts, persisted window geometry, graceful shutdown that cancels active work, and `.app`/`.dmg` packaging documented in `PACKAGING.md`.
 - **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, parameter binding/rewriting, schema introspection, mixed atomic batch INSERT/UPDATE/DELETE writes and rollback, read-only rejection, history, export, workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, parameter detection/input conversion, editability, quick-filter SQL rewriting/validation, staged edits/inserts/deletes, mixed SQL diff previews, Copy-as SQL, SQL formatting (PostgreSQL/SQLite dialects, dollar-quoted bodies, placeholders, graceful fallback), EXPLAIN parsing, quick switcher, export flows, tabs, and workbooks.

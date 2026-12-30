@@ -17,6 +17,7 @@ export type { ExportFormat } from "./ExportFormat";
 export type { ForeignKeyMeta } from "./ForeignKeyMeta";
 export type { HistoryStatus } from "./HistoryStatus";
 export type { InsertValue } from "./InsertValue";
+export type { PgSessionInfo } from "./PgSessionInfo";
 export type { QueryBatch } from "./QueryBatch";
 export type { QueryExportResult } from "./QueryExportResult";
 export type { QueryHistoryEntry } from "./QueryHistoryEntry";
