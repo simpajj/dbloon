@@ -31,6 +31,7 @@ export type IconName =
   | "format"
   | "code"
   | "download"
+  | "upload"
   | "history"
   | "arrowUpRight"
   | "filter"
@@ -251,6 +252,12 @@ export function Icon({ name, size = 12, ...props }: IconProps) {
       return (
         <svg {...common}>
           <path d="M6 1.5v6M3.6 5.2L6 7.6l2.4-2.4M2 9.5h8" />
+        </svg>
+      );
+    case "upload":
+      return (
+        <svg {...common}>
+          <path d="M6 8.5v-6M3.6 4.8L6 2.4l2.4 2.4M2 10.5h8" />
         </svg>
       );
     case "history":

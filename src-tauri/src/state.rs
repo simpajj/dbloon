@@ -26,8 +26,9 @@ use crate::models::query::{QueryEvent, QueryId, QueryRequest, QueryStats};
 use crate::models::{
     BatchUpdateRequest, BatchUpdateResult, ColumnMeta, ConnectionConfig, ConnectionId,
     ConnectionInfo, ConnectionTestResult, DbDriver, ExportFormat, ForeignKeyMeta,
-    HistoryStatus, PgSessionInfo, QueryExportResult, QueryHistoryEntry, RelationInfo, SchemaNode,
-    SshAuthMethod, Workbook, WorkbookQuery, WorkspaceTab,
+    HistoryStatus, ImportRequest, ImportResult, PgSessionInfo, QueryExportResult,
+    QueryHistoryEntry, RelationInfo, SchemaNode, SshAuthMethod, Workbook, WorkbookQuery,
+    WorkspaceTab,
 };
 use crate::workspace::{WorkspaceStore, WORKSPACE_FILE_NAME};
 
@@ -1235,6 +1236,85 @@ impl ConnectionManager {
                     request.clone(),
                 )
                 .await
+            }
+        }
+    }
+
+    /// Imports a CSV/JSON/JSONL file into a table using the session's single
+    /// execution slot. Cancellable via `query_cancel(query_id)`; the import is
+    /// transactional and rolls back on error or cancellation.
+    pub async fn import_table(
+        &self,
+        request: ImportRequest,
+        on_progress: Option<crate::db::import::ImportProgressCallback>,
+    ) -> Result<ImportResult, AppError> {
+        let plan = crate::db::import::validate_request(&request)?;
+        let session = self
+            .session_for(&request.connection_id, request.database_name.as_deref())
+            .await?;
+        if session.info.read_only {
+            return Err(AppError::invalid_request(
+                "Connection is read-only; imports are not allowed.",
+            ));
+        }
+
+        let started = Instant::now();
+        let (cancel_requested, guard) = self
+            .begin_query_slot_after_schema_wait(&session, &request.query_id)
+            .await?;
+        let mut progress = crate::db::import::ImportProgressEmitter::new(
+            request.query_id.clone(),
+            on_progress,
+        );
+
+        let result = match &session.connection {
+            ActiveConnection::Postgres(postgres) => {
+                crate::db::postgres::import::import_table(
+                    &postgres.client,
+                    &plan,
+                    Arc::clone(&cancel_requested),
+                    &mut progress,
+                )
+                .await
+            }
+            ActiveConnection::Sqlite(sqlite) => {
+                crate::db::sqlite::import::import_table(
+                    Arc::clone(&sqlite.connection),
+                    Arc::clone(&sqlite.interrupt_handle),
+                    plan.clone(),
+                    Arc::clone(&cancel_requested),
+                    progress,
+                )
+                .await
+            }
+        };
+        drop(guard);
+
+        match result {
+            Ok(outcome) => Ok(ImportResult {
+                query_id: request.query_id,
+                rows_imported: if outcome.canceled {
+                    0
+                } else {
+                    outcome.rows_imported
+                },
+                rows_skipped: if outcome.canceled {
+                    0
+                } else {
+                    outcome.rows_skipped
+                },
+                elapsed_ms: elapsed_ms(started),
+                canceled: outcome.canceled,
+                used_copy: outcome.used_copy,
+            }),
+            Err(error) => {
+                if let ActiveConnection::Postgres(postgres) = &session.connection {
+                    if postgres.client.is_closed() {
+                        session.healthy.store(false, Ordering::SeqCst);
+                        self.invalidate_session(&session);
+                    }
+                }
+                Err(error)
             }
         }
     }
@@ -4508,5 +4588,141 @@ mod tests {
         reloaded.delete_connection(&id).expect("delete");
         assert!(store.stored(&id).is_none());
         assert!(store.stored_ssh(&id).is_none());
+    }
+
+    #[tokio::test]
+    async fn sqlite_import_reports_progress_rejects_busy_and_read_only() {
+        use crate::models::{
+            ColumnMapping, ExportFormat, ImportErrorMode, ImportMode, ImportProgress,
+            ImportRequest,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config_path = ConnectionManager::config_path_in(temp.path());
+        let manager = Arc::new(
+            ConnectionManager::load(config_path, Arc::new(MemoryCredentialStore::default()))
+                .expect("load manager"),
+        );
+        let db_path = temp.path().join("import.sqlite");
+        {
+            let connection = rusqlite::Connection::open(&db_path).expect("open fixture");
+            connection
+                .execute_batch(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, skipped TEXT);",
+                )
+                .expect("create table");
+        }
+        let saved = manager
+            .save_connection(
+                sqlite_config("", &db_path.to_string_lossy(), false),
+                None,
+                None,
+            )
+            .expect("save connection");
+        let id = saved.id().to_owned();
+        manager.connect(&id).await.expect("connect");
+
+        let csv_path = temp.path().join("items.csv");
+        std::fs::write(&csv_path, "id,name,ignored\n1,Ada,x\n2,Grace,y\n").expect("write csv");
+        let make_request = |query_id: String| ImportRequest {
+            query_id,
+            connection_id: id.clone(),
+            database_name: None,
+            schema: None,
+            table: "items".to_owned(),
+            source_path: csv_path.to_string_lossy().into_owned(),
+            format: ExportFormat::Csv,
+            has_header: true,
+            delimiter: None,
+            column_mapping: vec![
+                ColumnMapping {
+                    source_index: 0,
+                    source_name: "id".to_owned(),
+                    target_column: Some("id".to_owned()),
+                },
+                ColumnMapping {
+                    source_index: 1,
+                    source_name: "name".to_owned(),
+                    target_column: Some("name".to_owned()),
+                },
+                ColumnMapping {
+                    source_index: 2,
+                    source_name: "ignored".to_owned(),
+                    target_column: None,
+                },
+            ],
+            mode: ImportMode::Transactional,
+            on_error: ImportErrorMode::Rollback,
+        };
+
+        let progress = Arc::new(Mutex::new(Vec::<ImportProgress>::new()));
+        let captured = Arc::clone(&progress);
+        let callback: crate::db::import::ImportProgressCallback =
+            Arc::new(move |event| captured.lock().expect("progress").push(event));
+        let result = manager
+            .import_table(
+                make_request(Uuid::new_v4().to_string()),
+                Some(callback),
+            )
+            .await
+            .expect("import csv");
+        assert_eq!(result.rows_imported, 2);
+        assert_eq!(result.rows_skipped, 0);
+        assert!(!result.canceled);
+        assert!(!result.used_copy);
+        let final_rows = {
+            let events = progress.lock().expect("progress");
+            assert!(!events.is_empty());
+            events.last().expect("final progress").rows_processed
+        };
+        assert_eq!(final_rows, 2);
+
+        let events = manager
+            .execute_query_collect(request(&id, "SELECT COUNT(*) FROM items", None))
+            .await
+            .expect("count rows");
+        let count = events.iter().find_map(|event| match event {
+            QueryEvent::Batch { batch } => match batch.rows.first()?.first()? {
+                CellValue::I64(value) => Some(value.clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(count.as_deref(), Some("2"));
+
+        // A concurrent user query makes the import reject immediately.
+        let running = manager
+            .start_query_async(request(
+                &id,
+                "WITH RECURSIVE cnt(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT count(*) FROM cnt",
+                None,
+            ))
+            .await
+            .expect("start long query");
+        let busy = manager
+            .import_table(make_request(Uuid::new_v4().to_string()), None)
+            .await
+            .expect_err("busy import");
+        assert_eq!(busy.code, ErrorCode::ConnectionBusy);
+        let _ = manager.cancel_query(&running.query_id).await;
+        drop(running.receiver);
+        running.driver.await.expect("driver finishes");
+
+        // Read-only connections reject imports before any write.
+        manager.disconnect(&id).expect("disconnect");
+        manager
+            .save_connection(
+                sqlite_config(&id, &db_path.to_string_lossy(), true),
+                None,
+                None,
+            )
+            .expect("save read-only");
+        manager.connect(&id).await.expect("connect read-only");
+        let read_only = manager
+            .import_table(make_request(Uuid::new_v4().to_string()), None)
+            .await
+            .expect_err("read-only import");
+        assert_eq!(read_only.code, ErrorCode::InvalidRequest);
+        assert!(read_only.message.contains("read-only"));
     }
 }

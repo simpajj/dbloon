@@ -11,7 +11,7 @@ dbloon is a lightweight, macOS-only native SQL client for **PostgreSQL** and **S
 - **Streaming:** Result rows are delivered incrementally with `tauri::ipc::Channel<QueryEvent>` in bounded batches.
 - **Row limits:** Every query has an effective row cap. The backend applies a default and a hard maximum; the frontend cannot raise it above the hard maximum.
 - **Cancellation:** Every in-flight query can be cancelled explicitly — `CancelToken` for PostgreSQL, `InterruptHandle` (plus a progress handler guard) for SQLite.
-- **One in-flight query per connection.** This keeps cancellation unambiguous (`CancelToken` is per-connection) and avoids interleaved results/transactions on a single session.
+- **One in-flight query per connection.** This keeps cancellation unambiguous (`CancelToken` is per-connection) and avoids interleaved results/transactions on a single session. Exports, batch updates, and table imports claim the same per-session execution slot.
 
 ## 2. Directory layout
 
@@ -23,7 +23,7 @@ src-tauri/src/
 ├── lib.rs                       # Tauri builder, state management, command registration, menu/event wiring
 ├── menu.rs                      # Native macOS menu bar + menu-action event bridge
 ├── window_state.rs              # Window geometry/maximized persistence + monitor-bounds clamping
-├── state.rs                     # ConnectionManager: saved metadata JSON + live sessions + SSH tunnel registry + export orchestration + shutdown
+├── state.rs                     # ConnectionManager: saved metadata JSON + live sessions + SSH tunnel registry + export/import orchestration + shutdown
 ├── history.rs                   # Local app-private query history SQLite store (history.db)
 ├── workspace.rs                 # Local workspace tabs + connection-independent workbooks SQLite store (workspace.db)
 ├── credentials.rs               # CredentialStore trait + macOS Keychain (keyring) store for DB passwords and `ssh:<id>` secrets
@@ -38,6 +38,7 @@ src-tauri/src/
 │   ├── update.rs                # BatchUpdateRequest + RowUpdate/RowInsert/RowDelete + Result
 │   ├── history.rs               # QueryHistoryEntry, HistoryStatus
 │   ├── export.rs                # ExportFormat, QueryExportResult
+│   ├── import.rs                # ImportRequest, ColumnMapping, ImportProgress, ImportResult, ImportPreview
 │   ├── session.rs               # PgSessionInfo (pg_stat_activity + blocking PIDs)
 │   └── workspace.rs             # WorkspaceTab, Workbook, WorkbookQuery
 │
@@ -50,6 +51,7 @@ src-tauri/src/
 │   ├── query.rs                 # query_execute / query_cancel
 │   ├── history.rs               # history_list / history_delete / history_clear
 │   ├── export.rs                # query_export
+│   ├── import.rs                # table_import / import_preview_file
 │   └── workspace.rs             # workspace_* tab persistence + workbook_* CRUD commands
 │
 ├── db/
@@ -57,6 +59,7 @@ src-tauri/src/
 │   ├── cancel.rs                # CancelHandle, query registry entries, RAII cleanup guard
 │   ├── update.rs                # Request validation + parameterized INSERT/UPDATE/DELETE SQL builders
 │   ├── export.rs                # Streaming CSV/JSON/JSONL formatter + temp-file publish guard
+│   ├── import.rs                # CSV/JSON/JSONL streaming parser, preview, validation, progress, COPY CSV encoding
 │   ├── postgres/
 │   │   ├── mod.rs
 │   │   ├── connect.rs           # Config building, connect, connection future supervision
@@ -68,7 +71,8 @@ src-tauri/src/
 │   │   ├── catalog.rs           # pg_type metadata cache / type resolution
 │   │   ├── value.rs             # OID-driven binary/text -> CellValue decoders
 │   │   ├── update.rs            # BEGIN/UPDATE/COMMIT batch with text-format bind params
-│   │   └── export.rs            # Async streaming export via query_raw/simple_query_raw
+│   │   ├── export.rs            # Async streaming export via query_raw/simple_query_raw
+│   │   └── import.rs            # COPY ... FROM STDIN sink for CSV; transactional batched INSERTs
 │   └── sqlite/
 │       ├── mod.rs
 │       ├── connect.rs           # Open flags, busy timeout, spawn_blocking worker startup
@@ -77,7 +81,8 @@ src-tauri/src/
 │       ├── query.rs             # prepare, step loop, batching, row cap, interrupt handling
 │       ├── value.rs             # rusqlite ValueRef -> CellValue
 │       ├── update.rs            # rusqlite transaction batch with bound params
-│       └── export.rs            # Streaming step loop + buffered file writer
+│       ├── export.rs            # Streaming step loop + buffered file writer
+│       └── import.rs            # Transactional prepared INSERT import with savepoint skip mode
 │
 ├── ipc/
 │   ├── mod.rs
@@ -119,6 +124,7 @@ src/
 │   ├── update.ts                # execute_batch_update wrapper
 │   ├── history.ts               # history_list / history_delete / history_clear
 │   ├── export.ts                # Native save dialog + query_export wrapper
+│   ├── import.ts                # Native open dialog + import_preview_file / table_import wrappers
 │   ├── workspace.ts             # workspace_load_tabs / workspace_save_tabs
 │   └── workbooks.ts             # workbook_* CRUD + query wrappers
 │
@@ -143,7 +149,7 @@ src/
 ├── components/
 │   ├── layout/                  # App shell, split panes, tabs
 │   ├── connections/             # Connection dialog/list (no password persistence)
-│   ├── schema/                  # Schema tree + sidebar database switcher, ExportTableModal, DdlViewerModal, TableExportToasts
+│   ├── schema/                  # Schema tree + sidebar database switcher, ExportTableModal, ImportTableModal, DdlViewerModal, TableExportToasts
 │   ├── sessions/                # SessionsModal live PostgreSQL session/lock viewer
 │   ├── editor/                  # SQL editor, selection/cursor statement extraction, Explain/Format triggers, parameter prompt modal, database switcher
 │   ├── workbooks/               # Workbooks sidebar panel + Save to Workbook modal
@@ -162,6 +168,7 @@ src/
 │   ├── edits.ts                 # Staged edit helpers, cell validation, SQL diff preview
 │   ├── explain.ts               # EXPLAIN SQL wrappers + PostgreSQL/SQLite plan parsers
 │   ├── exportTable.ts           # Quoted export SELECT builder/validation + filename helper
+│   ├── importTable.ts           # Import format inference, auto-mapping, mapped preview, COPY eligibility
 │   ├── environment.ts           # Environment labels, derived colors, alert badges
 │   ├── sessions.ts              # Session filtering/sorting, state tones, duration formatting
 │   ├── readOnlyGuard.ts         # Read-only connection classification + statement confirmation rule
@@ -984,6 +991,59 @@ export type PgSessionInfo = {
 
 `blockingPids` comes from `pg_blocking_pids(pid)` when the server provides it, otherwise an empty array. `durationMs` is elapsed milliseconds since `COALESCE(query_start, xact_start, backend_start)` as a decimal string.
 
+### 4.10 Table import and preview
+
+`models/import.rs` defines the import IPC contract (ts-rs exported to `src/bindings/`):
+
+```rust
+pub enum ImportMode { Transactional, UseCopy } // camelCase: "transactional" | "useCopy"
+pub enum ImportErrorMode { Rollback, Skip }    // lowercase: "rollback" | "skip"
+
+pub struct ColumnMapping {
+    pub source_index: usize,              // CSV position (0-based)
+    pub source_name: String,              // CSV header / JSON key (UI + JSON/JSONL lookup)
+    pub target_column: Option<String>,    // null skips the source field
+}
+
+pub struct ImportRequest {
+    pub query_id: QueryId,
+    pub connection_id: ConnectionId,
+    pub database_name: Option<String>,
+    pub schema: Option<String>,
+    pub table: String,
+    pub source_path: String,
+    pub format: ExportFormat,             // "csv" | "json" | "jsonl"
+    pub has_header: bool,
+    pub delimiter: Option<String>,        // default ",", "\t" accepted for tab
+    pub column_mapping: Vec<ColumnMapping>,
+    pub mode: ImportMode,                 // default transactional
+    pub on_error: ImportErrorMode,        // default rollback
+}
+
+pub struct ImportProgress {
+    pub query_id: QueryId,
+    pub rows_processed: u64,
+    pub elapsed_ms: u64,
+}
+
+pub struct ImportResult {
+    pub query_id: QueryId,
+    pub rows_imported: u64,
+    pub rows_skipped: u64,
+    pub elapsed_ms: u64,
+    pub canceled: bool,                   // transaction rolled back
+    pub used_copy: bool,                  // PostgreSQL COPY FROM STDIN path used
+}
+
+pub struct ImportPreview {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,   // first ~20 sample rows; null = NULL/missing
+    pub truncated: bool,                  // source has more rows than the preview limit
+}
+```
+
+`table_import` accepts `request: ImportRequest` and `on_progress: Channel<ImportProgress>`; `import_preview_file` accepts `sourcePath`, `format`, `hasHeader`, `delimiter`, and optional `limit` (default 20, clamped to 100). All structs serialize camelCase; optional fields serialize as explicit `null`.
+
 ## 5. Tauri commands
 
 All commands are registered in `lib.rs` with `tauri::generate_handler![...]`; no SQL plugin is registered. Command arguments are camelCase on the JS side.
@@ -1178,6 +1238,24 @@ pub async fn query_export(
     query_id: QueryId,
 ) -> Result<QueryExportResult, AppError>;
 
+// Table import -----------------------------------------------------------------
+
+#[tauri::command]
+pub async fn table_import(
+    state: State<'_, Arc<ConnectionManager>>,
+    request: ImportRequest,
+    on_progress: Channel<ImportProgress>,
+) -> Result<ImportResult, AppError>;
+
+#[tauri::command]
+pub async fn import_preview_file(
+    source_path: String,
+    format: ExportFormat,
+    has_header: bool,
+    delimiter: Option<String>,
+    limit: Option<u32>,
+) -> Result<ImportPreview, AppError>;
+
 // Workspace tabs + connection-independent workbooks ----------------------------
 
 #[tauri::command]
@@ -1277,12 +1355,14 @@ pub fn workbook_reorder_queries(
 | `query_execute` *(implemented)* | Targets `request.databaseName` if set (lazily opening/reusing that database session), otherwise the connection's configured database; validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), another user query is already in flight (`connectionBusy`; a query arriving behind a brief schema lookup waits up to 5s before `connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
 | `query_cancel` *(implemented)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
 | `execute_batch_update` *(implemented)* | Validates `BatchUpdateRequest`, waits briefly (up to 5s) for an in-flight schema operation, then claims the session's single execution slot (busy with a query/update → `connectionBusy`), rejects read-only connections (`session.info.readOnly`, covering SQLite's driver flag and PostgreSQL's guardrail) with `invalidRequest` before any write, and executes the mixed `rows` (UPDATE), `inserts` (INSERT), and `deletes` (DELETE) in one transaction (`BEGIN`/`COMMIT` on PostgreSQL; `rusqlite::Transaction` on SQLite) with bound parameters only. INSERT omits DEFAULT columns (and emits `DEFAULT VALUES` when none are supplied); each `UPDATE` and `DELETE` must affect **exactly 1 row**, and each INSERT must affect 1 row. 0 or >1 rows, any SQL error, or a commit failure rolls the entire transaction back and returns `AppError` (`queryFailed`). Returns `BatchUpdateResult { rowsUpdated, rowsInserted, rowsDeleted }` (decimal strings). |
+| `table_import` *(implemented)* | Validates `ImportRequest` (non-empty ids/table/path, valid CSV delimiter, non-empty unique mapped target columns, JSON/JSONL `sourceName` keys) and existing source file, resolves/opens the target database session, rejects read-only connections (`invalidRequest`) before any write, then waits briefly (up to 5s) behind an in-flight schema operation and claims the session's single execution slot (`connectionBusy` on overlap) while registering `queryId` in `active_queries` so `query_cancel(queryId)` cancels it. Emits throttled `ImportProgress { queryId, rowsProcessed, elapsedMs }` (every ~500 rows or ~120 ms, plus a final update). PostgreSQL CSV with `mode = useCopy` and `onError = rollback` streams mapped rows into `COPY "schema"."table" ("col", ...) FROM STDIN WITH (FORMAT csv)` through `tokio-postgres`'s `copy_in` sink (64 KiB chunks, NULL as unquoted empty, every non-NULL quoted) inside `BEGIN`/`COMMIT`; JSON/JSONL, skip mode, and `mode = transactional` use batches of parameterized text-format `INSERT`s inside one transaction (per-row `SAVEPOINT` in skip mode). SQLite always uses one `BEGIN`/`COMMIT` transaction with one prepared parameterized `INSERT` (per-row `SAVEPOINT` in skip mode). Any error in rollback mode or cancellation rolls back the entire transaction and returns a structured `AppError` (row context preserved) or `ImportResult { canceled: true, rowsImported: 0 }`; skip mode commits successful rows and reports `rowsSkipped`. `usedCopy` reports whether server-side COPY performed the import. |
+| `import_preview_file` *(implemented)* | Streams at most `limit + 1` rows (default 20, max 100) from a CSV/JSON/JSONL file on a blocking worker without loading the whole file, returning detected column names/keys (generated `column_N` names for headerless CSV), sample values (`null` for NULL/missing, strings for values/nested JSON), and `truncated`. CSV parsing supports RFC 4180 quoting/escaped quotes/embedded commas and newlines with configurable single-character delimiter (and UTF-8 BOM stripping); JSON expects a top-level array of objects; JSONL expects one object per non-empty line. Malformed files return `queryFailed` with row/line context; unreadable paths return `storageFailed`. |
 | `history_list` *(implemented)* | Returns `QueryHistoryEntry` rows newest-first (`executed_at DESC, id DESC`) from `<app-config-dir>/history.db`. Optional `search` is a case-insensitive substring match over `sql` and `connection_name` (SQL LIKE wildcards escaped literally); optional `connectionId` filters by connection; optional `limit` defaults to 200 and clamps to `1..=5000`. |
 | `history_delete` *(implemented)* | Deletes one history entry by numeric `id`; returns `true` if a row existed and was removed, `false` otherwise. |
 | `history_clear` *(implemented)* | Deletes all history, or only rows for optional `connectionId`; returns the number of removed entries. |
 | `query_export` *(implemented)* | Validates non-empty `queryId`, SQL, and destination path; waits briefly (up to 5s) behind an in-flight schema operation, then claims the same per-session single execution slot and registers `queryId` in `active_queries` (duplicate/active/busy → `invalidRequest`/`connectionBusy`) so `query_cancel(queryId)` cancels it. Streams rows from the live driver directly to a sibling temporary file via a 64 KiB buffered writer, with no `DEFAULT_ROW_CAP`/`MAX_ROW_CAP` limit, then atomically renames to `destinationPath` on success. CSV/JSON/JSONL formatting preserves `CellValue` precision (see §6.9). Cancellation returns `QueryExportResult { canceled: true, bytesWritten: 0 }`; both cancellation and errors remove the temporary/partial file. SQL/prepare/stream errors return `AppError` (`queryFailed`); file I/O errors return `storageFailed`. |
 
-Tauri argument names on the JS side: `connectionId`, `databaseName`, `pid`, `nodeId`, `queryId`, `request`, `onEvent`, `config`, `password`, `passwordOverride`, `sshSecret`, `sshSecretOverride`, `format`, `destinationPath`, `search`, `limit`, `id`, `tabs`, `activeTabId`, `workbookId`, `queryId`, `queryIds`, `title`, `sql`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
+Tauri argument names on the JS side: `connectionId`, `databaseName`, `pid`, `nodeId`, `queryId`, `request`, `onEvent`, `onProgress`, `config`, `password`, `passwordOverride`, `sshSecret`, `sshSecretOverride`, `format`, `destinationPath`, `sourcePath`, `hasHeader`, `delimiter`, `search`, `limit`, `id`, `tabs`, `activeTabId`, `workbookId`, `queryId`, `queryIds`, `title`, `sql`. For optional fields, JS passes `null` when absent. `query_execute` uses `onEvent` (not camel-casing a channel payload); the event payload itself is the serialized `QueryEvent`.
 
 EXPLAIN adds no backend commands: the frontend wraps the extracted statement in driver-specific EXPLAIN syntax and sends it through the existing `query_execute` / `query_cancel` pipeline.
 
@@ -1423,6 +1503,35 @@ export const queryExport = (args: {
   queryId: QueryId;
 }) => invoke<QueryExportResult>("query_export", args);
 ```
+
+Import wrappers live in `src/api/import.ts`:
+
+```ts
+// Uses @tauri-apps/plugin-dialog open(); capability grants "dialog:allow-open".
+export async function chooseImportSourceFile(): Promise<string | null> {
+  return open({ title: "Choose File to Import", multiple: false, directory: false,
+    filters: [{ name: "CSV file", extensions: ["csv"] }, ...] });
+}
+
+export const importPreviewFile = (args: {
+  sourcePath: string;
+  format: ExportFormat;
+  hasHeader: boolean;
+  delimiter: string | null;
+  limit?: number;
+}) => invoke<ImportPreview>("import_preview_file", args);
+
+export async function tableImport(
+  request: ImportRequest,
+  onProgress: (progress: ImportProgress) => void,
+): Promise<ImportResult> {
+  const channel = new Channel<ImportProgress>();
+  channel.onmessage = onProgress;
+  return invoke<ImportResult>("table_import", { request, onProgress: channel });
+}
+```
+
+Pure helpers in `src/utils/importTable.ts` infer format from filename, auto-map source columns to target columns case-insensitively (one target per source, unmatched => skip), project mapped preview rows, and decide whether fast COPY is eligible (`postgres` + `csv` + `rollback`).
 
 `QueryBatch` is deliberately **not** sent as a JSON number array of rows; rows are `CellValue[][]`, so precision-safe encoding is enforced by construction on both sides.
 
@@ -1661,6 +1770,18 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 **UI.** The connection dialog has a collapsible **SSH Tunnel** section for PostgreSQL with a **Use SSH tunnel** toggle, bastion `Host`/`Port` (default 22)/`Username`, auth selector (`SSH Agent`, `Private Key`, `Password`), native private-key file picker via `tauri-plugin-dialog` (`dialog:allow-open`), and optional passphrase/password fields. The sidebar connection switcher shows a subtle `SSH` badge for connections with `ssh.enabled`.
 
+### 6.22 Table import and server-side COPY
+
+**Backend flow (`commands/import.rs`, `state.rs`, `db/import.rs`, `db/postgres/import.rs`, `db/sqlite/import.rs`).** `table_import` is the only import entry point; it validates the request and source file, resolves/opens the target `(connectionId, databaseName)` session, rejects read-only connections (`session.info.readOnly`, covering SQLite's driver flag and PostgreSQL's guardrail) with `invalidRequest`, then claims the session's single execution slot via the same busy/active-query registry used by queries and exports. Registering `queryId` before driver work starts means `query_cancel(queryId)` works throughout streaming, COPY, and transactional inserts; the RAII guard releases the slot on success, error, cancellation, or panic. Progress is emitted through the internal callback bridge to `Channel<ImportProgress>` (throttled by ~500 rows or ~120 ms plus a final event), and the driver returns `ImportDriverOutcome` wrapped into `ImportResult`.
+
+**Parsing and preview (`db/import.rs`).** CSV is parsed incrementally with an RFC 4180 byte state machine (quoted fields with doubled quotes, embedded delimiters/newlines/CRLF, UTF-8 validation, BOM stripping, blank-line skipping, single-character delimiter with `\t` alias). Unquoted empty fields map to `NULL`; quoted `""` maps to empty string, matching the export convention. JSON is streamed from a top-level array through `serde_json`'s sequence visitor (stopping early for preview via a sentinel error after `limit + 1` rows), and JSONL is read line by line; objects are not loaded beyond one row at a time, nested arrays/objects become compact JSON strings, and preview unions detected keys. `import_preview_file` validates the path and returns columns, up to `limit` sample rows (default 20, max 100), and `truncated` without reading the rest of the file. Import mapping selectors pick CSV columns by 0-based `sourceIndex` or JSON/JSONL object keys by `sourceName`; skipped or missing fields become `NULL`. Target columns must be non-empty and unique.
+
+**PostgreSQL (`db/postgres/import.rs`).** Every import runs inside an explicit `BEGIN`/`COMMIT`; any error (or cancellation before commit) issues `ROLLBACK`. For CSV with `mode = useCopy` and `onError = rollback`, mapped rows are re-encoded as COPY CSV (unquoted empty = NULL, every non-NULL value doubled-quoted/escaped) and streamed in 64 KiB `Bytes` chunks into `client.copy_in` for `COPY "schema"."table" ("col1", ...) FROM STDIN WITH (FORMAT csv)`, using `sink.finish()` to obtain the server row count. Otherwise rows arrive in bounded batches from a `spawn_blocking` parser over a bounded `tokio::sync::mpsc` channel and are executed with one prepared parameterized `INSERT INTO ... VALUES ($1, ...)` using `PgImportParam` text-format bind parameters (server infers target types, preserving exact numeric/JSON/boolean text). Skip mode wraps each row in a `SAVEPOINT dbloon_import_row`, rolls back to it on statement error, and releases it on success; row errors are counted as skipped. COPY is never used for skip mode, JSON/JSONL, or SQLite so every failure semantics stays explicit.
+
+**SQLite (`db/sqlite/import.rs`).** A `spawn_blocking` task installs the same progress-handler cancellation guard as query execution, opens one `rusqlite::Transaction`, prepares a single `INSERT INTO ... VALUES (?1, ...)` statement, and streams mapped rows through it with `SqliteImportParam` (NULL, integer, real, text, transient blobs/integers for JSON booleans; CSV text relies on SQLite affinity). Rollback mode returns the first row error with `Import failed at row N` context and drops/rolls back the transaction so no rows persist. Skip mode uses per-row savepoints (`ROLLBACK TO` on error) and commits the remaining rows. Cancellation checks the shared flag before each row and relies on the progress handler (`SQLITE_INTERRUPT`) to abort long statements; the transaction is rolled back and `ImportResult.canceled = true` is returned with zero imported rows.
+
+**Frontend workflow (`components/schema/SchemaTree.tsx`, `components/schema/ImportTableModal.tsx`).** Base-table (`kind === "table"`) right-click menus add **Import Data…** (views/materialized views do not). The modal loads target columns via `schema_get_relation_info`, then presents three compact steps: (1) native macOS Open dialog (`chooseImportSourceFile`), format picker CSV/JSON/JSONL with extension inference, CSV header toggle and delimiter, debounced `import_preview_file` preview/error state; (2) source-to-target column mapping with case-insensitive one-to-one auto-mapping and per-source dropdowns (Skip + target types, already-used targets disabled); (3) mapped sample table of the preview rows, error-handling selector (`rollback` / `skip`), and for PostgreSQL CSV a **Fast server-side COPY** toggle (shown for all PG CSV, disabled/unchecked when skip mode requires INSERTs). Running generates a client UUID `queryId`, invokes `table_import` with a `Channel<ImportProgress>`, disables navigation/close, shows live `rowsProcessed` and elapsed timer, and exposes **Cancel Import** wired to `query_cancel(queryId)`. Completion shows imported (and skipped) counts, elapsed time, whether COPY or INSERT was used, or a canceled/rolled-back summary, with **Preview Table** opening `SELECT * ... LIMIT 100` in a new tab; failures render the structured `AppError` inline via `ErrorBanner` and allow going back or retrying.
+
 ## 7. Data-safety invariants to test
 
 - `CellValue` serialization tests: `INT8::MAX`/`MIN`, arbitrary-precision `NUMERIC`, SQLite `i64::MAX`/`MIN` must appear as JSON **strings** inside tagged cells, never JSON numbers.
@@ -1685,6 +1806,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 - DDL viewer tests: SQLite integration tests verify `schema_get_ddl` returns stored `CREATE TABLE`, `CREATE VIEW`, `CREATE INDEX`, and `CREATE TRIGGER` statements, routes optional `main` database selection, rejects unknown/wrong-kind node IDs with `invalidRequest`, and returns `connectionBusy` while a user query is active; frontend schema-store tests verify DDL lookups are forwarded with the target database.
 - Quick-switcher and export UI tests: loaded relation flattening with quoted qualified names, token matching, relation SELECT/paste snippets, export hook success/dialog-cancel/failure/cancel flows, and export status lifecycle in the queries store.
 - Full-table export tests: export SELECT builder quoting of schema/table/columns (including embedded quotes), column subsets, optional WHERE/ORDER BY/LIMIT appending and keyword stripping, semicolon/invalid-limit rejection, blank-limit all-rows behavior, and table-export hook success/failure/cancel tracking.
+- Table-import tests: SQLite integration tests cover CSV with quoted commas/newlines and quoted-vs-unquoted empty (empty string vs NULL), skipped source columns, JSON array and JSONL imports (booleans/numbers/nested JSON), atomic rollback on STRICT type errors and NOT NULL constraint errors with unchanged table contents, skip-mode savepoint recovery, cancellation rollback, and `import_preview_file` sample/truncation/headerless columns; state-level tests cover progress emission, connection busy rejection, and read-only rejection. Frontend tests cover format inference, case-insensitive one-to-one auto-mapping, mapped preview projection, and COPY eligibility.
 - Copy-As SQL tests: lossless literal encoding (`i64::MAX`/`i64::MIN` exact decimals, raw `json`, `''` escaping, PostgreSQL vs SQLite `bool`/`bytes`), schema-qualified/placeholder table names, single-row and multi-row `INSERT`, primary-key and fallback `UPDATE`, exact-row `WHERE` with `IS NULL` and `OR`, and deduplicated `IN (...)` with `NULL` handling.
 - Foreign-key tests: SQLite integration tests verify `PRAGMA foreign_key_list` target table/columns (composite pairs, implicit target PK, quoted identifiers, case-insensitive table lookup); frontend tests cover FK column lookup/mapping, per-scope cache isolation/invalidation, and literal-safe lookup SQL generation including `i64::MAX`, escaped strings/identifiers, dialect booleans, and `NULL`.
 - macOS polish tests: menu action id ↔ serialization round-trips, menu event payload parsing, keyboard-to-action mapping, per-action duplicate suppression, window geometry clamping/recentering for disconnected monitors and corrupt-state rejection, and `ConnectionManager::shutdown` cancelling an active query and closing all sessions idempotently.
@@ -1698,11 +1820,11 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 - Multi-statement script execution, parser-based statement splitting, and placeholder syntax beyond `:name` / `$N` (e.g. SQLite `?`/`@name` prompt bindings). Inline editing supports only simple single-table `SELECT`s (no row insert/delete, no binary-cell editing, and no free-form DML builder). EXPLAIN viewing runs through the existing single-statement query pipeline (PostgreSQL JSON plans and SQLite `EXPLAIN QUERY PLAN`); server-side plan management, plan comparison/diffing, and cost-model rewriting remain out of scope.
 - Binary-format decoding of PostgreSQL types outside the strict decoder set (these use the text-format fallback to `CellValue::Text` in v1).
 - SQLite attached databases, WAL checkpoint management, and non-local filesystems. Cross-platform packaging and auto-update infrastructure are out of scope; macOS `.app`/`.dmg` packaging, signing, and notarization are documented in `PACKAGING.md`.
-- Streaming `COPY`, notices/listeners, and server-side cursors. Streaming export is client-side CSV/JSON/JSONL only (no scheduled/background export queue or resumable downloads).
+- User-issued SQL `COPY` / `\copy` statements, notices/listeners, and server-side cursors. Table import supports server-side PostgreSQL `COPY ... FROM STDIN` only through `table_import` (CSV + rollback mode); imports are local CSV/JSON/JSONL files only (no scheduled/background import queue, remote URLs, or resumable uploads). Streaming export remains client-side CSV/JSON/JSONL only.
 
 ## 9. Current implementation
 
-- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords and `ssh:<id>` secrets in the macOS Keychain via `keyring`, native `/usr/bin/ssh` tunnels for PostgreSQL connections, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, live PostgreSQL session/lock inspection with backend cancel/terminate, schema introspection, DDL reconstruction/viewing, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
-- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting, connection management with environment badges, read-only guardrails, and collapsible SSH tunnel settings plus sidebar SSH badges, Keychain-backed credential prompts, lazy per-database schema browsing, live PostgreSQL sessions/lock viewer with auto-refresh and confirmation-guarded backend cancel/terminate, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, a per-tab column quick-filter bar with cached-column suggestions, parameter prompt with per-tab last-used values, persistent tabs, workbooks, and a native macOS menu bar.
+- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords and `ssh:<id>` secrets in the macOS Keychain via `keyring`, native `/usr/bin/ssh` tunnels for PostgreSQL connections, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, live PostgreSQL session/lock inspection with backend cancel/terminate, schema introspection, DDL reconstruction/viewing, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, CSV/JSON/JSONL table import with preview/mapping, transactional SQLite inserts, and PostgreSQL server-side `COPY ... FROM STDIN`, workspace tabs, and connection-independent workbooks.
+- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting, connection management with environment badges, read-only guardrails, and collapsible SSH tunnel settings plus sidebar SSH badges, Keychain-backed credential prompts, lazy per-database schema browsing, live PostgreSQL sessions/lock viewer with auto-refresh and confirmation-guarded backend cancel/terminate, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, schema-tree **Import Data…** modal with file picking, case-insensitive auto-mapping, mapped preview, fast PostgreSQL COPY toggle, live progress/cancel, and table preview, a per-tab column quick-filter bar with cached-column suggestions, parameter prompt with per-tab last-used values, persistent tabs, workbooks, and a native macOS menu bar.
 - **Desktop integration:** macOS menu actions and shortcuts, persisted window geometry, graceful shutdown that cancels active work, and `.app`/`.dmg` packaging documented in `PACKAGING.md`.
-- **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, parameter binding/rewriting, schema introspection, mixed atomic batch INSERT/UPDATE/DELETE writes and rollback, read-only rejection, history, export, workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, parameter detection/input conversion, editability, quick-filter SQL rewriting/validation, staged edits/inserts/deletes, mixed SQL diff previews, Copy-as SQL, SQL formatting (PostgreSQL/SQLite dialects, dollar-quoted bodies, placeholders, graceful fallback), EXPLAIN parsing, quick switcher, export flows, tabs, and workbooks.
+- **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, parameter binding/rewriting, schema introspection, mixed atomic batch INSERT/UPDATE/DELETE writes and rollback, read-only rejection, history, export, table import (CSV quoted commas/newlines, skipped columns, JSON/JSONL, atomic type/constraint rollback, skip-mode savepoints, preview, cancellation, progress, connection busy/read-only), workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, parameter detection/input conversion, editability, quick-filter SQL rewriting/validation, staged edits/inserts/deletes, mixed SQL diff previews, Copy-as SQL, SQL formatting (PostgreSQL/SQLite dialects, dollar-quoted bodies, placeholders, graceful fallback), EXPLAIN parsing, quick switcher, export flows, import mapping helpers, tabs, and workbooks.

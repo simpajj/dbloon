@@ -198,7 +198,7 @@ pub fn quote_identifier(name: &str) -> String {
     quoted
 }
 
-fn qualified_table(schema: Option<&str>, table: &str) -> String {
+pub fn qualified_table(schema: Option<&str>, table: &str) -> String {
     match schema {
         Some(schema) => format!("{}.{}", quote_identifier(schema), quote_identifier(table)),
         None => quote_identifier(table),

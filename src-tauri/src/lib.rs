@@ -75,6 +75,8 @@ pub fn run() {
             commands::query::query_execute,
             commands::query::query_cancel,
             commands::export::query_export,
+            commands::import::table_import,
+            commands::import::import_preview_file,
             commands::history::history_list,
             commands::history::history_delete,
             commands::history::history_clear,

@@ -6,6 +6,7 @@
 pub mod connection;
 pub mod export;
 pub mod history;
+pub mod import;
 pub mod query;
 pub mod schema;
 pub mod session;
@@ -18,6 +19,10 @@ pub use connection::{
     DbDriver, SshAuthMethod, SslMode, SshConfig,
 };
 pub use export::{ExportFormat, QueryExportResult};
+pub use import::{
+    ColumnMapping, ImportErrorMode, ImportMode, ImportPreview, ImportProgress, ImportRequest,
+    ImportResult,
+};
 pub use query::QueryParam;
 pub use history::{HistoryStatus, QueryHistoryEntry};
 pub use schema::{

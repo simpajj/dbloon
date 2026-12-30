@@ -16,6 +16,7 @@ import {
 import type { SchemaTreeNode } from "../../types/ui";
 import { DdlViewerModal } from "./DdlViewerModal";
 import { ExportTableModal } from "./ExportTableModal";
+import { ImportTableModal } from "./ImportTableModal";
 
 function iconForKind(kind: SchemaNodeKind): IconName {
   switch (kind) {
@@ -291,6 +292,10 @@ export function SchemaTree({
     schema: string | null;
   } | null>(null);
   const [ddlTarget, setDdlTarget] = useState<SchemaTreeNode | null>(null);
+  const [importTarget, setImportTarget] = useState<{
+    node: SchemaTreeNode;
+    schema: string | null;
+  } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -321,7 +326,7 @@ export function SchemaTree({
 
   const openContextMenu = (node: SchemaTreeNode, x: number, y: number) => {
     const menuWidth = 210;
-    const itemCount = isRelation(node) ? 3 : 1;
+    const itemCount = isRelation(node) ? (node.kind === "table" ? 4 : 3) : 1;
     const menuHeight = 10 + itemCount * 26;
     setContextMenu({
       node,
@@ -338,6 +343,14 @@ export function SchemaTree({
     setExportTarget({ node, schema });
   };
 
+  const openImport = (node: SchemaTreeNode) => {
+    const schema = tree
+      ? (resolveNodeQualifiedParts(tree.roots, node.id)?.schema ?? null)
+      : null;
+    setContextMenu(null);
+    setImportTarget({ node, schema });
+  };
+
   const openDdl = (node: SchemaTreeNode) => {
     setContextMenu(null);
     setDdlTarget(node);
@@ -347,6 +360,7 @@ export function SchemaTree({
     setContextMenu(null);
     setExportTarget(null);
     setDdlTarget(null);
+    setImportTarget(null);
   }, [connectionId, databaseName]);
 
   useEffect(() => {
@@ -549,6 +563,17 @@ export function SchemaTree({
                 <Icon name="download" size={10} />
                 <span>Export Table Data…</span>
               </button>
+              {contextMenu.node.kind === "table" ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-fg hover:bg-[var(--hover)]"
+                  onClick={() => openImport(contextMenu.node)}
+                >
+                  <Icon name="upload" size={10} />
+                  <span>Import Data…</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="menuitem"
@@ -575,6 +600,23 @@ export function SchemaTree({
           node={exportTarget.node}
           schemaHint={exportTarget.schema}
           onClose={() => setExportTarget(null)}
+        />
+      ) : null}
+
+      {importTarget ? (
+        <ImportTableModal
+          key={`${databaseName ?? ""}:${importTarget.node.id}:import`}
+          connectionId={connectionId}
+          databaseName={databaseName}
+          node={importTarget.node}
+          schemaHint={importTarget.schema}
+          driver={driver}
+          onClose={() => setImportTarget(null)}
+          onPreviewTable={() => {
+            const target = importTarget;
+            setImportTarget(null);
+            onOpenRelation(target.node);
+          }}
         />
       ) : null}
 

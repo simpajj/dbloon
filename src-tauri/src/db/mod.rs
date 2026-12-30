@@ -2,6 +2,7 @@
 
 pub mod cancel;
 pub mod export;
+pub mod import;
 pub mod postgres;
 pub mod schema;
 pub mod sqlite;
