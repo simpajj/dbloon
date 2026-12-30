@@ -11,6 +11,7 @@ import type {
   SchemaNode,
 } from "../bindings";
 import type { ExplainPlan } from "../utils/explain";
+import type { JsonPathSegment } from "../utils/jsonPath";
 import type { DetectedParameter, ParameterInput } from "../utils/params";
 
 export type ResultView = "results" | "explain";
@@ -54,6 +55,15 @@ export type ExportJobState = {
   result: QueryExportResult | null;
 };
 
+export type VirtualColumn = {
+  id: string;
+  /** Result-column index of the source JSON/JSONB (or JSON text) cell. */
+  sourceColumnIndex: number;
+  sourceColumnName: string;
+  path: JsonPathSegment[];
+  name: string;
+};
+
 export type QueryTab = {
   id: string;
   title: string;
@@ -69,6 +79,8 @@ export type QueryTab = {
   running: boolean;
   canceling: boolean;
   columns: ColumnMeta[];
+  /** Live client-side columns extracted from JSON/text cells; never persisted. */
+  virtualColumns: VirtualColumn[];
   batches: QueryBatch[];
   rowCount: number;
   stats: QueryStats | null;

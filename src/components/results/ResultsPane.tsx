@@ -87,6 +87,7 @@ export function ResultsPane() {
         running: active.running,
         canceling: active.canceling,
         columns: active.columns,
+        virtualColumns: active.virtualColumns,
         batches: active.batches,
         rowCount: active.rowCount,
         stats: active.stats,

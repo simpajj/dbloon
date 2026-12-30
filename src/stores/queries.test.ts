@@ -331,6 +331,50 @@ describe("per-tab quick-filter state in the queries store", () => {
   });
 });
 
+describe("virtual columns in the queries store", () => {
+  beforeEach(() => {
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
+  });
+
+  it("appends virtual columns per tab, deduplicates paths, removes, and clears on new query", () => {
+    const tabId = useQueriesStore.getState().createTab("conn-1");
+    const store = useQueriesStore.getState();
+
+    const firstId = store.addVirtualColumn(tabId, {
+      sourceColumnIndex: 0,
+      sourceColumnName: "payload",
+      path: ["customer", "tier"],
+    });
+    expect(firstId).not.toBeNull();
+    const duplicateId = useQueriesStore.getState().addVirtualColumn(tabId, {
+      sourceColumnIndex: 0,
+      sourceColumnName: "payload",
+      path: ["customer", "tier"],
+    });
+    expect(duplicateId).toBe(firstId);
+
+    useQueriesStore.getState().addVirtualColumn(tabId, {
+      sourceColumnIndex: 0,
+      sourceColumnName: "payload",
+      path: ["items", 0, "sku"],
+    });
+    let tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.virtualColumns).toHaveLength(2);
+    expect(tab?.virtualColumns[0].name).toBe("payload.customer.tier");
+    expect(tab?.virtualColumns[1].name).toBe("payload.items[0].sku");
+
+    useQueriesStore.getState().removeVirtualColumn(tabId, firstId!);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.virtualColumns).toHaveLength(1);
+    expect(tab?.virtualColumns[0].path).toEqual(["items", 0, "sku"]);
+
+    const started = useQueriesStore.getState().beginQuery(tabId, "SELECT 1");
+    expect(started).not.toBeNull();
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.virtualColumns).toEqual([]);
+  });
+});
+
 describe("parameter prompt and per-tab values in the queries store", () => {
   beforeEach(() => {
     useQueriesStore.setState({ tabs: [], activeTabId: null });

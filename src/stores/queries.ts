@@ -15,9 +15,11 @@ import type {
   QueryTab,
   ResultView,
   StagedInsertRow,
+  VirtualColumn,
 } from "../types/ui";
 import type { ParameterInput } from "../utils/params";
 import type { ExplainPlan } from "../utils/explain";
+import { formatJsonPathLabel, type JsonPathSegment } from "../utils/jsonPath";
 import { generateUuidV4 } from "../utils/uuid";
 import {
   applyEditsToBatches,
@@ -63,6 +65,7 @@ function createTabData(
     running: false,
     canceling: false,
     columns: [],
+    virtualColumns: [],
     batches: [],
     rowCount: 0,
     stats: null,
@@ -102,6 +105,7 @@ function tabFromWorkspace(saved: WorkspaceTab): QueryTab {
     running: false,
     canceling: false,
     columns: [],
+    virtualColumns: [],
     batches: [],
     rowCount: 0,
     stats: null,
@@ -127,6 +131,13 @@ function tabFromWorkspace(saved: WorkspaceTab): QueryTab {
 export type QueryExecutionStart = {
   queryId: string;
   request: QueryRequest;
+};
+
+export type AddVirtualColumnInput = {
+  sourceColumnIndex: number;
+  sourceColumnName: string;
+  path: JsonPathSegment[];
+  name?: string;
 };
 
 export type QueriesState = {
@@ -174,6 +185,8 @@ export type QueriesState = {
     },
   ) => void;
   clearQuickFilter: (tabId: string) => void;
+  addVirtualColumn: (tabId: string, input: AddVirtualColumnInput) => string | null;
+  removeVirtualColumn: (tabId: string, virtualColumnId: string) => void;
 
   openParameterPrompt: (tabId: string, prompt: ParameterPromptState) => void;
   closeParameterPrompt: (tabId: string) => void;
@@ -469,6 +482,56 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     }));
   },
 
+  addVirtualColumn: (tabId, input) => {
+    const tab = get().tabs.find((item) => item.id === tabId);
+    if (!tab) return null;
+    if (!Number.isInteger(input.sourceColumnIndex) || input.sourceColumnIndex < 0) {
+      return null;
+    }
+    const sourceColumnName = input.sourceColumnName.trim();
+    if (!sourceColumnName) return null;
+    const path = [...input.path];
+    const existing = tab.virtualColumns.find(
+      (column) =>
+        column.sourceColumnIndex === input.sourceColumnIndex &&
+        column.path.length === path.length &&
+        column.path.every((segment, index) => segment === path[index]),
+    );
+    if (existing) return existing.id;
+    const pathLabel = formatJsonPathLabel(path);
+    const fallbackName = pathLabel
+      ? `${sourceColumnName}.${pathLabel}`
+      : sourceColumnName;
+    const named = input.name?.trim();
+    const column: VirtualColumn = {
+      id: `vc-${generateUuidV4()}`,
+      sourceColumnIndex: input.sourceColumnIndex,
+      sourceColumnName,
+      path,
+      name: named ? named : fallbackName,
+    };
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (item) => ({
+        ...item,
+        virtualColumns: [...item.virtualColumns, column],
+      })),
+    }));
+    return column.id;
+  },
+
+  removeVirtualColumn: (tabId, virtualColumnId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        const virtualColumns = tab.virtualColumns.filter(
+          (column) => column.id !== virtualColumnId,
+        );
+        return virtualColumns.length === tab.virtualColumns.length
+          ? tab
+          : { ...tab, virtualColumns };
+      }),
+    }));
+  },
+
   openParameterPrompt: (tabId, prompt) => {
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) =>
@@ -515,6 +578,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         canceling: false,
         runKind: "query",
         columns: [],
+        virtualColumns: [],
         batches: [],
         rowCount: 0,
         stats: null,
@@ -585,7 +649,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         if (!tab.running || tab.queryId !== eventQueryId || tab.runKind !== "query") return tab;
         switch (event.type) {
           case "started":
-            return { ...tab, columns: event.columns };
+            return { ...tab, columns: event.columns, virtualColumns: [] };
           case "batch":
             return {
               ...tab,

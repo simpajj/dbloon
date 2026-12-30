@@ -21,7 +21,7 @@ import { useExport } from "../../hooks/useExport";
 import { useTableForeignKeys } from "../../hooks/useForeignKeys";
 import { runQueryExecute } from "../../hooks/useQueryExecution";
 import { useQueriesStore } from "../../stores/queries";
-import type { QueryTab } from "../../types/ui";
+import type { QueryTab, VirtualColumn } from "../../types/ui";
 import { EXPORT_REQUEST_EVENT } from "../../utils/appActions";
 import {
   compareCells,
@@ -45,6 +45,12 @@ import {
   hasStagedChanges,
   type CellEditorKind,
 } from "../../utils/edits";
+import {
+  extractJsonPathCell,
+  formatJsonPathLabel,
+  formatJsonSqlPath,
+  type JsonPathSegment,
+} from "../../utils/jsonPath";
 import { QUICK_FILTER_FOCUS_EVENT } from "../../utils/quickFilter";
 import {
   buildForeignKeyLookupSql,
@@ -90,6 +96,23 @@ type InlineEditingState = {
 };
 
 type SqlCopyAction = "insert" | "insertMulti" | "update" | "where" | "in";
+
+type GridColumn =
+  | { kind: "base"; index: number; column: ColumnMeta }
+  | {
+      kind: "virtual";
+      index: number;
+      column: ColumnMeta;
+      virtualColumn: VirtualColumn;
+    };
+
+type InspectorState = {
+  cell: CellValue;
+  column: ColumnMeta;
+  sourceColumnIndex: number;
+  sourceColumnName: string;
+  basePath: JsonPathSegment[];
+};
 
 const SQL_COPY_LABELS: Record<SqlCopyAction, string> = {
   insert: "SQL INSERT",
@@ -276,6 +299,7 @@ export function ResultsGrid({
     QueryTab,
     | "queryId"
     | "columns"
+    | "virtualColumns"
     | "batches"
     | "edits"
     | "stagedInserts"
@@ -290,6 +314,7 @@ export function ResultsGrid({
   driver: DbDriver;
 }) {
   const columns = tab.columns;
+  const virtualColumns = tab.virtualColumns;
   const flat = useFlatRows(tab.batches);
   const rows = flat.rows;
   const stagedInserts = tab.stagedInserts;
@@ -306,6 +331,8 @@ export function ResultsGrid({
   const undoDeleteRow = useQueriesStore((state) => state.undoDeleteRow);
   const discardEdits = useQueriesStore((state) => state.discardEdits);
   const setReviewOpen = useQueriesStore((state) => state.setReviewOpen);
+  const addVirtualColumn = useQueriesStore((state) => state.addVirtualColumn);
+  const removeVirtualColumn = useQueriesStore((state) => state.removeVirtualColumn);
   const dismissExport = useQueriesStore((state) => state.dismissExport);
   const { runExport, cancelExport } = useExport();
 
@@ -321,10 +348,7 @@ export function ResultsGrid({
   const [colWidths, setColWidths] = useState<number[]>(() =>
     columns.map(defaultColumnWidth),
   );
-  const [inspector, setInspector] = useState<{
-    cell: CellValue;
-    column: ColumnMeta;
-  } | null>(null);
+  const [inspector, setInspector] = useState<InspectorState | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [editing, setEditing] = useState<InlineEditingState | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
@@ -342,6 +366,27 @@ export function ResultsGrid({
     () => columns.map((column) => `${column.name}:${column.typeName}`).join("\u0001"),
     [columns],
   );
+
+  const gridColumns = useMemo<GridColumn[]>(() => {
+    const base: GridColumn[] = columns.map((column, index) => ({
+      kind: "base",
+      index,
+      column,
+    }));
+    const virtual: GridColumn[] = virtualColumns.map((virtualColumn, offset) => ({
+      kind: "virtual",
+      index: columns.length + offset,
+      column: {
+        name: virtualColumn.name,
+        typeName: "json",
+        typeOid: null,
+        nullable: true,
+        primaryKey: false,
+      },
+      virtualColumn,
+    }));
+    return [...base, ...virtual];
+  }, [columns, virtualColumns]);
 
   useEffect(() => {
     setSort(null);
@@ -426,7 +471,7 @@ export function ResultsGrid({
   }, [contextMenu]);
 
   useEffect(() => {
-    setColWidths(columns.map(defaultColumnWidth));
+    setColWidths(gridColumns.map((gridColumn) => defaultColumnWidth(gridColumn.column)));
     setSelection(null);
     setInspector(null);
     setEditing(null);
@@ -471,18 +516,35 @@ export function ResultsGrid({
     };
   }, []);
 
+  const virtualCells = useMemo(() => {
+    return virtualColumns.map((virtualColumn) =>
+      rows.map((row, rowIndex) => {
+        const edit = tab.edits[editKey(rowIndex, virtualColumn.sourceColumnIndex)];
+        const sourceCell = edit
+          ? edit.value
+          : getCell(row, virtualColumn.sourceColumnIndex);
+        return extractJsonPathCell(sourceCell, virtualColumn.path);
+      }),
+    );
+  }, [rows, flat.version, tab.edits, virtualColumns]);
+
   const sortedIndices = useMemo(() => {
     const count = rows.length;
     const indices = new Array<number>(count);
     for (let i = 0; i < count; i += 1) indices[i] = i;
     if (!sort) return indices;
     const { col, dir } = sort;
+    const cellForSort = (originalRow: number): CellValue => {
+      if (col < columns.length) return getCell(rows[originalRow], col);
+      const virtualIndex = col - columns.length;
+      return virtualCells[virtualIndex]?.[originalRow] ?? NULL_CELL;
+    };
     indices.sort((ia, ib) => {
-      const cmp = compareCells(getCell(rows[ia], col), getCell(rows[ib], col), dir);
+      const cmp = compareCells(cellForSort(ia), cellForSort(ib), dir);
       return cmp !== 0 ? cmp : ia - ib;
     });
     return indices;
-  }, [rows, flat.version, sort]);
+  }, [rows, flat.version, sort, columns.length, virtualCells]);
 
   const rowRefs = useMemo<RowRef[]>(() => {
     const refs: RowRef[] = sortedIndices.map((originalRow) => ({
@@ -501,7 +563,8 @@ export function ResultsGrid({
     ? (bounds.r2 - bounds.r1 + 1) * (bounds.c2 - bounds.c1 + 1)
     : 0;
   const canCopy = bounds !== null && rowCount > 0 && selectedCount > 0;
-  const canCopyIn = canCopy && bounds !== null && bounds.c1 === bounds.c2;
+  const canCopyIn =
+    canCopy && bounds !== null && bounds.c1 === bounds.c2 && bounds.c1 < columns.length;
   const stagedCounts = countStagedChanges({
     edits: tab.edits,
     stagedInserts,
@@ -562,12 +625,13 @@ export function ResultsGrid({
   const widthFor = (index: number): number => {
     const width = colWidths[index];
     if (width !== undefined) return width;
-    const column = columns[index];
+    const column = gridColumns[index]?.column;
     return column ? defaultColumnWidth(column) : 140;
   };
 
   const totalWidth =
-    ROW_NUM_WIDTH + columns.reduce((sum, _column, index) => sum + widthFor(index), 0);
+    ROW_NUM_WIDTH +
+    gridColumns.reduce((sum, _column, index) => sum + widthFor(index), 0);
 
   const rowVirtualizer = useVirtualizer({
     count: rowCount,
@@ -589,9 +653,25 @@ export function ResultsGrid({
     return cellFor(ref.originalRow, col);
   };
 
+  const virtualCellForRef = (ref: RowRef, virtualIndex: number): CellValue => {
+    const virtualColumn = virtualColumns[virtualIndex];
+    if (!virtualColumn) return NULL_CELL;
+    if (ref.kind === "draft") {
+      const raw =
+        stagedInserts[ref.draftIndex]?.values[virtualColumn.sourceColumnIndex] ??
+        null;
+      if (raw === null) return NULL_CELL;
+      return extractJsonPathCell(raw, virtualColumn.path);
+    }
+    return virtualCells[virtualIndex]?.[ref.originalRow] ?? NULL_CELL;
+  };
+
   const cellForDisplay = (displayRow: number, col: number): CellValue => {
     const ref = rowRefs[displayRow];
     if (!ref) return NULL_CELL;
+    if (col >= columns.length) {
+      return virtualCellForRef(ref, col - columns.length);
+    }
     return cellForRef(ref, col) ?? NULL_CELL;
   };
 
@@ -683,23 +763,48 @@ export function ResultsGrid({
 
   const openInspector = (displayRow: number, col: number) => {
     const ref = rowRefs[displayRow];
-    const column = columns[col];
-    if (!ref || !column) return;
+    const gridColumn = gridColumns[col];
+    if (!ref || !gridColumn) return;
+    if (gridColumn.kind === "virtual") {
+      const virtualColumn = gridColumn.virtualColumn;
+      setPeekStack([]);
+      setInspector({
+        cell: virtualCellForRef(ref, gridColumn.index - columns.length),
+        column: gridColumn.column,
+        sourceColumnIndex: virtualColumn.sourceColumnIndex,
+        sourceColumnName: virtualColumn.sourceColumnName,
+        basePath: virtualColumn.path,
+      });
+      return;
+    }
     if (ref.kind === "draft") {
       const value = cellForRef(ref, col);
       if (value === null) return;
       setPeekStack([]);
-      setInspector({ cell: value, column });
+      setInspector({
+        cell: value,
+        column: gridColumn.column,
+        sourceColumnIndex: col,
+        sourceColumnName: gridColumn.column.name,
+        basePath: [],
+      });
       return;
     }
     setPeekStack([]);
     setInspector({
       cell: cellFor(ref.originalRow, col),
-      column,
+      column: gridColumn.column,
+      sourceColumnIndex: col,
+      sourceColumnName: gridColumn.column.name,
+      basePath: [],
     });
   };
 
   const openEditor = (displayRow: number, col: number) => {
+    if (col >= columns.length) {
+      openInspector(displayRow, col);
+      return;
+    }
     if (!editability.editable || !editability.target) {
       openInspector(displayRow, col);
       return;
@@ -794,7 +899,7 @@ export function ResultsGrid({
     for (let r = bounds.r1; r <= bounds.r2; r += 1) {
       const ref = rowRefs[r];
       if (!ref || ref.kind !== "base") continue;
-      for (let c = bounds.c1; c <= bounds.c2; c += 1) {
+      for (let c = bounds.c1; c <= Math.min(bounds.c2, columns.length - 1); c += 1) {
         coords.push({ row: ref.originalRow, col: c });
       }
     }
@@ -955,6 +1060,35 @@ export function ResultsGrid({
     setSelectedRowHeader(null);
   };
 
+  const handleRemoveVirtualColumn = (
+    virtualColumnId: string,
+    colIndex: number,
+  ) => {
+    setSort(null);
+    setSelection(null);
+    setSelectedRowHeader(null);
+    setInspector(null);
+    setEditing(null);
+    setCopyMenuOpen(false);
+    setContextMenu(null);
+    setColWidths((previous) => {
+      if (previous.length <= colIndex) return previous;
+      const next = previous.slice();
+      next.splice(colIndex, 1);
+      return next;
+    });
+    removeVirtualColumn(tabId, virtualColumnId);
+  };
+
+  const handlePromotePath = (path: JsonPathSegment[]) => {
+    if (!inspector) return;
+    addVirtualColumn(tabId, {
+      sourceColumnIndex: inspector.sourceColumnIndex,
+      sourceColumnName: inspector.sourceColumnName,
+      path,
+    });
+  };
+
   const openContextMenu = (x: number, y: number, cell?: CellPoint) => {
     const menuWidth = 232;
     const menuHeight = cell ? 460 : 390;
@@ -1009,8 +1143,8 @@ export function ResultsGrid({
     const onMove = (moveEvent: PointerEvent) => {
       const nextWidth = Math.max(48, Math.min(720, startWidth + moveEvent.clientX - startX));
       setColWidths((previous) => {
-        const copy = columns.map((column, index) =>
-          previous[index] ?? defaultColumnWidth(column),
+        const copy = gridColumns.map((gridColumn, index) =>
+          previous[index] ?? defaultColumnWidth(gridColumn.column),
         );
         copy[colIndex] = nextWidth;
         return copy;
@@ -1029,11 +1163,11 @@ export function ResultsGrid({
   };
 
   const resetColumnWidth = (colIndex: number) => {
-    const column = columns[colIndex];
+    const column = gridColumns[colIndex]?.column;
     if (!column) return;
     setColWidths((previous) => {
-      const copy = columns.map((item, index) =>
-        previous[index] ?? defaultColumnWidth(item),
+      const copy = gridColumns.map((item, index) =>
+        previous[index] ?? defaultColumnWidth(item.column),
       );
       copy[colIndex] = defaultColumnWidth(column);
       return copy;
@@ -1090,12 +1224,12 @@ export function ResultsGrid({
       const anchorRow = selection.anchor.row;
       setSelection({
         anchor: { row: anchorRow, col: 0 },
-        focus: { row: displayRow, col: columns.length - 1 },
+        focus: { row: displayRow, col: Math.max(0, gridColumns.length - 1) },
       });
     } else {
       setSelection({
         anchor: { row: displayRow, col: 0 },
-        focus: { row: displayRow, col: columns.length - 1 },
+        focus: { row: displayRow, col: Math.max(0, gridColumns.length - 1) },
       });
     }
     setDragging(false);
@@ -1141,20 +1275,22 @@ export function ResultsGrid({
       if (selection && bounds) {
         const ref = rowRefs[selection.focus.row];
         const col = selection.focus.col;
-        if (ref?.kind === "base") {
-          const edit = tab.edits[editKey(ref.originalRow, col)];
-          if (edit !== undefined) {
-            event.preventDefault();
-            revertEdit(tabId, ref.originalRow, col);
-            return;
+        if (col < columns.length) {
+          if (ref?.kind === "base") {
+            const edit = tab.edits[editKey(ref.originalRow, col)];
+            if (edit !== undefined) {
+              event.preventDefault();
+              revertEdit(tabId, ref.originalRow, col);
+              return;
+            }
           }
-        }
-        if (ref?.kind === "draft") {
-          const draft = stagedInserts[ref.draftIndex];
-          if (draft && draft.values[col] != null) {
-            event.preventDefault();
-            setStagedRowCell(tabId, ref.draftId, col, null);
-            return;
+          if (ref?.kind === "draft") {
+            const draft = stagedInserts[ref.draftIndex];
+            if (draft && draft.values[col] != null) {
+              event.preventDefault();
+              setStagedRowCell(tabId, ref.draftId, col, null);
+              return;
+            }
           }
         }
       }
@@ -1179,13 +1315,13 @@ export function ResultsGrid({
         focusCol = Math.max(0, focusCol - 1);
         break;
       case "ArrowRight":
-        focusCol = Math.min(columns.length - 1, focusCol + 1);
+        focusCol = Math.min(gridColumns.length - 1, focusCol + 1);
         break;
       case "Home":
         focusCol = 0;
         break;
       case "End":
-        focusCol = columns.length - 1;
+        focusCol = gridColumns.length - 1;
         break;
       case "Enter":
         event.preventDefault();
@@ -1208,9 +1344,10 @@ export function ResultsGrid({
   };
 
   const virtualItems = rowVirtualizer.getVirtualItems();
-  const activeSortLabel = sort && columns[sort.col]
-    ? `${columns[sort.col].name} ${sort.dir === "asc" ? "↑" : "↓"}`
-    : null;
+  const activeSortLabel =
+    sort && gridColumns[sort.col]
+      ? `${gridColumns[sort.col].column.name} ${sort.dir === "asc" ? "↑" : "↓"}`
+      : null;
   const contextForeignKeyTarget =
     contextMenu && contextMenu.displayRow !== null && contextMenu.col !== null
       ? foreignKeyTargetForCell(contextMenu.displayRow, contextMenu.col)
@@ -1230,6 +1367,7 @@ export function ResultsGrid({
     contextDraft !== null &&
     contextMenu?.col !== null &&
     contextMenu?.col !== undefined &&
+    contextMenu.col < columns.length &&
     contextDraft.values[contextMenu.col] != null;
 
   return (
@@ -1514,9 +1652,72 @@ export function ResultsGrid({
               >
                 #
               </div>
-              {columns.map((column, colIndex) => {
+              {gridColumns.map((gridColumn, colIndex) => {
                 const width = widthFor(colIndex);
                 const activeSort = sort && sort.col === colIndex ? sort.dir : null;
+                if (gridColumn.kind === "virtual") {
+                  const virtualColumn = gridColumn.virtualColumn;
+                  const pathLabel = formatJsonPathLabel(virtualColumn.path);
+                  const sqlPath = formatJsonSqlPath(
+                    driver,
+                    virtualColumn.sourceColumnName,
+                    virtualColumn.path,
+                  );
+                  return (
+                    <div
+                      key={`virtual-${virtualColumn.id}`}
+                      className="relative flex shrink-0 items-center border-r border-border bg-panel px-1.5"
+                      style={{ width, height: HEADER_HEIGHT }}
+                      role="columnheader"
+                      title={`Virtual column · JSON path: ${pathLabel} · ${sqlPath}`}
+                    >
+                      <button
+                        type="button"
+                        className="flex min-w-0 flex-1 items-center gap-1 text-left"
+                        onClick={() => toggleSort(colIndex)}
+                        title={`Sort by ${virtualColumn.name} · JSON path: ${pathLabel}`}
+                      >
+                        <span className="min-w-0 truncate text-[11px] font-semibold italic">
+                          {virtualColumn.name}
+                        </span>
+                        <span
+                          className="shrink-0 rounded-[2px] border border-border bg-[var(--subtle-fill)] px-1 text-[8.5px] font-semibold leading-[13px] text-muted"
+                          title={`JSON path: ${pathLabel}`}
+                        >
+                          JSON
+                        </span>
+                        {activeSort ? (
+                          <span className="ml-auto shrink-0 text-[9px] text-accent">
+                            {activeSort === "asc" ? "▲" : "▼"}
+                          </span>
+                        ) : null}
+                      </button>
+                      <button
+                        type="button"
+                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-faint hover:bg-[var(--active)] hover:text-fg"
+                        title="Remove virtual column"
+                        aria-label={`Remove virtual column ${virtualColumn.name}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          handleRemoveVirtualColumn(virtualColumn.id, colIndex);
+                        }}
+                      >
+                        <Icon name="x" size={8} />
+                      </button>
+                      <span
+                        className="absolute right-0 top-0 h-full w-[5px] cursor-col-resize hover:bg-accent/60"
+                        title="Drag to resize column; double-click to reset"
+                        onPointerDown={(event) => beginResize(event, colIndex)}
+                        onClick={(event) => event.stopPropagation()}
+                        onDoubleClick={(event) => {
+                          event.stopPropagation();
+                          resetColumnWidth(colIndex);
+                        }}
+                      />
+                    </div>
+                  );
+                }
+                const column = gridColumn.column;
                 const isPk = pkColumnIndices.has(colIndex);
                 return (
                   <div
@@ -1695,11 +1896,20 @@ export function ResultsGrid({
                         <span>{(originalRow ?? displayRow) + 1}</span>
                       )}
                     </div>
-                    {columns.map((column, colIndex) => {
+                    {gridColumns.map((gridColumn, colIndex) => {
+                      const column = gridColumn.column;
+                      const virtualColumn =
+                        gridColumn.kind === "virtual" ? gridColumn.virtualColumn : null;
+                      const isVirtual = virtualColumn !== null;
                       let cell: CellValue;
                       let isDefault = false;
                       let isEdited = false;
-                      if (ref.kind === "draft") {
+                      if (gridColumn.kind === "virtual") {
+                        cell = virtualCellForRef(
+                          ref,
+                          gridColumn.index - columns.length,
+                        );
+                      } else if (ref.kind === "draft") {
                         const raw = draft?.values[colIndex] ?? null;
                         isDefault = raw === null;
                         cell = raw ?? NULL_CELL;
@@ -1716,6 +1926,7 @@ export function ResultsGrid({
                         colIndex >= bounds.c1 &&
                         colIndex <= bounds.c2;
                       const isEditingCell =
+                        !isVirtual &&
                         editing !== null &&
                         editing.colIndex === colIndex &&
                         ((ref.kind === "base" &&
@@ -1739,14 +1950,15 @@ export function ResultsGrid({
                       const canInspect = inspectableValue !== null;
                       const isLarge =
                         inspectableValue !== null && inspectableValue.length > 40;
-                      const tableColumn =
-                        editability.target?.tableColumnsByIndex[colIndex] ?? null;
+                      const tableColumn = isVirtual
+                        ? null
+                        : editability.target?.tableColumnsByIndex[colIndex] ?? null;
                       const editorKind = cellEditorKind(
                         isDefault ? undefined : cell,
                         tableColumn,
                       );
                       const columnForeignKey =
-                        ref.kind === "base"
+                        !isVirtual && ref.kind === "base"
                           ? columnForeignKeys[colIndex] ?? null
                           : null;
                       const canPeekReferencedRow =
@@ -1780,19 +1992,24 @@ export function ResultsGrid({
                         ? undefined
                         : [
                             valueTitle,
+                            virtualColumn
+                              ? `Virtual column · JSON path: ${formatJsonPathLabel(virtualColumn.path)}`
+                              : null,
                             isDeleted ? "Row staged for deletion" : null,
                             canPeekReferencedRow && columnForeignKey
                               ? `⌘-click to peek referenced row in ${formatForeignKeyTarget(columnForeignKey)}`
                               : null,
-                            isDeleted
-                              ? "Undo the staged delete to edit this row"
-                              : editability.editable
-                                ? editorKind === "bytes"
-                                  ? "Binary values are read-only in this version"
-                                  : isDefault
-                                    ? "Double-click or press Enter to override DEFAULT"
-                                    : "Double-click or press Enter to edit"
-                                : `Read-only: ${editability.reason}`,
+                            isVirtual
+                              ? "Virtual column · double-click to inspect"
+                              : isDeleted
+                                ? "Undo the staged delete to edit this row"
+                                : editability.editable
+                                  ? editorKind === "bytes"
+                                    ? "Binary values are read-only in this version"
+                                    : isDefault
+                                      ? "Double-click or press Enter to override DEFAULT"
+                                      : "Double-click or press Enter to edit"
+                                  : `Read-only: ${editability.reason}`,
                           ]
                             .filter((part): part is string => part !== null)
                             .join(" · ");
@@ -1818,7 +2035,11 @@ export function ResultsGrid({
                         .join(" ");
                       return (
                         <div
-                          key={`${column.name}-${colIndex}`}
+                          key={
+                            virtualColumn
+                              ? `virtual-${virtualColumn.id}-${colIndex}`
+                              : `${column.name}-${colIndex}`
+                          }
                           role="gridcell"
                           aria-selected={selected}
                           className={cellClassName}
@@ -1837,6 +2058,7 @@ export function ResultsGrid({
                             event.stopPropagation();
                             if (ref.kind === "base" && isDeleted) return;
                             if (
+                              !isVirtual &&
                               editability.editable &&
                               editability.target &&
                               editorKind !== "bytes"
@@ -1922,7 +2144,7 @@ export function ResultsGrid({
                               >
                                 {displayText}
                               </span>
-                              {ref.kind === "draft" && !isDefault ? (
+                              {ref.kind === "draft" && !isDefault && !isVirtual ? (
                                 <button
                                   type="button"
                                   className="ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-success/80 hover:bg-success/15 hover:text-success"
@@ -2011,6 +2233,10 @@ export function ResultsGrid({
           <CellInspector
             column={inspector.column}
             cell={inspector.cell}
+            driver={driver}
+            sourceColumnName={inspector.sourceColumnName}
+            basePath={inspector.basePath}
+            onPromote={handlePromotePath}
             onClose={() => setInspector(null)}
           />
         ) : null}
