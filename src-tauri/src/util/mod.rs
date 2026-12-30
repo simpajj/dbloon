@@ -2,4 +2,5 @@
 
 pub mod batching;
 pub mod encoding;
+pub mod params;
 pub mod sql;

@@ -11,6 +11,7 @@ import type {
   SchemaNode,
 } from "../bindings";
 import type { ExplainPlan } from "../utils/explain";
+import type { DetectedParameter, ParameterInput } from "../utils/params";
 
 export type ResultView = "results" | "explain";
 
@@ -35,6 +36,12 @@ export type StagedInsertRow = {
   id: string;
   /** `null` means SQL DEFAULT (column omitted from INSERT); SQL NULL is `{ type: "null" }`. */
   values: Array<CellValue | null>;
+};
+
+export type ParameterPromptState = {
+  sql: string;
+  placeholders: DetectedParameter[];
+  preserveQuickFilter: boolean;
 };
 
 export type ExportJobState = {
@@ -82,6 +89,10 @@ export type QueryTab = {
   resultView: ResultView;
   runKind: QueryRunKind | null;
   explainAnalyze: boolean;
+  /** Last-used parameter prompt inputs per placeholder token for this tab (in memory). */
+  parameterValues: Record<string, ParameterInput>;
+  /** Pending parameter prompt for this tab, if a run is waiting for values. */
+  parameterPrompt: ParameterPromptState | null;
   exportState: ExportJobState | null;
 };
 

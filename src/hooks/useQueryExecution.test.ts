@@ -362,3 +362,129 @@ describe("read-only connection guardrail", () => {
     expect(useReadOnlyGuardStore.getState().pending).toBeNull();
   });
 });
+
+describe("user-supplied parameter prompts", () => {
+  beforeEach(() => {
+    mocks.invoke.mockReset();
+    mocks.lastChannel = null;
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
+    useReadOnlyGuardStore.setState({ pending: null });
+    useSchemaTreeStore.setState({ trees: {}, selectedDatabaseByConnection: {} });
+    useConnectionsStore.setState({
+      configs: [postgresConfig],
+      activeConnectionId: "conn-1",
+      sessions: { "conn-1": postgresSession },
+      dialog: null,
+    });
+  });
+
+  it("opens a parameter prompt instead of executing when placeholders are detected", async () => {
+    const sql = "SELECT * FROM users WHERE id = :id AND tenant = $1";
+    const tabId = useQueriesStore
+      .getState()
+      .createTab("conn-1", sql, { databaseName: "test" });
+
+    await runQueryExecute(tabId, sql);
+
+    expect(
+      mocks.invoke.mock.calls.some(([command]) => command === "query_execute"),
+    ).toBe(false);
+    const tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.running).toBe(false);
+    expect(tab?.parameterPrompt?.placeholders.map((item) => item.token)).toEqual([
+      ":id",
+      "$1",
+    ]);
+    expect(tab?.parameterPrompt?.sql).toBe(sql);
+  });
+
+  it("executes with supplied params and sends the IPC binding list", async () => {
+    const sql = "SELECT * FROM users WHERE id = :id";
+    const tabId = useQueriesStore
+      .getState()
+      .createTab("conn-1", sql, { databaseName: "test" });
+    const capturedRequests: QueryRequest[] = [];
+    mocks.invoke.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        if (command !== "query_execute") return undefined;
+        const request = (args as { request: QueryRequest }).request;
+        capturedRequests.push(request);
+        setTimeout(() => {
+          const handler = mocks.lastChannel?.onmessage;
+          handler?.({
+            type: "started",
+            queryId: request.queryId,
+            columns: [],
+          } satisfies QueryEvent);
+          handler?.({
+            type: "finished",
+            queryId: request.queryId,
+            stats: {
+              queryId: request.queryId,
+              rowsReturned: 0,
+              rowsAffected: null,
+              durationMs: 1,
+              canceled: false,
+              truncated: false,
+              rowCap: 10_000,
+            },
+          } satisfies QueryEvent);
+        }, 0);
+        return undefined;
+      },
+    );
+
+    await runQueryExecute(tabId, sql, {
+      params: [{ name: ":id", value: { type: "i64", value: "9223372036854775807" } }],
+    });
+
+    expect(capturedRequests).toHaveLength(1);
+    expect(capturedRequests[0].sql).toBe(sql);
+    expect(capturedRequests[0].params).toEqual([
+      { name: ":id", value: { type: "i64", value: "9223372036854775807" } },
+    ]);
+    const tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.parameterPrompt).toBeNull();
+    expect(tab?.running).toBe(false);
+  });
+
+  it("does not open a prompt for parameter-free queries or parameter-like text", async () => {
+    const tabId = useQueriesStore
+      .getState()
+      .createTab("conn-1", "SELECT now()::date, '12:30:00', $$ :ignored $$", {
+        databaseName: "test",
+      });
+    const sql = "SELECT now()::date, '12:30:00', $$ :ignored $$";
+    mocks.invoke.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        if (command !== "query_execute") return undefined;
+        const request = (args as { request: QueryRequest }).request;
+        setTimeout(() => {
+          const handler = mocks.lastChannel?.onmessage;
+          handler?.({
+            type: "finished",
+            queryId: request.queryId,
+            stats: {
+              queryId: request.queryId,
+              rowsReturned: 0,
+              rowsAffected: null,
+              durationMs: 1,
+              canceled: false,
+              truncated: false,
+              rowCap: 10_000,
+            },
+          } satisfies QueryEvent);
+        }, 0);
+        return undefined;
+      },
+    );
+
+    const run = runQueryExecute(tabId, sql);
+    const tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.parameterPrompt).toBeNull();
+    await run;
+    expect(
+      mocks.invoke.mock.calls.some(([command]) => command === "query_execute"),
+    ).toBe(true);
+  });
+});

@@ -15,7 +15,21 @@ pub const ROW_BATCH_ROWS: usize = 256;
 /// Soft target payload size per batch (1 MiB), used by the batching layer.
 pub const ROW_BATCH_TARGET_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// One user-supplied parameter binding.
+///
+/// `name` is the canonical placeholder token: `:name` for named parameters or
+/// `$1` for PostgreSQL-style positional parameters. Values are lossless
+/// `CellValue`s (64-bit integers and exact decimals stay strings).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryParam {
+    /// Canonical placeholder token (`:name` or `$1`).
+    pub name: String,
+    pub value: CellValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryRequest {
@@ -31,6 +45,10 @@ pub struct QueryRequest {
     /// `DEFAULT_ROW_CAP` when absent. `Some(0)` is invalid.
     #[serde(default)]
     pub row_cap: Option<u32>,
+    /// User-supplied placeholder bindings. `None` leaves SQL untouched for
+    /// full backward compatibility with parameter-free requests.
+    #[serde(default)]
+    pub params: Option<Vec<QueryParam>>,
 }
 
 impl QueryRequest {

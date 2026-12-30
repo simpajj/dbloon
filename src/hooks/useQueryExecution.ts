@@ -4,6 +4,7 @@ import type {
   CellValue,
   ColumnMeta,
   DbDriver,
+  QueryParam,
   QueryStats,
 } from "../bindings";
 import { createAppError, normalizeAppError } from "../api/invoke";
@@ -11,6 +12,7 @@ import { queryCancel, queryExecute } from "../api/query";
 import { useConnectionsStore } from "../stores/connections";
 import { useQueriesStore } from "../stores/queries";
 import { useReadOnlyGuardStore } from "../stores/readOnlyGuard";
+import { detectParameters } from "../utils/params";
 import { waitForSchemaOperations } from "../stores/schemaTree";
 import { configuredDatabaseName } from "../utils/databaseSelection";
 import { buildExplainSql, parseExplainResult } from "../utils/explain";
@@ -50,7 +52,7 @@ async function confirmReadOnlyStatementIfNeeded(params: {
 export async function runQueryExecute(
   tabId: string,
   sql: string,
-  options: { preserveQuickFilter?: boolean } = {},
+  options: { preserveQuickFilter?: boolean; params?: QueryParam[] } = {},
 ): Promise<void> {
   const trimmed = sql.trim();
   const queries = useQueriesStore.getState();
@@ -81,6 +83,17 @@ export async function runQueryExecute(
     );
     return;
   }
+  if (options.params === undefined) {
+    const placeholders = detectParameters(trimmed);
+    if (placeholders.length > 0) {
+      queries.openParameterPrompt(tabId, {
+        sql: trimmed,
+        placeholders,
+        preserveQuickFilter: options.preserveQuickFilter ?? false,
+      });
+      return;
+    }
+  }
   if (
     !(await confirmReadOnlyStatementIfNeeded({
       tabId,
@@ -100,7 +113,9 @@ export async function runQueryExecute(
   if (!options.preserveQuickFilter) {
     useQueriesStore.getState().clearQuickFilter(tabId);
   }
-  const started = useQueriesStore.getState().beginQuery(tabId, trimmed);
+  const started = useQueriesStore
+    .getState()
+    .beginQuery(tabId, trimmed, options.params ?? null);
   if (!started) return;
 
   const waitConfig = useConnectionsStore

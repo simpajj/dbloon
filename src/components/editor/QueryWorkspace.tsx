@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "../common/Icons";
 import { Spinner } from "../common/Spinner";
+import { ParameterPromptModal } from "./ParameterPromptModal";
 import { SqlEditor } from "./SqlEditor";
 import { SaveToWorkbookModal } from "../workbooks/SaveToWorkbookModal";
-import { useQueryExecution } from "../../hooks/useQueryExecution";
+import {
+  runQueryExecute,
+  useQueryExecution,
+} from "../../hooks/useQueryExecution";
 import { useConnectionsStore } from "../../stores/connections";
 import { useQueriesStore } from "../../stores/queries";
 import type { QueryTab } from "../../types/ui";
@@ -31,6 +35,12 @@ export function QueryWorkspace() {
   const setTabCustomTitle = useQueriesStore((state) => state.setTabCustomTitle);
   const setTabConnection = useQueriesStore((state) => state.setTabConnection);
   const setTabDatabase = useQueriesStore((state) => state.setTabDatabase);
+  const closeParameterPrompt = useQueriesStore(
+    (state) => state.closeParameterPrompt,
+  );
+  const setTabParameterValues = useQueriesStore(
+    (state) => state.setTabParameterValues,
+  );
   const configs = useConnectionsStore((state) => state.configs);
   const sessions = useConnectionsStore((state) => state.sessions);
 
@@ -440,6 +450,26 @@ export function QueryWorkspace() {
           key={saveTargetTabId}
           tabId={saveTargetTabId}
           onClose={() => setSaveTargetTabId(null)}
+        />
+      ) : null}
+
+      {activeTab?.parameterPrompt ? (
+        <ParameterPromptModal
+          key={`${activeTab.id}:${activeTab.parameterPrompt.sql}`}
+          sql={activeTab.parameterPrompt.sql}
+          placeholders={activeTab.parameterPrompt.placeholders}
+          savedValues={activeTab.parameterValues}
+          onCancel={() => closeParameterPrompt(activeTab.id)}
+          onRun={(values, params) => {
+            const prompt = activeTab.parameterPrompt;
+            if (!prompt) return;
+            setTabParameterValues(activeTab.id, values);
+            closeParameterPrompt(activeTab.id);
+            void runQueryExecute(activeTab.id, prompt.sql, {
+              preserveQuickFilter: prompt.preserveQuickFilter,
+              params,
+            });
+          }}
         />
       ) : null}
     </div>

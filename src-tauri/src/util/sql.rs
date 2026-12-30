@@ -175,6 +175,189 @@ pub fn leading_keyword(sql: &str) -> Option<String> {
     }
 }
 
+/// A SQL placeholder detected by [`placeholder_occurrences`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Placeholder {
+    /// Named parameter `:name` (stored without the leading colon).
+    Named(String),
+    /// PostgreSQL-style positional parameter `$N` (1-based).
+    Positional(u32),
+}
+
+impl Placeholder {
+    /// Canonical token used by the IPC `QueryParam.name` field.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Named(name) => format!(":{name}"),
+            Self::Positional(index) => format!("${index}"),
+        }
+    }
+}
+
+/// Byte range of a placeholder in the original SQL text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlaceholderOccurrence {
+    pub start: usize,
+    pub end: usize,
+    pub placeholder: Placeholder,
+}
+
+/// Returns unique placeholders in first-appearance order.
+pub fn find_placeholders(sql: &str) -> Vec<Placeholder> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    for occurrence in placeholder_occurrences(sql) {
+        if seen.insert(occurrence.placeholder.clone()) {
+            unique.push(occurrence.placeholder);
+        }
+    }
+    unique
+}
+
+/// Finds every `:name` / `$N` placeholder outside strings, quoted identifiers,
+/// comments, and PostgreSQL dollar-quoted bodies. `::` casts and `:=`
+/// assignments are not placeholders.
+pub(crate) fn placeholder_occurrences(sql: &str) -> Vec<PlaceholderOccurrence> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut occurrences = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        match bytes[i] {
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                i = skip_quoted(bytes, i, b'\'');
+            }
+            b'"' => {
+                i = skip_quoted(bytes, i, b'"');
+            }
+            b'`' => {
+                i = skip_quoted(bytes, i, b'`');
+            }
+            b'$' => {
+                if let Some(open_end) = dollar_tag_open_end(bytes, i) {
+                    let delimiter = &sql[i..open_end];
+                    i = open_end;
+                    if let Some(relative_end) = sql[i..].find(delimiter) {
+                        i += relative_end + delimiter.len();
+                    } else {
+                        i = len;
+                    }
+                } else if let Some((index, end)) = positional_at(bytes, i) {
+                    occurrences.push(PlaceholderOccurrence {
+                        start: i,
+                        end,
+                        placeholder: Placeholder::Positional(index),
+                    });
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b':' => {
+                if i + 1 < len && (bytes[i + 1] == b':' || bytes[i + 1] == b'=') {
+                    i += 2;
+                } else if let Some((name, end)) = named_at(bytes, i) {
+                    occurrences.push(PlaceholderOccurrence {
+                        start: i,
+                        end,
+                        placeholder: Placeholder::Named(name),
+                    });
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    occurrences
+}
+
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let len = bytes.len();
+    let mut i = start + 1;
+    while i < len {
+        if bytes[i] == quote {
+            if i + 1 < len && bytes[i + 1] == quote {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn positional_at(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    if start > 0 && is_identifier_continue(bytes[start - 1]) {
+        return None;
+    }
+    let len = bytes.len();
+    let mut j = start + 1;
+    if j >= len || !bytes[j].is_ascii_digit() {
+        return None;
+    }
+    let digits_start = j;
+    while j < len && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j < len && is_identifier_continue(bytes[j]) {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &digit in &bytes[digits_start..j] {
+        value = value.checked_mul(10)?;
+        value = value.checked_add(u64::from(digit - b'0'))?;
+        if value > u64::from(u32::MAX) {
+            return None;
+        }
+    }
+    if value == 0 {
+        return None;
+    }
+    u32::try_from(value).ok().map(|index| (index, j))
+}
+
+fn named_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let len = bytes.len();
+    let mut j = start + 1;
+    if j >= len || !(bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+        return None;
+    }
+    j += 1;
+    while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        j += 1;
+    }
+    std::str::from_utf8(&bytes[start + 1..j])
+        .ok()
+        .map(|name| (name.to_owned(), j))
+}
+
 fn push_statement(spans: &mut Vec<StatementSpan>, sql: &str, start: usize, end: usize) {
     let raw = &sql[start..end];
     let trimmed = raw.trim();

@@ -164,6 +164,7 @@ mod tests {
             database_name: None,
             sql: sql.to_owned(),
             row_cap: None,
+            params: None,
         }
     }
 

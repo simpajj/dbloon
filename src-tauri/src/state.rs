@@ -217,6 +217,7 @@ fn validate_query_request(request: &QueryRequest) -> Result<u32, AppError> {
     if request.query_id.trim().is_empty() {
         return Err(AppError::invalid_request("queryId must not be empty."));
     }
+    crate::util::params::validate_query_parameters(&request.sql, request.params.as_deref())?;
     Ok(row_cap)
 }
 
@@ -1037,6 +1038,7 @@ impl ConnectionManager {
         let query_id = request.query_id.clone();
         let connection_id = request.connection_id.clone();
         let sql = request.sql.clone();
+        let params = request.params.clone();
         let history_sql = sql.clone();
         let history_connection_name = session.info.name.clone();
         let history_driver = session.info.driver;
@@ -1055,6 +1057,7 @@ impl ConnectionManager {
                         postgres.tls.clone(),
                         driver_query_id.clone(),
                         sql,
+                        params,
                         row_cap,
                         cancel_requested,
                         sender.clone(),
@@ -1067,6 +1070,7 @@ impl ConnectionManager {
                         Arc::clone(&sqlite.interrupt_handle),
                         driver_query_id.clone(),
                         sql,
+                        params,
                         row_cap,
                         cancel_requested,
                         sender.clone(),
@@ -1758,7 +1762,9 @@ mod tests {
     use super::*;
     use crate::credentials::MemoryCredentialStore;
     use crate::error::ErrorCode;
-    use crate::models::{ConnectionEnvironment, SchemaNodeKind, SslMode};
+    use crate::models::{
+        CellValue, ConnectionEnvironment, QueryParam, SchemaNodeKind, SslMode,
+    };
 
     fn sqlite_config(id: &str, path: &str, read_only: bool) -> ConnectionConfig {
         ConnectionConfig::Sqlite {
@@ -1879,6 +1885,7 @@ mod tests {
             database_name: None,
             sql: sql.to_owned(),
             row_cap,
+            params: None,
         }
     }
 
@@ -2053,6 +2060,76 @@ mod tests {
             next.last(),
             Some(QueryEvent::Finished { stats, .. }) if !stats.truncated && !stats.canceled
         ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_parameterized_queries_bind_losslessly_and_ignore_literals_and_comments() {
+        let (_temp, manager, connection_id) = sqlite_query_manager().await;
+        let quoted_text = "O'Brien \"quoted\" value";
+        let req = QueryRequest {
+            query_id: Uuid::new_v4().to_string(),
+            connection_id: connection_id.clone(),
+            database_name: None,
+            sql: "SELECT :big AS big, :nothing AS null_value, :quoted AS quoted, $1 AS pos, \
+                  ':big' AS literal, ':ignored' AS ignored_literal, \
+                  /* :block_ignored */ ':quoted' AS block_literal, \
+                  :big AS repeated -- :ignored\n"
+                .to_owned(),
+            row_cap: None,
+            params: Some(vec![
+                QueryParam {
+                    name: ":big".to_owned(),
+                    value: CellValue::I64(i64::MAX.to_string()),
+                },
+                QueryParam {
+                    name: ":nothing".to_owned(),
+                    value: CellValue::Null,
+                },
+                QueryParam {
+                    name: ":quoted".to_owned(),
+                    value: CellValue::Text(quoted_text.to_owned()),
+                },
+                QueryParam {
+                    name: "$1".to_owned(),
+                    value: CellValue::Text("positional 'quoted'".to_owned()),
+                },
+            ]),
+        };
+        let events = manager.execute_query_collect(req).await.expect("query");
+        assert!(
+            matches!(events.last(), Some(QueryEvent::Finished { .. })),
+            "unexpected query events: {events:?}"
+        );
+        let rows = collected_rows(&events);
+        assert_eq!(
+            rows,
+            vec![vec![
+                CellValue::I64(i64::MAX.to_string()),
+                CellValue::Null,
+                CellValue::Text(quoted_text.to_owned()),
+                CellValue::Text("positional 'quoted'".to_owned()),
+                CellValue::Text(":big".to_owned()),
+                CellValue::Text(":ignored".to_owned()),
+                CellValue::Text(":quoted".to_owned()),
+                CellValue::I64(i64::MAX.to_string()),
+            ]]
+        );
+
+        // Missing bindings are rejected before the query is accepted.
+        let missing_with_empty = QueryRequest {
+            query_id: Uuid::new_v4().to_string(),
+            connection_id,
+            database_name: None,
+            sql: "SELECT :big".to_owned(),
+            row_cap: None,
+            params: Some(vec![]),
+        };
+        let error = manager
+            .start_query(missing_with_empty)
+            .err()
+            .expect("missing param must fail");
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(error.message.contains("Missing value for parameter :big"));
     }
 
     #[tokio::test]

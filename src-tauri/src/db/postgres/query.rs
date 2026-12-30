@@ -13,15 +13,17 @@ use tokio_postgres::{CancelToken, Client, Column, Error as PgError, Row, SimpleQ
 
 use crate::db::cancel::CancelFlag;
 use crate::db::postgres::tls::PgTlsFactory;
+use crate::db::postgres::update::PgCellParam;
 use crate::db::postgres::value::{
     decode_binary_value, decode_text_value, supports_binary, RawBytes,
 };
 use crate::db::DriverOutcome;
 use crate::error::{AppError, ErrorCode};
-use crate::models::query::{QueryEvent, QueryId};
+use crate::models::query::{QueryEvent, QueryId, QueryParam};
 use crate::models::CellValue;
 use crate::models::ColumnMeta;
 use crate::util::batching::BatchBuilder;
+use crate::util::params::{prepare_query, PlaceholderStyle};
 use crate::util::sql::{leading_keyword, split_statements};
 
 const DRAIN_TIMEOUT_SECS: u64 = 5;
@@ -33,6 +35,7 @@ pub async fn execute_query(
     tls: PgTlsFactory,
     query_id: QueryId,
     sql: String,
+    params: Option<Vec<QueryParam>>,
     row_cap: u32,
     cancel_requested: CancelFlag,
     sender: mpsc::Sender<QueryEvent>,
@@ -50,6 +53,13 @@ pub async fn execute_query(
             ));
         }
     }
+
+    let bound = match prepare_query(&sql, params.as_deref(), PlaceholderStyle::Postgres) {
+        Ok(bound) => bound,
+        Err(error) => return DriverOutcome::Failed(error),
+    };
+    let sql = bound.sql;
+    let values = bound.values;
 
     if cancel_requested.load(Ordering::SeqCst) {
         return canceled_outcome(0);
@@ -97,7 +107,7 @@ pub async fn execute_query(
         return DriverOutcome::ChannelClosed;
     }
 
-    if use_text_mode {
+    if use_text_mode && values.is_empty() {
         execute_text_mode(
             &client,
             &tls,
@@ -118,6 +128,7 @@ pub async fn execute_query(
             &query_id,
             &sql,
             &statement,
+            &values,
             row_cap,
             &cancel_requested,
             &sender,
@@ -144,12 +155,17 @@ async fn execute_binary_mode(
     query_id: &str,
     sql: &str,
     statement: &tokio_postgres::Statement,
+    values: &[CellValue],
     row_cap: u32,
     cancel_requested: &Arc<AtomicBool>,
     sender: &mpsc::Sender<QueryEvent>,
 ) -> DriverOutcome {
-    let params: [&(dyn ToSql + Sync); 0] = [];
-    let stream = match client.query_raw(statement, params).await {
+    let pg_params: Vec<PgCellParam<'_>> = values.iter().map(PgCellParam).collect();
+    let param_refs: Vec<&(dyn ToSql + Sync)> = pg_params
+        .iter()
+        .map(|param| param as &(dyn ToSql + Sync))
+        .collect();
+    let stream = match client.query_raw(statement, param_refs.iter().copied()).await {
         Ok(stream) => stream,
         Err(error) => {
             if is_query_canceled(&error) && cancel_requested.load(Ordering::SeqCst) {
@@ -403,10 +419,20 @@ pub(crate) fn decode_binary_row(row: &Row) -> Result<Vec<CellValue>, AppError> {
                 format!("Could not read column '{}': {error}", column.name()),
             )
         })?;
-        cells.push(decode_binary_value(
-            column.type_(),
-            raw.as_ref().map(|bytes| bytes.0.as_slice()),
-        )?);
+        let raw_bytes = raw.as_ref().map(|bytes| bytes.0.as_slice());
+        let value = match decode_binary_value(column.type_(), raw_bytes) {
+            Ok(value) => value,
+            // Parameterized queries necessarily use the extended protocol,
+            // which returns binary format. For OIDs outside our strict decoder
+            // set (normally handled via simple-query text output), fall back to
+            // the raw bytes interpreted as UTF-8 text.
+            Err(_) if !supports_binary(column.type_()) => match raw_bytes {
+                Some(bytes) => CellValue::Text(String::from_utf8_lossy(bytes).into_owned()),
+                None => CellValue::Null,
+            },
+            Err(error) => return Err(error),
+        };
+        cells.push(value);
     }
     Ok(cells)
 }

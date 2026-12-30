@@ -330,3 +330,61 @@ describe("per-tab quick-filter state in the queries store", () => {
     expect(tabs.find((tab) => tab.id === second)?.quickFilter).toBe("id > 10");
   });
 });
+
+describe("parameter prompt and per-tab values in the queries store", () => {
+  beforeEach(() => {
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
+  });
+
+  it("stores prompts, merges last-used inputs per tab, and clears on run", () => {
+    const first = useQueriesStore.getState().createTab("conn-1", "SELECT :id");
+    const second = useQueriesStore.getState().createTab("conn-1", "SELECT :id");
+
+    useQueriesStore.getState().openParameterPrompt(first, {
+      sql: "SELECT :id",
+      placeholders: [{ kind: "named", name: "id", token: ":id" }],
+      preserveQuickFilter: false,
+    });
+    let tab = useQueriesStore.getState().tabs.find((item) => item.id === first);
+    expect(tab?.parameterPrompt?.placeholders[0].token).toBe(":id");
+
+    useQueriesStore.getState().setTabParameterValues(first, {
+      ":id": { type: "integer", value: "42" },
+    });
+    useQueriesStore.getState().setTabParameterValues(first, {
+      $1: { type: "text", value: "second" },
+    });
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === first);
+    expect(tab?.parameterValues).toEqual({
+      ":id": { type: "integer", value: "42" },
+      $1: { type: "text", value: "second" },
+    });
+    expect(
+      useQueriesStore.getState().tabs.find((item) => item.id === second)
+        ?.parameterValues,
+    ).toEqual({});
+
+    useQueriesStore.getState().closeParameterPrompt(first);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === first);
+    expect(tab?.parameterPrompt).toBeNull();
+    // Closing the prompt preserves last-used values.
+    expect(tab?.parameterValues[":id"]).toEqual({
+      type: "integer",
+      value: "42",
+    });
+
+    useQueriesStore.getState().openParameterPrompt(first, {
+      sql: "SELECT :id",
+      placeholders: [{ kind: "named", name: "id", token: ":id" }],
+      preserveQuickFilter: false,
+    });
+    const started = useQueriesStore.getState().beginQuery(first, "SELECT :id", [
+      { name: ":id", value: { type: "i64", value: "42" } },
+    ]);
+    expect(started?.request.params).toEqual([
+      { name: ":id", value: { type: "i64", value: "42" } },
+    ]);
+    tab = useQueriesStore.getState().tabs.find((item) => item.id === first);
+    expect(tab?.parameterPrompt).toBeNull();
+  });
+});

@@ -21,7 +21,7 @@ use crate::models::{BatchUpdateRequest, BatchUpdateResult, CellValue};
 use crate::util::encoding::base64_decode;
 
 /// A bound PostgreSQL text-format parameter wrapping a `CellValue`.
-struct PgCellParam<'a>(&'a CellValue);
+pub(crate) struct PgCellParam<'a>(pub(crate) &'a CellValue);
 
 impl fmt::Debug for PgCellParam<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

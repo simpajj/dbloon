@@ -7,32 +7,41 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 use crate::db::cancel::CancelFlag;
+use crate::db::sqlite::update::SqliteCellParam;
 use crate::db::sqlite::value::decode_row;
 use crate::db::DriverOutcome;
 use crate::error::{AppError, ErrorCode};
-use crate::models::query::{QueryEvent, QueryId};
-use crate::models::ColumnMeta;
+use crate::models::query::{QueryEvent, QueryId, QueryParam};
+use crate::models::{CellValue, ColumnMeta};
 use crate::util::batching::BatchBuilder;
+use crate::util::params::{prepare_query, PlaceholderStyle};
 use crate::util::sql::split_statements;
 
 const PROGRESS_HANDLER_OPS: i32 = 1_000;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_query(
     connection: Arc<Mutex<Connection>>,
     interrupt_handle: Arc<InterruptHandle>,
     query_id: QueryId,
     sql: String,
+    params: Option<Vec<QueryParam>>,
     row_cap: u32,
     cancel_requested: CancelFlag,
     sender: mpsc::Sender<QueryEvent>,
 ) -> DriverOutcome {
+    let bound = match prepare_query(&sql, params.as_deref(), PlaceholderStyle::Sqlite) {
+        Ok(bound) => bound,
+        Err(error) => return DriverOutcome::Failed(error),
+    };
     let blocking_sender = sender.clone();
     let result = tokio::task::spawn_blocking(move || {
         run_blocking(
             connection,
             interrupt_handle,
             query_id,
-            sql,
+            bound.sql,
+            bound.values,
             row_cap,
             cancel_requested,
             blocking_sender,
@@ -54,6 +63,7 @@ fn run_blocking(
     interrupt_handle: Arc<InterruptHandle>,
     query_id: QueryId,
     sql: String,
+    values: Vec<CellValue>,
     row_cap: u32,
     cancel_requested: CancelFlag,
     sender: mpsc::Sender<QueryEvent>,
@@ -80,6 +90,7 @@ fn run_blocking(
         &interrupt_handle,
         &query_id,
         &sql,
+        &values,
         row_cap,
         &cancel_requested,
         &sender,
@@ -96,6 +107,7 @@ fn execute_inner(
     interrupt_handle: &Arc<InterruptHandle>,
     query_id: &str,
     sql: &str,
+    values: &[CellValue],
     row_cap: u32,
     cancel_requested: &Arc<AtomicBool>,
     sender: &mpsc::Sender<QueryEvent>,
@@ -175,7 +187,8 @@ fn execute_inner(
     }
 
     let readonly = statement.readonly();
-    let mut rows = match statement.query([]) {
+    let params: Vec<SqliteCellParam<'_>> = values.iter().map(SqliteCellParam).collect();
+    let mut rows = match statement.query(rusqlite::params_from_iter(params)) {
         Ok(rows) => rows,
         Err(error) => {
             if is_interrupt_error(&error) && cancel_requested.load(Ordering::SeqCst) {

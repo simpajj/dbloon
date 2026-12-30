@@ -6,10 +6,17 @@ import type {
   ExportFormat,
   QueryEvent,
   QueryExportResult,
+  QueryParam,
   QueryRequest,
   WorkspaceTab,
 } from "../bindings";
-import type { QueryTab, ResultView, StagedInsertRow } from "../types/ui";
+import type {
+  ParameterPromptState,
+  QueryTab,
+  ResultView,
+  StagedInsertRow,
+} from "../types/ui";
+import type { ParameterInput } from "../utils/params";
 import type { ExplainPlan } from "../utils/explain";
 import { generateUuidV4 } from "../utils/uuid";
 import {
@@ -72,6 +79,8 @@ function createTabData(
     resultView: "results",
     runKind: null,
     explainAnalyze: true,
+    parameterValues: {},
+    parameterPrompt: null,
     exportState: null,
   };
 }
@@ -109,6 +118,8 @@ function tabFromWorkspace(saved: WorkspaceTab): QueryTab {
     resultView: "results",
     runKind: null,
     explainAnalyze: true,
+    parameterValues: {},
+    parameterPrompt: null,
     exportState: null,
   };
 }
@@ -164,7 +175,17 @@ export type QueriesState = {
   ) => void;
   clearQuickFilter: (tabId: string) => void;
 
-  beginQuery: (tabId: string, sql: string) => QueryExecutionStart | null;
+  openParameterPrompt: (tabId: string, prompt: ParameterPromptState) => void;
+  closeParameterPrompt: (tabId: string) => void;
+  setTabParameterValues: (
+    tabId: string,
+    values: Record<string, ParameterInput>,
+  ) => void;
+  beginQuery: (
+    tabId: string,
+    sql: string,
+    params?: QueryParam[] | null,
+  ) => QueryExecutionStart | null;
   beginExplain: (tabId: string, explainSql: string) => QueryExecutionStart | null;
   completeExplain: (tabId: string, queryId: string, plan: ExplainPlan) => void;
   applyEvent: (tabId: string, event: QueryEvent) => void;
@@ -448,7 +469,32 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     }));
   },
 
-  beginQuery: (tabId, sql) => {
+  openParameterPrompt: (tabId, prompt) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.parameterPrompt === prompt ? tab : { ...tab, parameterPrompt: prompt },
+      ),
+    }));
+  },
+
+  closeParameterPrompt: (tabId) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.parameterPrompt === null ? tab : { ...tab, parameterPrompt: null },
+      ),
+    }));
+  },
+
+  setTabParameterValues: (tabId, values) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => ({
+        ...tab,
+        parameterValues: { ...tab.parameterValues, ...values },
+      })),
+    }));
+  },
+
+  beginQuery: (tabId, sql, params = null) => {
     const state = get();
     const tab = state.tabs.find((item) => item.id === tabId);
     if (!tab || tab.running || tab.connectionId === null) return null;
@@ -459,6 +505,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
       databaseName: tab.databaseName,
       sql,
       rowCap: null,
+      params: params ?? null,
     };
     set((current) => ({
       tabs: mapTab(current.tabs, tabId, (item) => ({
@@ -479,6 +526,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         reviewOpen: false,
         explain: null,
         resultView: "results",
+        parameterPrompt: null,
         exportState: null,
       })),
     }));
@@ -496,6 +544,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
       databaseName: tab.databaseName,
       sql: explainSql,
       rowCap: null,
+      params: null,
     };
     set((current) => ({
       tabs: mapTab(current.tabs, tabId, (item) => ({

@@ -34,7 +34,7 @@ src-tauri/src/
 │   ├── connection.rs            # ConnectionConfig, DbDriver, SslMode, ConnectionInfo, ...
 │   ├── schema.rs                # SchemaNode, SchemaNodeKind, ColumnMeta, RelationInfo, ForeignKeyMeta
 │   ├── value.rs                 # CellValue and constructors / decimal & base64 helpers
-│   ├── query.rs                 # QueryRequest, QueryBatch, QueryEvent, QueryStats, limits
+│   ├── query.rs                 # QueryRequest, QueryParam, QueryBatch, QueryEvent, QueryStats, limits
 │   ├── update.rs                # BatchUpdateRequest + RowUpdate/RowInsert/RowDelete + Result
 │   ├── history.rs               # QueryHistoryEntry, HistoryStatus
 │   ├── export.rs                # ExportFormat, QueryExportResult
@@ -83,7 +83,9 @@ src-tauri/src/
 └── util/
     ├── mod.rs
     ├── batching.rs              # Row-count / soft-byte-size batch policy
-    └── encoding.rs              # Base64, canonical decimal strings, finite-float guard
+    ├── encoding.rs              # Base64, canonical decimal strings, finite-float guard
+    ├── params.rs                # Placeholder binding resolution + driver placeholder rewriting
+    └── sql.rs                   # Single-statement splitting, lexing, placeholder/dollar-quote scanning
 ```
 
 Notes:
@@ -122,7 +124,7 @@ src/
 │   ├── tableExports.ts          # Full-table export job/toast lifecycle
 │   ├── workbooks.ts             # Connection-independent workbooks + saved queries
 │   ├── readOnlyGuard.ts         # Pending read-only confirmation prompt state (Run Anyway / Cancel)
-│   └── queries.ts               # Query tabs (custom title, connection, database, workbook link), in-flight status, result state, staged edits/inserts/deletes, explain plans, export state
+│   └── queries.ts               # Query tabs (custom title, connection, database, workbook link), in-flight status, result state, staged edits/inserts/deletes, explain plans, parameter prompt/values, export state
 │
 ├── hooks/
 │   ├── useQueryExecution.ts     # Starts a query/explain, consumes events, invokes cancel
@@ -138,7 +140,7 @@ src/
 │   ├── layout/                  # App shell, split panes, tabs
 │   ├── connections/             # Connection dialog/list (no password persistence)
 │   ├── schema/                  # Schema tree + sidebar database switcher, ExportTableModal, TableExportToasts
-│   ├── editor/                  # SQL editor, selection/cursor statement extraction, Explain/Format triggers, database switcher
+│   ├── editor/                  # SQL editor, selection/cursor statement extraction, Explain/Format triggers, parameter prompt modal, database switcher
 │   ├── workbooks/               # Workbooks sidebar panel + Save to Workbook modal
 │   ├── results/                 # Virtualized grid, quick-filter bar, inline editor, commit modal, inspector, FK peek drawer, explain tree, export toolbar
 │   └── common/                  # Buttons, dialogs, spinners, error banner, QuickSwitcher modal
@@ -149,6 +151,7 @@ src/
 │   ├── copySql.ts               # Dialect-aware SQL literal/INSERT/UPDATE/WHERE/IN formatters
 │   ├── formatSql.ts             # SQL formatter wrapper (PostgreSQL/SQLite dialects, graceful fallback)
 │   ├── sql.ts                   # Quote identifiers, determine statement at cursor/selection
+│   ├── params.ts                # Detect :name/$N placeholders; parameter input validation/conversion
 │   ├── editability.ts           # Conservative single-table SELECT + PK mapping analysis
 │   ├── foreignKeys.ts           # FK column lookup, target labels, lossless lookup SELECT builder
 │   ├── edits.ts                 # Staged edit helpers, cell validation, SQL diff preview
@@ -501,6 +504,13 @@ pub type QueryId = String;
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct QueryParam {
+    pub name: String,                // canonical placeholder token: ":name" or "$1"
+    pub value: CellValue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct QueryRequest {
     pub query_id: QueryId,
     pub connection_id: ConnectionId,
@@ -509,6 +519,8 @@ pub struct QueryRequest {
     pub sql: String,                 // exactly one SQL statement
     #[serde(default)]
     pub row_cap: Option<u32>,        // None = default; Some(0) = invalid; clamped to max
+    #[serde(default)]
+    pub params: Option<Vec<QueryParam>>, // None = leave SQL untouched (backward compatible)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -555,12 +567,18 @@ pub enum QueryEvent {
 ```ts
 export type QueryId = string;
 
+export type QueryParam = {
+  name: string; // canonical placeholder token: ":name" or "$1"
+  value: CellValue;
+};
+
 export type QueryRequest = {
   queryId: QueryId;
   connectionId: ConnectionId;
   databaseName: string | null;
   sql: string;
-  rowCap?: number | null;
+  rowCap: number | null;
+  params: QueryParam[] | null;
 };
 
 export type QueryBatch = {
@@ -595,6 +613,13 @@ Event contract:
 - `rowsAffected` is a decimal string when the driver reports an affected-row count for a completed statement (including completed `UPDATE ... RETURNING`). It is `null` for ordinary row-returning queries (`SELECT`), for `DDL` where no count applies (SQLite reports `"0"` for many DDL statements; that is allowed), and whenever the statement is canceled or aborted by the row cap.
 - For non-row statements, `started` is emitted with `columns: []`.
 - `QueryBatch.queryId` matches the enclosing query; the channel carries events for one query only.
+
+**Parameter binding contract.**
+
+- `QueryRequest.params` defaults to `None`/`null`; when absent, SQL is passed through untouched. This preserves full backward compatibility for parameter-free queries and `EXPLAIN`.
+- Placeholders are detected only outside single-quoted strings, double-quoted/backtick identifiers, `--` line comments, nested `/* */` block comments, and PostgreSQL `$$`/`$tag$` dollar-quoted bodies. Supported syntax is named `:name` (`[A-Za-z_][A-Za-z0-9_]*`) and PostgreSQL-style positional `$N` (1-based). PostgreSQL `::type` casts, `:=` assignments, SQLite time literals such as `'12:30:00'`, and `:name` inside comments/strings/dollar bodies are not parameters.
+- The frontend reports unique placeholders in first-appearance order as canonical tokens (`:name`, `$1`). `QueryParam.name` must match that token exactly; bindings are matched by token (not by array order), and each unique placeholder must have exactly one binding. Missing, duplicate, unknown, or invalid bindings reject the request with `invalidRequest` before execution. Bind values are lossless `CellValue`s: `i64` must be a parseable signed 64-bit decimal string, `f64` must be finite, `bytes` must be valid base64.
+- The backend rewrites every placeholder occurrence to driver-native syntax: PostgreSQL `$1`, `$2`, ... (repeated named placeholders share one slot) bound with `tokio-postgres` text-format `ToSql` parameters through the extended protocol; SQLite `?1`, `?2`, ... bound with `rusqlite::params_from_iter` and `SqliteCellParam`. User values are never interpolated into SQL text. Query history records the original SQL with placeholders.
 
 Limits (backend constants; `models/query.rs`):
 
@@ -1294,7 +1319,7 @@ pub struct AppState {
 
 1. `commands/query.rs` validates the request and resolves the session.
 2. The session waits (bounded to 5s) for any brief in-flight schema operation, then claims its in-flight query slot (else `connectionBusy` if another user query is running), registers the `QueryId` in `active_queries` with driver cancel info, and starts the driver operation. The registry entry is guarded by RAII cleanup. On the frontend, `runQueryExecute`/`runQueryExplain` also await the per-`(connectionId, database)` schema queue (`waitForSchemaOperations`) before firing `query_execute`, so sidebar expansion/column and relation-info lookups do not overlap a user query.
-3. The driver prepares exactly one SQL statement. Multiple statements, empty SQL, or parse errors fail the query (`invalidRequest` or `queryFailed` as appropriate) before execution.
+3. The driver prepares exactly one SQL statement. Multiple statements, empty SQL, or parse errors fail the query (`invalidRequest` or `queryFailed` as appropriate) before execution. If `QueryRequest.params` is provided, the driver resolves and rewrites `:name` / `$N` placeholders into driver-native bound parameters before preparation (see §6.18).
 4. Before executing a row-returning PostgreSQL statement, the decoder classifies every output OID: supported OIDs use strict decoders, and unrecognized OIDs (ranges, composites, extension types such as `citext`, `ltree`, `vector`) are decoded from PostgreSQL text-format output into `CellValue::Text`. Preparation and execution are never failed just because an OID is unknown. Column metadata is emitted in `Started`.
 5. Execution begins. Decoded rows accumulate in `batching.rs`; when the batch reaches 256 rows or the soft 1 MiB estimated payload target (and at least one row is present), the batch is emitted via the internal bounded mpsc channel. The bridge task forwards it with `Channel::send`.
 6. The query completes normally, is cancelled, hits the row cap, or errors. After emitting the terminal event, the driver releases the statement/connection state and the RAII guard removes the query ID and clears the session's busy slot.
@@ -1449,6 +1474,14 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 **Editor integration (`components/editor/SqlEditor.tsx`).** The toolbar has a compact `Format` button, `⌘⇧F` is bound in the CodeMirror keymap and app action routing (Query menu `Format SQL`), and all paths funnel through a local `createActionGate` so the native menu event and keybinding cannot double-format. With a non-empty selection the selected text is formatted; otherwise the entire editor buffer is formatted. A successful result replaces exactly the selected range or full document in one CodeMirror transaction (preserving selection over the formatted range when a selection was active), so one `⌘Z` undoes the whole format. Parse/format failures leave the document untouched and show a dismissible, auto-hiding inline alert in the editor.
 
+### 6.18 User-supplied parameter binding (`:name` / `$1`)
+
+**Detection (`utils/params.ts`, `util/sql.rs`).** `detectParameters(sql)` scans the single statement with the same lexer rules as statement extraction, skipping strings, quoted identifiers, line/nested block comments, and PostgreSQL dollar-quoted bodies; it ignores `::` casts and `:=` assignments. It returns ordered, deduplicated named `:name` and positional `$1` placeholders as `{ kind, token }` descriptors (`token` is the canonical `QueryParam.name`). Rust mirrors the scanner (`find_placeholders` / `placeholder_occurrences`) so frontend and backend agree on placeholder sets; Rust validates missing/duplicate/unknown/invalid bindings before claiming a connection query slot.
+
+**Prompt UI (`components/editor/ParameterPromptModal.tsx`, `stores/queries.ts`, `hooks/useQueryExecution.ts`).** When `runQueryExecute` (from Run or `⌘↵`) detects parameters and no bindings were supplied, it opens a compact modal instead of executing. Each placeholder has a type selector (`Text`, `Integer`, `Decimal/Float`, `Boolean`, `NULL`, `JSON`) and a value input. `Integer` stays lossless via `BigInt` validation/range check and sends `CellValue::I64` as a canonical decimal string (never JS `Number()`); `Decimal/Float` sends a finite `f64`; `Boolean`, `NULL`, `Text`, and `JSON` map to their `CellValue` variants. Inputs pre-fill from `QueryTab.parameterValues`, an in-memory per-tab map keyed by placeholder token that is updated on submit, so re-running a workbook query or the same tab keeps last-used values. `Enter` validates and runs; `Esc` (or Cancel) closes the prompt without executing. `EXPLAIN` and parameter-free statements do not prompt. On submit the modal closes, saves the tab's values, and re-enters `runQueryExecute` with `QueryParam[]` so read-only confirmation, connection/database targeting, cancellation, history, and streaming events follow the normal query path unchanged.
+
+**Execution.** `QueryRequest.params` carries `QueryParam { name, value }` where `name` is the canonical token (`:name` or `$1`) and `value` is a lossless `CellValue`. `util/params.rs::prepare_query` validates the binding set and rewrites every placeholder occurrence to sequential driver slots in first-appearance order (`$1…` for PostgreSQL, `?1…` for SQLite); repeated `:name` occurrences share one slot. PostgreSQL binds values via `PgCellParam` (text-format `ToSql`) in `client.query_raw` extended protocol; SQLite binds `SqliteCellParam` via `rusqlite::params_from_iter`. Values are never string-interpolated. Parameterized PostgreSQL queries use extended-protocol binary results; unsupported output OIDs fall back to UTF-8 text decoding, while parameter-free queries keep the existing simple-query text fallback. `params: None` leaves SQL byte-for-byte untouched.
+
 ## 7. Data-safety invariants to test
 
 - `CellValue` serialization tests: `INT8::MAX`/`MIN`, arbitrary-precision `NUMERIC`, SQLite `i64::MAX`/`MIN` must appear as JSON **strings** inside tagged cells, never JSON numbers.
@@ -1475,18 +1508,19 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 - Copy-As SQL tests: lossless literal encoding (`i64::MAX`/`i64::MIN` exact decimals, raw `json`, `''` escaping, PostgreSQL vs SQLite `bool`/`bytes`), schema-qualified/placeholder table names, single-row and multi-row `INSERT`, primary-key and fallback `UPDATE`, exact-row `WHERE` with `IS NULL` and `OR`, and deduplicated `IN (...)` with `NULL` handling.
 - Foreign-key tests: SQLite integration tests verify `PRAGMA foreign_key_list` target table/columns (composite pairs, implicit target PK, quoted identifiers, case-insensitive table lookup); frontend tests cover FK column lookup/mapping, per-scope cache isolation/invalidation, and literal-safe lookup SQL generation including `i64::MAX`, escaped strings/identifiers, dialect booleans, and `NULL`.
 - macOS polish tests: menu action id ↔ serialization round-trips, menu event payload parsing, keyboard-to-action mapping, per-action duplicate suppression, window geometry clamping/recentering for disconnected monitors and corrupt-state rejection, and `ConnectionManager::shutdown` cancelling an active query and closing all sessions idempotently.
+- Parameter binding tests: frontend `utils/params.ts` covers named `:param`, positional `$1`, deduplication/order, and ignoring `::cast`, `:=`, strings, comments, quoted identifiers, and dollar quotes; Rust unit tests cover placeholder scanning/rewriting and binding validation; SQLite integration tests execute parameterized queries with `i64::MAX`, `NULL`, and quote-containing text, verifying `:name` inside string literals/comments is ignored and missing bindings reject with `invalidRequest`.
 
 ## 8. Out of scope
 
 - Keychain migration/export and saved SQL files. Connection management persists non-secret metadata as JSON and saves passwords in the macOS Keychain. Query history is local-only (no sync, export of history, or saved-query library), and the Quick Switcher searches only the currently loaded schema trees and local recent history.
-- Multi-statement script execution, parser-based statement splitting, and arbitrary user-supplied parameter binding from the editor UI. Inline editing supports only simple single-table `SELECT`s (no row insert/delete, no binary-cell editing, and no free-form DML builder). EXPLAIN viewing runs through the existing single-statement query pipeline (PostgreSQL JSON plans and SQLite `EXPLAIN QUERY PLAN`); server-side plan management, plan comparison/diffing, and cost-model rewriting remain out of scope.
+- Multi-statement script execution, parser-based statement splitting, and placeholder syntax beyond `:name` / `$N` (e.g. SQLite `?`/`@name` prompt bindings). Inline editing supports only simple single-table `SELECT`s (no row insert/delete, no binary-cell editing, and no free-form DML builder). EXPLAIN viewing runs through the existing single-statement query pipeline (PostgreSQL JSON plans and SQLite `EXPLAIN QUERY PLAN`); server-side plan management, plan comparison/diffing, and cost-model rewriting remain out of scope.
 - Binary-format decoding of PostgreSQL types outside the strict decoder set (these use the text-format fallback to `CellValue::Text` in v1).
 - SQLite attached databases, WAL checkpoint management, and non-local filesystems. Cross-platform packaging and auto-update infrastructure are out of scope; macOS `.app`/`.dmg` packaging, signing, and notarization are documented in `PACKAGING.md`.
 - Streaming `COPY`, notices/listeners, and server-side cursors. Streaming export is client-side CSV/JSON/JSONL only (no scheduled/background export queue or resumable downloads).
 
 ## 9. Current implementation
 
-- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite, streaming `QueryEvent` batches, per-connection cancellation, schema introspection, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
-- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting, connection management with environment badges and read-only guardrails, Keychain-backed credential prompts, lazy per-database schema browsing, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, a per-tab column quick-filter bar with cached-column suggestions, persistent tabs, workbooks, and a native macOS menu bar.
+- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite with user-supplied lossless parameter binding (`:name` / `$N`), streaming `QueryEvent` batches, per-connection cancellation, schema introspection, foreign-key metadata introspection, safe atomic batch writes (INSERT/UPDATE/DELETE), local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
+- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing, schema autocomplete, and SQL formatting, a virtualized results grid with lossless cell formatting, connection management with environment badges and read-only guardrails, Keychain-backed credential prompts, lazy per-database schema browsing, inline cell editing with review and atomic commit, foreign-key jump/inline peek navigation, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, a per-tab column quick-filter bar with cached-column suggestions, parameter prompt with per-tab last-used values, persistent tabs, workbooks, and a native macOS menu bar.
 - **Desktop integration:** macOS menu actions and shortcuts, persisted window geometry, graceful shutdown that cancels active work, and `.app`/`.dmg` packaging documented in `PACKAGING.md`.
-- **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, schema introspection, mixed atomic batch INSERT/UPDATE/DELETE writes and rollback, read-only rejection, history, export, workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, editability, quick-filter SQL rewriting/validation, staged edits/inserts/deletes, mixed SQL diff previews, Copy-as SQL, SQL formatting (PostgreSQL/SQLite dialects, dollar-quoted bodies, placeholders, graceful fallback), EXPLAIN parsing, quick switcher, export flows, tabs, and workbooks.
+- **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, parameter binding/rewriting, schema introspection, mixed atomic batch INSERT/UPDATE/DELETE writes and rollback, read-only rejection, history, export, workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, parameter detection/input conversion, editability, quick-filter SQL rewriting/validation, staged edits/inserts/deletes, mixed SQL diff previews, Copy-as SQL, SQL formatting (PostgreSQL/SQLite dialects, dollar-quoted bodies, placeholders, graceful fallback), EXPLAIN parsing, quick switcher, export flows, tabs, and workbooks.

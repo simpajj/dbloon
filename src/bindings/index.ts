@@ -21,6 +21,7 @@ export type { QueryBatch } from "./QueryBatch";
 export type { QueryExportResult } from "./QueryExportResult";
 export type { QueryHistoryEntry } from "./QueryHistoryEntry";
 export type { QueryEvent } from "./QueryEvent";
+export type { QueryParam } from "./QueryParam";
 export type { QueryRequest } from "./QueryRequest";
 export type { QueryStats } from "./QueryStats";
 export type { RelationInfo } from "./RelationInfo";

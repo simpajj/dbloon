@@ -180,6 +180,7 @@ export function ForeignKeyPeek({
             databaseName: target.databaseName,
             sql,
             rowCap: 1,
+            params: null,
           };
           let columns: ColumnMeta[] = [];
           const rows: CellValue[][] = [];

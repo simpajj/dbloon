@@ -17,6 +17,7 @@ pub use connection::{
     DbDriver, SslMode,
 };
 pub use export::{ExportFormat, QueryExportResult};
+pub use query::QueryParam;
 pub use history::{HistoryStatus, QueryHistoryEntry};
 pub use schema::{
     ColumnMeta, ForeignKeyMeta, NodeId, RelationInfo, SchemaNode, SchemaNodeKind,
