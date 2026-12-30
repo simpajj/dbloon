@@ -132,6 +132,7 @@ mod tests {
                     path: db_path.to_string_lossy().into_owned(),
                     read_only: false,
                     create_if_missing: true,
+                    environment: crate::models::ConnectionEnvironment::None,
                 },
                 None,
             )

@@ -209,6 +209,32 @@ describe("primary-key editability resolution", () => {
     if (!viewResult.editable) expect(viewResult.reason).toMatch(/base tables/i);
   });
 
+  it("disables inline editing when the connection is marked read-only", () => {
+    const result = resolveEditability(
+      "SELECT * FROM users",
+      resultColumns(["id", "email", "name"]),
+      users,
+      "postgres",
+      true,
+    );
+    expect(result.editable).toBe(false);
+    if (!result.editable) {
+      expect(result.reason).toBe("Connection is marked read-only");
+    }
+
+    const tableOnly = resolveTableEditability(
+      { schema: null, table: "users", alias: null, items: [{ kind: "star", qualifier: null }] },
+      resultColumns(["id", "email", "name"]),
+      users,
+      "postgres",
+      true,
+    );
+    expect(tableOnly.editable).toBe(false);
+    if (!tableOnly.editable) {
+      expect(tableOnly.reason).toBe("Connection is marked read-only");
+    }
+  });
+
   it("rejects duplicate source columns and result/column mapping mismatches", () => {
     const duplicate = resolveEditability(
       "SELECT id, id FROM users",

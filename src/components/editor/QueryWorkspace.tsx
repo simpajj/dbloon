@@ -12,6 +12,11 @@ import {
   tabDisplayTitle,
 } from "../../utils/tabs";
 import { selectedSidebarDatabase } from "../../utils/databaseSelection";
+import {
+  connectionEnvironment,
+  environmentPresentation,
+  isAlertEnvironment,
+} from "../../utils/environment";
 import { saveLinkedWorkbookTab } from "../../utils/workbookSave";
 
 export function QueryWorkspace() {
@@ -146,6 +151,9 @@ export function QueryWorkspace() {
               config?.name ?? null,
               connected,
             );
+            const environment = connectionEnvironment(config);
+            const environmentView = environmentPresentation(environment);
+            const alertEnvironment = isAlertEnvironment(environment);
             const linked = !!(tab.workbookId && tab.workbookQueryId);
             const workbookDirty =
               linked &&
@@ -162,10 +170,14 @@ export function QueryWorkspace() {
                 draggable={!isRenaming}
                 className={`group flex h-8 min-w-[130px] max-w-[260px] cursor-default select-none items-center gap-1.5 border-r border-border px-2.5 text-[11.5px] ${
                   active
-                    ? "bg-bg text-fg shadow-[inset_0_2px_0_var(--accent)]"
+                    ? alertEnvironment
+                      ? `bg-bg text-fg ${environmentView.tabTopBorderClass}`
+                      : "bg-bg text-fg shadow-[inset_0_2px_0_var(--accent)]"
                     : "text-muted hover:bg-[var(--hover)] hover:text-fg"
                 }`}
                 title={`${displayTitle} · ${badge.label}${
+                  environment !== "none" ? ` · ${environmentView.label}` : ""
+                }${config?.readOnly ? " · read-only" : ""}${
                   badge.disconnected ? " (disconnected)" : ""
                 }`}
                 onClick={() => setActiveTab(tab.id)}
@@ -230,6 +242,14 @@ export function QueryWorkspace() {
                     {displayTitle}
                   </span>
                 )}
+                {alertEnvironment ? (
+                  <span
+                    className={`shrink-0 rounded-[3px] border px-1 py-[0.5px] text-[8px] font-semibold uppercase tracking-[0.06em] ${environmentView.pillClass}`}
+                    title={`${environmentView.label} environment`}
+                  >
+                    {environmentView.shortLabel ?? environmentView.label}
+                  </span>
+                ) : null}
                 {linked ? (
                   <span
                     className={`h-1.5 w-1.5 shrink-0 rounded-full ${

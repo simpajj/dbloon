@@ -2,6 +2,7 @@ import { useMemo, useState, type FormEvent, type ReactNode } from "react";
 import type {
   AppError,
   ConnectionConfig,
+  ConnectionEnvironment,
   ConnectionTestResult,
   SslMode,
 } from "../../bindings";
@@ -31,6 +32,8 @@ function defaultPostgres(id: string, name: string): ConnectionConfig {
     sslMode: "prefer",
     sslRootCertPath: null,
     connectTimeoutMs: 5000,
+    environment: "none",
+    readOnly: false,
   };
 }
 
@@ -42,6 +45,7 @@ function defaultSqlite(id: string, name: string): ConnectionConfig {
     path: "",
     readOnly: false,
     createIfMissing: true,
+    environment: "none",
   };
 }
 
@@ -95,12 +99,28 @@ function ConnectionDialogForm({
     if (draft.driver === driver) return;
     setDraft(
       driver === "postgres"
-        ? defaultPostgres(draft.id, draft.name)
-        : defaultSqlite(draft.id, draft.name),
+        ? { ...defaultPostgres(draft.id, draft.name), environment: draft.environment }
+        : { ...defaultSqlite(draft.id, draft.name), environment: draft.environment },
     );
     setTestResult(null);
     setTestError(null);
     setError(null);
+  };
+
+  const setEnvironment = (environment: ConnectionEnvironment) => {
+    setDraft((current) => ({ ...current, environment }));
+  };
+
+  const setReadOnlyGuardrail = (readOnly: boolean) => {
+    setDraft((current) =>
+      current.driver === "sqlite"
+        ? {
+            ...current,
+            readOnly,
+            createIfMissing: readOnly ? false : current.createIfMissing,
+          }
+        : { ...current, readOnly },
+    );
   };
 
   const handleTest = async () => {
@@ -203,6 +223,22 @@ function ConnectionDialogForm({
             autoFocus
             spellCheck={false}
           />
+        </Field>
+
+        <Field label="Environment">
+          <select
+            className="input"
+            value={draft.environment}
+            onChange={(event) =>
+              setEnvironment(event.target.value as ConnectionEnvironment)
+            }
+            disabled={busy}
+          >
+            <option value="none">None</option>
+            <option value="local">Local</option>
+            <option value="staging">Staging</option>
+            <option value="production">Production</option>
+          </select>
         </Field>
 
         {draft.driver === "postgres" ? (
@@ -331,36 +367,40 @@ function ConnectionDialogForm({
             </Field>
             <div className="grid grid-cols-[96px_minmax(0,1fr)] items-start gap-2">
               <span />
-              <div className="space-y-1.5">
-                <label className="flex items-center gap-2 text-[12px]">
-                  <input
-                    type="checkbox"
-                    checked={draft.readOnly}
-                    onChange={(event) =>
-                      setDraft({
-                        ...draft,
-                        readOnly: event.target.checked,
-                        createIfMissing: event.target.checked ? false : draft.createIfMissing,
-                      })
-                    }
-                  />
-                  Open read-only
-                </label>
-                <label className="flex items-center gap-2 text-[12px]">
-                  <input
-                    type="checkbox"
-                    checked={draft.createIfMissing}
-                    onChange={(event) =>
-                      setDraft({ ...draft, createIfMissing: event.target.checked })
-                    }
-                    disabled={draft.readOnly}
-                  />
-                  Create file if missing
-                </label>
-              </div>
+              <label className="flex items-center gap-2 text-[12px]">
+                <input
+                  type="checkbox"
+                  checked={draft.createIfMissing}
+                  onChange={(event) =>
+                    setDraft({ ...draft, createIfMissing: event.target.checked })
+                  }
+                  disabled={draft.readOnly}
+                />
+                Create file if missing
+              </label>
             </div>
           </>
         )}
+
+        <div className="grid grid-cols-[96px_minmax(0,1fr)] items-start gap-2">
+          <span />
+          <div className="space-y-1">
+            <label className="flex items-center gap-2 text-[12px]">
+              <input
+                type="checkbox"
+                checked={draft.readOnly}
+                onChange={(event) => setReadOnlyGuardrail(event.target.checked)}
+                disabled={busy}
+              />
+              Read-only guardrail
+            </label>
+            <p className="text-[10px] leading-snug text-faint">
+              {draft.driver === "postgres"
+                ? "Disables inline edits, requires confirmation for mutating SQL, and sets the PostgreSQL session read-only."
+                : "Opens the SQLite file read-only; inline edits are disabled and writes are rejected."}
+            </p>
+          </div>
+        </div>
 
         {error ? (
           <div className="rounded-[6px] border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11px] text-danger">

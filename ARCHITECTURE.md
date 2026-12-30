@@ -121,6 +121,7 @@ src/
 │   ├── schemaTree.ts            # Lazy per-(connectionId, databaseName) tree/column cache, sidebar DB selection, relation-info cache
 │   ├── tableExports.ts          # Full-table export job/toast lifecycle
 │   ├── workbooks.ts             # Connection-independent workbooks + saved queries
+│   ├── readOnlyGuard.ts         # Pending read-only confirmation prompt state (Run Anyway / Cancel)
 │   └── queries.ts               # Query tabs (custom title, connection, database, workbook link), in-flight status, result state, staged edits, explain plans, export state
 │
 ├── hooks/
@@ -150,6 +151,8 @@ src/
 │   ├── edits.ts                 # Staged edit helpers, cell validation, SQL diff preview
 │   ├── explain.ts               # EXPLAIN SQL wrappers + PostgreSQL/SQLite plan parsers
 │   ├── exportTable.ts           # Quoted export SELECT builder/validation + filename helper
+│   ├── environment.ts           # Environment labels, derived colors, alert badges
+│   ├── readOnlyGuard.ts         # Read-only connection classification + statement confirmation rule
 │   └── quickSwitcher.ts         # Loaded relation flattening, token matching, SQL snippets
 │
 └── types/
@@ -196,6 +199,17 @@ pub enum DbDriver {
     Sqlite,
 }
 
+/// Environment tag for a saved connection; legacy files default to `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionEnvironment {
+    #[default]
+    None,
+    Local,
+    Staging,
+    Production,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum SslMode {
@@ -219,13 +233,19 @@ pub enum ConnectionConfig {
         ssl_mode: SslMode,
         ssl_root_cert_path: Option<String>, // PEM file; required for verify* with a private CA
         connect_timeout_ms: u64,
+        #[serde(default)]
+        environment: ConnectionEnvironment, // defaults to None for legacy connections.json
+        #[serde(default)]
+        read_only: bool,                    // guardrail: blocks inline edits, confirms mutating SQL, sets PG session read-only
     },
     Sqlite {
         id: ConnectionId,
         name: String,
         path: String,                       // absolute path to the database file
-        read_only: bool,
+        read_only: bool,                    // driver-level SQLITE_OPEN_READ_ONLY + guardrail
         create_if_missing: bool,            // ignored/rejected when read_only is true
+        #[serde(default)]
+        environment: ConnectionEnvironment, // defaults to None for legacy connections.json
     },
 }
 
@@ -252,6 +272,7 @@ pub struct ConnectionTestResult {
 export type ConnectionId = string;
 
 export type DbDriver = "postgres" | "sqlite";
+export type ConnectionEnvironment = "none" | "local" | "staging" | "production";
 export type SslMode = "disable" | "prefer" | "require" | "verifyCa" | "verifyFull";
 
 export type ConnectionConfig =
@@ -266,14 +287,17 @@ export type ConnectionConfig =
       sslMode: SslMode;
       sslRootCertPath: string | null;
       connectTimeoutMs: number;
+      environment: ConnectionEnvironment;
+      readOnly: boolean; // read-only guardrail
     }
   | {
       driver: "sqlite";
       id: ConnectionId;
       name: string;
       path: string;
-      readOnly: boolean;
+      readOnly: boolean; // driver-level read-only + guardrail
       createIfMissing: boolean;
+      environment: ConnectionEnvironment;
     };
 
 export type ConnectionInfo = {
@@ -290,6 +314,8 @@ export type ConnectionTestResult = {
   latencyMs: number;
 };
 ```
+
+`environment` defaults to `"none"` and `readOnly` (PostgreSQL guardrail) defaults to `false` via `#[serde(default)]`, so legacy `connections.json` files without those keys load cleanly. Environment colors are derived in the UI (production red/rose, staging amber, local emerald) rather than persisted as a separate color field. `ConnectionInfo.readOnly` reflects either SQLite's driver-level flag or the PostgreSQL guardrail flag.
 
 **Passwords are not part of `ConnectionConfig`.** Saved connection metadata (non-secret fields) is persisted as JSON in the Tauri app config directory (`connections.json`). PostgreSQL passwords are stored in the macOS Keychain via the `keyring` crate, keyed by the connection UUID, and are supplied separately to `save_connection` / `test_connection`; they are never returned to the frontend, logged, or written to the metadata JSON. A missing password is allowed (e.g. trust auth); an unsaved test can supply `passwordOverride`. `KeyringCredentialStore` keeps a per-process in-memory cache keyed by connection UUID: a successful Keychain read seeds the cache (so connect/test/reconnect flows in one app run do not re-open the Keychain for that connection), and a successful save updates it directly (so connecting right after saving does not read the Keychain back). Deletes remove the cached entry. The cache is never persisted; each new app process reads the Keychain again on first use. On ad-hoc signed development builds macOS may still show its Keychain authorization dialog on that first read after a rebuild because the binary's code signature/ACL no longer matches the existing item; signed release builds prompt only until the user grants the app access (e.g. Always Allow).
 
@@ -1028,7 +1054,7 @@ pub fn workbook_reorder_queries(
 | `save_connection` | Creates or updates saved metadata. Empty `id` → generated UUID v4; non-empty must parse as UUID. If `password` is supplied for PostgreSQL it is stored in the Keychain keyed by that UUID; `password: null` preserves an existing saved password; SQLite with a password is `invalidRequest`. Returns the saved config (with generated id if applicable). |
 | `delete_connection` | Idempotent. Closes an active session, removes saved metadata (persisting the JSON change), and deletes the Keychain credential. |
 | `test_connection` | Tests an unsaved/saved config without registering a session or mutating metadata. `passwordOverride` wins; otherwise a stored Keychain password for `config.id` is used. SQLite probing never creates a missing file. Returns server version and latency, or structured `connectionFailed`. |
-| `connect` | Connects a saved connection by id using saved metadata and its Keychain password (if any), then registers the live session. Already connected → returns existing `ConnectionInfo`. Concurrent connect for the same id → `connectionBusy`. SQLite honors `readOnly` / `createIfMissing`. |
+| `connect` | Connects a saved connection by id using saved metadata and its Keychain password (if any), then registers the live session. Already connected → returns existing `ConnectionInfo`. Concurrent connect for the same id → `connectionBusy`. SQLite honors `readOnly` / `createIfMissing` (opening `SQLITE_OPEN_READ_ONLY` when read-only). PostgreSQL sessions opened from a `readOnly`-flagged config execute `SET default_transaction_read_only = on` and report `ConnectionInfo.readOnly = true`. |
 | `disconnect` | Idempotent: closes every live `(connection_id, database)` session for id; saved metadata and credentials remain. No-op for unknown IDs. |
 | `list_databases` | Lists selectable databases: PostgreSQL queries `pg_database` where `datistemplate = false AND datallowconn = true ORDER BY datname`; SQLite returns `["main"]`. Database switching uses a lazily opened/reused session keyed by `(connectionId, databaseName)`, never `USE <db>`. |
 | `workspace_load_tabs` / `workspace_save_tabs` | Loads workspace tabs ordered by `sortOrder`, or atomically replaces all persisted tabs + active tab in `<app-config-dir>/workspace.db`. No result rows are stored. |
@@ -1039,7 +1065,7 @@ pub fn workbook_reorder_queries(
 | `schema_get_relation_info` *(implemented)* | Resolves a catalog relation by `schema` (optional for PostgreSQL search-path visibility; ignored/`main` for SQLite) and `name` with bound catalog parameters. Returns canonical `RelationInfo` with ordered columns and `primaryKey` flags, or `schemaFailed` if the relation does not exist. Returns `connectionBusy` only if the session has an in-flight user query; concurrent schema operations wait on the session's schema mutex. |
 | `query_execute` *(implemented)* | Targets `request.databaseName` if set (lazily opening/reusing that database session), otherwise the connection's configured database; validates and accepts the request, then streams `QueryEvent`s over `on_event`. Returns `Ok(())` after sending the terminal event. **Pre-acceptance failures reject the invoke promise** with `AppError` and emit no events: invalid request (`invalidRequest`), unknown connection (`connectionNotFound`), another user query is already in flight (`connectionBusy`; a query arriving behind a brief schema lookup waits up to 5s before `connectionBusy`), duplicate active `queryId` (`invalidRequest`). SQL/decoder/runtime errors after acceptance are delivered as `QueryEvent::Failed` and the invoke still resolves `Ok(())` once that event is sent. |
 | `query_cancel` *(implemented)* | Requests cancellation for the active query with `queryId`. Returns `true` if an active query was found (including if cancellation was already requested), `false` if no such active query exists (already finished/unknown). Idempotent and safe to race with normal completion. |
-| `execute_batch_update` *(implemented)* | Validates `BatchUpdateRequest`, waits briefly (up to 5s) for an in-flight schema operation, then claims the session's single execution slot (busy with a query/update → `connectionBusy`), rejects read-only connections, and executes one parameterized `UPDATE` per staged row inside one transaction (`BEGIN`/`COMMIT` on PostgreSQL; `rusqlite::Transaction` on SQLite). Each `UPDATE` must affect **exactly 1 row**; 0 or >1 rows, any SQL error, or a commit failure rolls the entire transaction back and returns `AppError` (`queryFailed`). Returns `BatchUpdateResult { rowsUpdated: <decimal string> }`. |
+| `execute_batch_update` *(implemented)* | Validates `BatchUpdateRequest`, waits briefly (up to 5s) for an in-flight schema operation, then claims the session's single execution slot (busy with a query/update → `connectionBusy`), rejects read-only connections (`session.info.readOnly`, covering SQLite's driver flag and PostgreSQL's guardrail), and executes one parameterized `UPDATE` per staged row inside one transaction (`BEGIN`/`COMMIT` on PostgreSQL; `rusqlite::Transaction` on SQLite). Each `UPDATE` must affect **exactly 1 row**; 0 or >1 rows, any SQL error, or a commit failure rolls the entire transaction back and returns `AppError` (`queryFailed`). Returns `BatchUpdateResult { rowsUpdated: <decimal string> }`. |
 | `history_list` *(implemented)* | Returns `QueryHistoryEntry` rows newest-first (`executed_at DESC, id DESC`) from `<app-config-dir>/history.db`. Optional `search` is a case-insensitive substring match over `sql` and `connection_name` (SQL LIKE wildcards escaped literally); optional `connectionId` filters by connection; optional `limit` defaults to 200 and clamps to `1..=5000`. |
 | `history_delete` *(implemented)* | Deletes one history entry by numeric `id`; returns `true` if a row existed and was removed, `false` otherwise. |
 | `history_clear` *(implemented)* | Deletes all history, or only rows for optional `connectionId`; returns the number of removed entries. |
@@ -1177,6 +1203,7 @@ pub struct AppState {
 - Each execution installs a `progress_handler` (every ~1,000 VM instructions) that checks the query's `cancel_requested` atomic and returns `true` to abort when set. `query_cancel` sets the flag and calls `interrupt_handle.interrupt()`, covering both fast VM loops and long-running blocking operations. The race where cancellation arrives just before the first `step()` is closed because the progress handler checks the flag once stepping begins. `SQLITE_INTERRUPT` maps to `Finished { canceled: true }` only when our flag was set.
 - Statements are stepped row by row and batches are sent as they fill; rows are never all buffered in memory first.
 - SQLite read-only connections use `SQLITE_OPEN_READ_ONLY`; writable connections use `SQLITE_OPEN_READ_WRITE` plus `SQLITE_OPEN_CREATE` only when `createIfMissing` is true. No schema/data-changing PRAGMAs are issued implicitly.
+- PostgreSQL connections opened with the `readOnly` guardrail set `default_transaction_read_only = on` on the session at connect time as defense-in-depth. The frontend confirmation guardrail below is still the primary UX because the flag can be changed/overridden by SQL; toggling `readOnly` on an already-open session takes effect after reconnecting (client-side checks update immediately from saved config/session metadata).
 
 ### 6.3 Execution and streaming flow
 
@@ -1303,6 +1330,14 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 **Cross-feature targeting.** The sidebar-selected database (`utils/databaseSelection.ts::selectedSidebarDatabase`) is the target for sidebar relation actions: double-click/quick-preview runs `SELECT * FROM … LIMIT 100` in a new tab with that `databaseName`, and `Export Table Data…` passes it through the modal to `schema_get_relation_info` / `query_export`. `Cmd+T` (and the New Query buttons) default new tabs to the sidebar-selected database. The Quick Switcher flattens all loaded database trees for the active connection, prefixes relation labels with the database when multiple databases are loaded, and opens a relation in its own database. SQL editor autocomplete looks up the cached tree for the active tab's `(connectionId, databaseName)` (resolved to the configured default / `main` when unset) and lazily loads that pair's roots when needed, so metadata from one tab database never leaks into another. On the Rust side, `disconnect`/`delete_connection`/`shutdown` close every lazy `(connection_id, database)` session for the connection and clear each session's schema node registry (`NodeRegistry::clear`) before dropping the session.
 
+### 6.14 Environment / production badges and read-only guardrails
+
+**Connection metadata and UI.** The connection dialog exposes an **Environment** selector (`None`, `Local`, `Staging`, `Production`) and a **Read-only guardrail** toggle. For PostgreSQL the toggle persists `readOnly`; for SQLite it maps to the existing driver-level `readOnly` flag (and forces `createIfMissing = false`). The sidebar connection switcher is a custom listbox that renders a subtle colored dot and pill next to tagged connections (production red/rose, staging amber, local emerald) plus a lock icon for read-only connections. Colors are derived from `environment` in `utils/environment.ts`; no color value is persisted.
+
+**Visual production indicators.** Query tabs bound to a `production` or `staging` connection show a compact `PROD` / `STAGING` pill. The active tab gets a subtle tinted top border using the environment color in place of the default accent line. The editor toolbar shows the same environment pill, adds a compact lock `READ-ONLY` badge when the guardrail is active, and applies a subtle tinted top border for production/staging tabs.
+
+**Editability and execution guardrails.** `useTabEditability` loads the target connection's `readOnly` flag (config or live session) and short-circuits before metadata lookup, returning `{ editable: false, reason: "Connection is marked read-only" }`; `editability.ts::resolveEditability` / `resolveTableEditability` accept the same `connectionReadOnly` flag. Before `runQueryExecute` (and `runQueryExplain` when PostgreSQL `ANALYZE` would execute the statement) sends SQL to a read-only connection, it checks `utils/sql.ts::isReadOnlySql`. Clearly read-only statements (`SELECT`, `SHOW`, `VALUES`, `TABLE`, read-only `WITH`, non-analyze `EXPLAIN`) run normally. Any non-read-only statement (including `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `TRUNCATE`, `CREATE`, `MERGE`, mutating CTEs, `PRAGMA` writes, and `EXPLAIN ANALYZE` over writes) triggers `stores/readOnlyGuard.ts::requestConfirmation`, which renders the app-wide `ReadOnlyConfirmationModalHost` showing the SQL and `Cancel` / `Run Anyway` actions. Cancel leaves the tab and connection untouched; Run Anyway proceeds through the normal single-statement execution path. `ReadOnlyConfirmationModalHost` is mounted in `App.tsx`, so sidebar/Quick Switcher/workbook execution paths are covered too. The backend keeps `SQLITE_OPEN_READ_ONLY` enforcement intact; the PostgreSQL session-level `default_transaction_read_only` setting rejects writes that bypass the UI (or are confirmed with Run Anyway).
+
 ## 7. Data-safety invariants to test
 
 - `CellValue` serialization tests: `INT8::MAX`/`MIN`, arbitrary-precision `NUMERIC`, SQLite `i64::MAX`/`MIN` must appear as JSON **strings** inside tagged cells, never JSON numbers.
@@ -1316,7 +1351,8 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 - Streaming tests: `started` precedes batches, batch indices are contiguous, no empty batches, exactly one terminal event; webview channel drop cancels and cleans up.
 - Concurrent user execute on one connection returns `connectionBusy` (identifying the connection by name); concurrent schema lookups serialize cleanly without `connectionBusy`; a query arriving behind a brief schema operation waits for it; `query_cancel` is idempotent and returns `false` after completion; disconnect during a query cleans up both registry and session.
 - Batch-update tests: SQLite integration tests cover multi-row atomic commit, rollback when a stale/missing PK matches 0 rows or a non-unique WHERE matches >1 rows (leaving earlier statements unapplied and the connection usable), and exact `i64::MAX`/`i64::MIN` round-tripping; generated preview SQL matches backend quoting/placeholder/parameter ordering.
-- Editability tests: single-table SELECT + full PK detection, rejection of JOIN/GROUP BY/DISTINCT/UNION/CTE/aggregate/target-list subquery queries, composite PK coverage, view/no-PK read-only reasons, alias/star mapping, and SQLite case-insensitive catalog matching.
+- Editability tests: single-table SELECT + full PK detection, rejection of JOIN/GROUP BY/DISTINCT/UNION/CTE/aggregate/target-list subquery queries, composite PK coverage, view/no-PK read-only reasons, read-only connection guardrail reason (`Connection is marked read-only`), alias/star mapping, and SQLite case-insensitive catalog matching.
+- Environment / read-only guardrail tests: legacy `connections.json` without `environment`/`readOnly` deserializes with defaults (`none`/`false`) and saving persists the new fields; read-only guard classification covers `INSERT`/`UPDATE`/`DELETE`/`DROP`/`ALTER`/`TRUNCATE`/`CREATE`/mutating CTEs/`EXPLAIN ANALYZE` writes while read statements pass; `runQueryExecute` blocks mutating SQL behind the pending confirmation and only invokes `query_execute` after explicit `Run Anyway` confirmation.
 - Staged-edit tests: edit add/overwrite/revert/discard/row-revert, BigInt integer validation, raw JSON/decimal preservation, and per-row diff/SQL preview parameter ordering.
 - Explain parser tests: EXPLAIN SQL wrapping (ANALYZE/BUFFERS vs plan-only PostgreSQL, SQLite EXPLAIN QUERY PLAN); PostgreSQL JSON tree normalization including complete self-time/time% and >10× row-mismatch flags; SQLite `id`/`parent` tree reconstruction and SCAN/SEARCH classification; malformed input fallback to raw plan text; explain state retained separately from grid results.
 - Query-history tests: `history.db` insert/list newest-first ordering, case-insensitive substring search with literal `%`/`_` escaping, connection filter, limit clamping, retention pruning beyond the cap, large-SQL truncation, delete/clear, and automatic recording of `query_execute` success/failure outcomes in the app config directory.
@@ -1337,7 +1373,7 @@ SQLite (`db/sqlite/export.rs`) runs the prepare/step loop under `spawn_blocking`
 
 ## 9. Current implementation
 
-- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, single-statement query execution for PostgreSQL and SQLite, streaming `QueryEvent` batches, per-connection cancellation, schema introspection, safe batch updates, local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
-- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing and schema autocomplete, a virtualized results grid with lossless cell formatting, connection management and Keychain-backed credential prompts, lazy per-database schema browsing, inline cell editing with review and atomic commit, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, persistent tabs, workbooks, and a native macOS menu bar.
+- **Backend:** Tauri v2 Rust application with `ConnectionManager` managed state, non-secret connection metadata in `connections.json` under the app config directory, PostgreSQL passwords in the macOS Keychain via `keyring`, structured `AppError` responses, shared IPC models with checked-in `ts-rs` bindings, connection environment tags and read-only guardrails, single-statement query execution for PostgreSQL and SQLite, streaming `QueryEvent` batches, per-connection cancellation, schema introspection, safe batch updates, local query history, streaming CSV/JSON/JSONL export, workspace tabs, and connection-independent workbooks.
+- **Frontend:** React + TypeScript + Vite UI with CodeMirror 6 SQL editing and schema autocomplete, a virtualized results grid with lossless cell formatting, connection management with environment badges and read-only guardrails, Keychain-backed credential prompts, lazy per-database schema browsing, inline cell editing with review and atomic commit, EXPLAIN plan visualization, a `Cmd+K` quick switcher, query history, Copy-as SQL and clipboard formats, full-table export, persistent tabs, workbooks, and a native macOS menu bar.
 - **Desktop integration:** macOS menu actions and shortcuts, persisted window geometry, graceful shutdown that cancels active work, and `.app`/`.dmg` packaging documented in `PACKAGING.md`.
 - **Verification:** Rust unit and integration tests cover connection storage, query streaming and cancellation, schema introspection, batch updates, history, export, workspace and workbook persistence, menu actions, window state, and graceful shutdown. Vitest tests cover lossless cell handling, SQL utilities, editability and staged edits, Copy-as SQL, EXPLAIN parsing, quick switcher, export flows, tabs, and workbooks.

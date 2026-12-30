@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ConnectionDialogHost } from "./components/connections/ConnectionDialog";
 import { AppShell } from "./components/layout/AppShell";
 import { QuickSwitcher } from "./components/common/QuickSwitcher";
+import { ReadOnlyConfirmationModalHost } from "./components/common/ReadOnlyConfirmationModal";
 import { TableExportToasts } from "./components/schema/TableExportToasts";
 import { useQueryExecution } from "./hooks/useQueryExecution";
 import { useWorkspacePersistence } from "./hooks/useWorkspacePersistence";
@@ -151,6 +152,7 @@ export function App() {
     <>
       <AppShell />
       <ConnectionDialogHost />
+      <ReadOnlyConfirmationModalHost />
       {quickSwitcherOpen ? (
         <QuickSwitcher onClose={() => setQuickSwitcherOpen(false)} />
       ) : null}

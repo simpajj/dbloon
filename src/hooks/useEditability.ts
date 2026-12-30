@@ -4,6 +4,7 @@ import { normalizeAppError } from "../api/invoke";
 import { useConnectionsStore } from "../stores/connections";
 import { getRelationInfo } from "../stores/schemaTree";
 import {
+  READ_ONLY_CONNECTION_REASON,
   analyzeSelectForEditing,
   resolveTableEditability,
   type EditabilityTarget,
@@ -42,6 +43,13 @@ export function useTabEditability(params: {
     if (!connectionId) return "postgres";
     return state.configs.find((config) => config.id === connectionId)?.driver ?? "postgres";
   });
+  const connectionReadOnly = useConnectionsStore((state) => {
+    if (!connectionId) return false;
+    const config = state.configs.find((item) => item.id === connectionId);
+    return !!(
+      config?.readOnly || state.sessions[connectionId]?.readOnly
+    );
+  });
   const analysis = useMemo(() => (sql ? analyzeSelectForEditing(sql) : null), [sql]);
   const tableKey =
     analysis?.ok && connectionId
@@ -50,7 +58,7 @@ export function useTabEditability(params: {
   const [lookup, setLookup] = useState<LookupState>(null);
 
   useEffect(() => {
-    if (!analysis?.ok || !connectionId || running) return;
+    if (!analysis?.ok || !connectionId || running || connectionReadOnly) return;
     const key = `${connectionId}\u0000${analysis.select.schema ?? ""}\u0000${analysis.select.table}`;
     let cancelled = false;
     getRelationInfo(
@@ -70,7 +78,7 @@ export function useTabEditability(params: {
     return () => {
       cancelled = true;
     };
-  }, [analysis, connectionId, databaseName, running]);
+  }, [analysis, connectionId, databaseName, running, connectionReadOnly]);
 
   const activeLookup = lookup && lookup.key === tableKey ? lookup : null;
   const provisionalTable: EditabilityTable | null =
@@ -91,6 +99,15 @@ export function useTabEditability(params: {
       }
     : provisionalTable;
 
+  if (connectionReadOnly) {
+    return {
+      editable: false,
+      loading: false,
+      reason: READ_ONLY_CONNECTION_REASON,
+      target: null,
+      table: resolvedTable,
+    };
+  }
   if (!sql) {
     return {
       editable: false,
@@ -170,6 +187,7 @@ export function useTabEditability(params: {
     columns,
     activeLookup.info,
     driver,
+    connectionReadOnly,
   );
   if (!result.editable) {
     return {

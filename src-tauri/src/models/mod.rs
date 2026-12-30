@@ -13,7 +13,8 @@ pub mod value;
 pub mod workspace;
 
 pub use connection::{
-    ConnectionConfig, ConnectionId, ConnectionInfo, ConnectionTestResult, DbDriver, SslMode,
+    ConnectionConfig, ConnectionEnvironment, ConnectionId, ConnectionInfo, ConnectionTestResult,
+    DbDriver, SslMode,
 };
 pub use export::{ExportFormat, QueryExportResult};
 pub use history::{HistoryStatus, QueryHistoryEntry};

@@ -62,6 +62,20 @@ pub async fn open_postgres(
         }
     };
 
+    if config.read_only() {
+        if let Err(error) = client
+            .batch_execute("SET default_transaction_read_only = on")
+            .await
+        {
+            connection_task.abort();
+            drop(client);
+            return Err(map_pg_error(
+                &error,
+                &format!("Connected to {context}, but could not enable read-only mode"),
+            ));
+        }
+    }
+
     let server_version = match read_server_version(&client).await {
         Ok(version) => version,
         Err(error) => {

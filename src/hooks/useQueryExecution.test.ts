@@ -26,6 +26,7 @@ vi.mock("@tauri-apps/api/core", () => {
 
 import { useConnectionsStore } from "../stores/connections";
 import { useQueriesStore } from "../stores/queries";
+import { useReadOnlyGuardStore } from "../stores/readOnlyGuard";
 import { useSchemaTreeStore } from "../stores/schemaTree";
 import { runQueryExecute, runQueryExplain } from "./useQueryExecution";
 
@@ -40,6 +41,8 @@ const postgresConfig: ConnectionConfig = {
   sslMode: "prefer",
   sslRootCertPath: null,
   connectTimeoutMs: 5000,
+  environment: "none",
+  readOnly: false,
 };
 
 const postgresSession: ConnectionInfo = {
@@ -223,5 +226,139 @@ describe("runQueryExecute schema coordination", () => {
     expect(
       mocks.invoke.mock.calls.some(([command]) => command === "query_execute"),
     ).toBe(true);
+  });
+});
+
+describe("read-only connection guardrail", () => {
+  const readOnlyConfig: ConnectionConfig = {
+    ...postgresConfig,
+    environment: "production",
+    readOnly: true,
+  };
+  const readOnlySession: ConnectionInfo = {
+    ...postgresSession,
+    readOnly: true,
+  };
+
+  function mockQuerySuccess() {
+    mocks.invoke.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        if (command !== "query_execute") return undefined;
+        const request = (args as { request: QueryRequest }).request;
+        setTimeout(() => {
+          const handler = mocks.lastChannel?.onmessage;
+          handler?.({
+            type: "started",
+            queryId: request.queryId,
+            columns: [],
+          } satisfies QueryEvent);
+          handler?.({
+            type: "finished",
+            queryId: request.queryId,
+            stats: {
+              queryId: request.queryId,
+              rowsReturned: 0,
+              rowsAffected: null,
+              durationMs: 1,
+              canceled: false,
+              truncated: false,
+              rowCap: 10_000,
+            },
+          } satisfies QueryEvent);
+        }, 0);
+        return undefined;
+      },
+    );
+  }
+
+  beforeEach(() => {
+    mocks.invoke.mockReset();
+    mocks.lastChannel = null;
+    useQueriesStore.setState({ tabs: [], activeTabId: null });
+    useReadOnlyGuardStore.setState({ pending: null });
+    useSchemaTreeStore.setState({ trees: {}, selectedDatabaseByConnection: {} });
+    useConnectionsStore.setState({
+      configs: [readOnlyConfig],
+      activeConnectionId: "conn-1",
+      sessions: { "conn-1": readOnlySession },
+      dialog: null,
+    });
+  });
+
+  it("asks for confirmation before running mutating SQL and cancels cleanly", async () => {
+    mockQuerySuccess();
+    const sql = "UPDATE users SET name = 'x'";
+    const tabId = useQueriesStore
+      .getState()
+      .createTab("conn-1", sql, { databaseName: "test" });
+
+    const run = runQueryExecute(tabId, sql);
+    const pending = useReadOnlyGuardStore.getState().pending;
+    expect(pending).not.toBeNull();
+    expect(pending?.sql).toBe(sql);
+    expect(pending?.connectionName).toBe("Test PG");
+    expect(pending?.environment).toBe("production");
+    expect(
+      mocks.invoke.mock.calls.some(([command]) => command === "query_execute"),
+    ).toBe(false);
+
+    useReadOnlyGuardStore.getState().resolveConfirmation(false);
+    await run;
+
+    expect(
+      mocks.invoke.mock.calls.some(([command]) => command === "query_execute"),
+    ).toBe(false);
+    expect(useReadOnlyGuardStore.getState().pending).toBeNull();
+    const tab = useQueriesStore.getState().tabs.find((item) => item.id === tabId);
+    expect(tab?.running).toBe(false);
+  });
+
+  it("executes mutating SQL only after explicit Run Anyway confirmation", async () => {
+    mockQuerySuccess();
+    const sql = "DELETE FROM users WHERE id = 1";
+    const tabId = useQueriesStore
+      .getState()
+      .createTab("conn-1", sql, { databaseName: "test" });
+
+    const run = runQueryExecute(tabId, sql);
+    expect(useReadOnlyGuardStore.getState().pending).not.toBeNull();
+    expect(
+      mocks.invoke.mock.calls.some(([command]) => command === "query_execute"),
+    ).toBe(false);
+
+    useReadOnlyGuardStore.getState().resolveConfirmation(true);
+    await run;
+
+    expect(
+      mocks.invoke.mock.calls.some(
+        ([command, args]) =>
+          command === "query_execute" &&
+          (args as { request?: QueryRequest }).request?.sql === sql,
+      ),
+    ).toBe(true);
+  });
+
+  it("does not ask for read-only SQL or when the connection is not flagged", async () => {
+    mockQuerySuccess();
+    const tabId = useQueriesStore
+      .getState()
+      .createTab("conn-1", "SELECT * FROM users", { databaseName: "test" });
+
+    await runQueryExecute(tabId, "SELECT * FROM users");
+    expect(useReadOnlyGuardStore.getState().pending).toBeNull();
+
+    useConnectionsStore.setState({
+      configs: [{ ...postgresConfig, readOnly: false }],
+      activeConnectionId: "conn-1",
+      sessions: { "conn-1": { ...postgresSession, readOnly: false } },
+      dialog: null,
+    });
+    const writableTabId = useQueriesStore
+      .getState()
+      .createTab("conn-1", "UPDATE users SET name = 'y'", {
+        databaseName: "test",
+      });
+    await runQueryExecute(writableTabId, "UPDATE users SET name = 'y'");
+    expect(useReadOnlyGuardStore.getState().pending).toBeNull();
   });
 });

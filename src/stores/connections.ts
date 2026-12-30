@@ -22,6 +22,8 @@ function defaultPostgresConfig(): ConnectionConfig {
     sslMode: "prefer",
     sslRootCertPath: null,
     connectTimeoutMs: 5000,
+    environment: "none",
+    readOnly: false,
   };
 }
 

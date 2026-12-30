@@ -8,6 +8,7 @@ export type { BatchUpdateResult } from "./BatchUpdateResult";
 export type { CellValue } from "./CellValue";
 export type { ColumnMeta } from "./ColumnMeta";
 export type { ConnectionConfig } from "./ConnectionConfig";
+export type { ConnectionEnvironment } from "./ConnectionEnvironment";
 export type { ConnectionInfo } from "./ConnectionInfo";
 export type { ConnectionTestResult } from "./ConnectionTestResult";
 export type { DbDriver } from "./DbDriver";

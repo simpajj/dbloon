@@ -1460,6 +1460,7 @@ impl ConnectionManager {
                 path,
                 read_only,
                 create_if_missing,
+                ..
             } => {
                 let path_for_open = path.as_str().to_owned();
                 let read_only_flag = *read_only;
@@ -1492,7 +1493,11 @@ impl ConnectionManager {
                 Ok(ActiveSession::new(info, session))
             }
             ConnectionConfig::Postgres {
-                id, name, database, ..
+                id,
+                name,
+                database,
+                read_only,
+                ..
             } => {
                 let resolved_database = database_override
                     .map(str::trim)
@@ -1511,7 +1516,7 @@ impl ConnectionManager {
                     driver: DbDriver::Postgres,
                     database: resolved_database,
                     server_version: format!("PostgreSQL {}", opened.server_version),
-                    read_only: false,
+                    read_only: *read_only,
                 };
                 let session = ActiveConnection::Postgres(Box::new(PostgresSession {
                     client: Arc::new(opened.client),
@@ -1707,7 +1712,7 @@ mod tests {
     use super::*;
     use crate::credentials::MemoryCredentialStore;
     use crate::error::ErrorCode;
-    use crate::models::{SchemaNodeKind, SslMode};
+    use crate::models::{ConnectionEnvironment, SchemaNodeKind, SslMode};
 
     fn sqlite_config(id: &str, path: &str, read_only: bool) -> ConnectionConfig {
         ConnectionConfig::Sqlite {
@@ -1716,6 +1721,7 @@ mod tests {
             path: path.to_owned(),
             read_only,
             create_if_missing: !read_only,
+            environment: ConnectionEnvironment::None,
         }
     }
 
@@ -3181,6 +3187,8 @@ mod tests {
             ssl_mode: SslMode::Prefer,
             ssl_root_cert_path: None,
             connect_timeout_ms: 5_000,
+            environment: ConnectionEnvironment::None,
+            read_only: false,
         };
         let pg_id = manager.save_connection(pg, None).expect("save pg").id().to_owned();
         let sqlite = manager
@@ -3276,6 +3284,58 @@ mod tests {
     }
 
     #[test]
+    fn legacy_connection_metadata_defaults_environment_and_read_only() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config_path = ConnectionManager::config_path_in(temp.path());
+        let legacy = r#"{
+  "version": 1,
+  "connections": [
+    {
+      "driver": "postgres",
+      "id": "11111111-1111-4111-8111-111111111111",
+      "name": "Legacy PostgreSQL",
+      "host": "localhost",
+      "port": 5432,
+      "database": "app",
+      "username": "postgres",
+      "sslMode": "prefer",
+      "sslRootCertPath": null,
+      "connectTimeoutMs": 5000
+    },
+    {
+      "driver": "sqlite",
+      "id": "22222222-2222-4222-8222-222222222222",
+      "name": "Legacy SQLite",
+      "path": "/tmp/legacy.sqlite",
+      "readOnly": false,
+      "createIfMissing": true
+    }
+  ]
+}"#;
+        fs::write(&config_path, legacy).expect("write legacy metadata");
+
+        let manager =
+            ConnectionManager::load(config_path, Arc::new(MemoryCredentialStore::default()))
+                .expect("legacy connections.json must deserialize");
+        let configs = manager.list_connections().expect("list connections");
+        assert_eq!(configs.len(), 2);
+
+        let postgres = configs
+            .iter()
+            .find(|config| config.driver() == DbDriver::Postgres)
+            .expect("legacy postgres config");
+        assert_eq!(postgres.environment(), ConnectionEnvironment::None);
+        assert!(!postgres.read_only());
+
+        let sqlite = configs
+            .iter()
+            .find(|config| config.driver() == DbDriver::Sqlite)
+            .expect("legacy sqlite config");
+        assert_eq!(sqlite.environment(), ConnectionEnvironment::None);
+        assert!(!sqlite.read_only());
+    }
+
+    #[test]
     fn metadata_persists_without_passwords() {
         let temp = tempfile::tempdir().expect("tempdir");
         let config_path = ConnectionManager::config_path_in(temp.path());
@@ -3293,6 +3353,8 @@ mod tests {
             ssl_mode: SslMode::VerifyFull,
             ssl_root_cert_path: None,
             connect_timeout_ms: 5_000,
+            environment: ConnectionEnvironment::Production,
+            read_only: true,
         };
         let saved = manager
             .save_connection(config, Some("super-secret-password".to_owned()))
@@ -3304,6 +3366,8 @@ mod tests {
         assert!(!raw.contains("super-secret-password"));
         assert!(!raw.contains("password"));
         assert!(raw.contains("db.example.test"));
+        assert!(raw.contains("\"environment\": \"production\""));
+        assert!(raw.contains("\"readOnly\": true"));
 
         let reloaded = ConnectionManager::load(config_path, store.clone()).expect("reload");
         assert_eq!(reloaded.list_connections().expect("list").len(), 1);

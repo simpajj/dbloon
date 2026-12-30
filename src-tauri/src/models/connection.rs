@@ -11,6 +11,19 @@ pub enum DbDriver {
     Sqlite,
 }
 
+/// Environment tag for a saved connection. `None` is the backward-compatible
+/// default for connections saved before environment tags existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionEnvironment {
+    #[default]
+    None,
+    Local,
+    Staging,
+    Production,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +57,13 @@ pub enum ConnectionConfig {
         ssl_mode: SslMode,
         ssl_root_cert_path: Option<String>,
         connect_timeout_ms: u64,
+        /// Optional environment tag; legacy files without this field load as `None`.
+        #[serde(default)]
+        environment: ConnectionEnvironment,
+        /// Client guardrail: disables inline edits and asks before mutating SQL.
+        /// The opened PostgreSQL session also sets `default_transaction_read_only`.
+        #[serde(default)]
+        read_only: bool,
     },
     Sqlite {
         id: ConnectionId,
@@ -51,6 +71,9 @@ pub enum ConnectionConfig {
         path: String,
         read_only: bool,
         create_if_missing: bool,
+        /// Optional environment tag; legacy files without this field load as `None`.
+        #[serde(default)]
+        environment: ConnectionEnvironment,
     },
 }
 
@@ -71,6 +94,21 @@ impl ConnectionConfig {
         match self {
             Self::Postgres { .. } => DbDriver::Postgres,
             Self::Sqlite { .. } => DbDriver::Sqlite,
+        }
+    }
+
+    pub fn environment(&self) -> ConnectionEnvironment {
+        match self {
+            Self::Postgres { environment, .. } | Self::Sqlite { environment, .. } => *environment,
+        }
+    }
+
+    /// Read-only guardrail flag. For SQLite this is also the driver-level
+    /// `SQLITE_OPEN_READ_ONLY` flag.
+    pub fn read_only(&self) -> bool {
+        match self {
+            Self::Postgres { read_only, .. } => *read_only,
+            Self::Sqlite { read_only, .. } => *read_only,
         }
     }
 

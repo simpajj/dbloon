@@ -18,7 +18,13 @@ import {
 } from "../../stores/schemaTree";
 import type { QueryTab } from "../../types/ui";
 import { createActionGate, RUN_REQUEST_EVENT } from "../../utils/appActions";
+import {
+  connectionEnvironment,
+  environmentPresentation,
+  isAlertEnvironment,
+} from "../../utils/environment";
 import { EXPLAIN_REQUEST_EVENT } from "../../utils/explain";
+import { isConnectionReadOnly } from "../../utils/readOnlyGuard";
 import { extractStatement } from "../../utils/sql";
 import { tabConnectionBadge } from "../../utils/tabs";
 
@@ -126,12 +132,20 @@ export function SqlEditor({
   const connected = useConnectionsStore((state) =>
     connectionId ? !!state.sessions[connectionId] : false,
   );
+  const readOnly = useConnectionsStore((state) => {
+    if (!connectionId) return false;
+    const config = state.configs.find((item) => item.id === connectionId);
+    return isConnectionReadOnly(config, state.sessions[connectionId]);
+  });
   const connectionBadge = tabConnectionBadge(
     connectionId,
     connectionConfig?.name ?? null,
     connected,
   );
   const connectionName = connectionBadge.label;
+  const environment = connectionEnvironment(connectionConfig);
+  const environmentView = environmentPresentation(environment);
+  const alertEnvironment = isAlertEnvironment(environment);
   const effectiveDatabase =
     driver === "sqlite"
       ? "main"
@@ -303,7 +317,11 @@ export function SqlEditor({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="@container flex h-8 shrink-0 items-center gap-1.5 border-b border-border bg-panel px-2">
+      <div
+        className={`@container flex h-8 shrink-0 items-center gap-1.5 border-b border-border bg-panel px-2 ${
+          alertEnvironment ? environmentView.toolbarTopBorderClass : ""
+        }`}
+      >
         <button
           type="button"
           className="btn btn-primary"
@@ -416,27 +434,46 @@ export function SqlEditor({
         <span className="ml-1 hidden min-w-0 truncate text-[10px] text-faint @5xl:block">
           ⌘↵ run · ⌘⇧E explain · ⌘. cancel · ⌘S save · ⌘K switch · ⌘T new tab
         </span>
-        <span
-          className={`ml-auto flex min-w-0 items-center gap-1.5 text-[10px] ${
-            connectionBadge.disconnected ? "text-warn" : "text-muted"
-          }`}
-          title={
-            connectionBadge.disconnected
-              ? `${connectionName} (disconnected — right-click the tab to reassign)`
-              : connectionName
-          }
-        >
+        <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1.5">
+          {alertEnvironment ? (
+            <span
+              className={`flex shrink-0 items-center rounded-[3px] border px-1.5 py-[0.5px] text-[8.5px] font-semibold uppercase tracking-[0.06em] ${environmentView.pillClass}`}
+              title={`Connected to a ${environmentView.label.toLowerCase()} environment`}
+            >
+              {environmentView.shortLabel ?? environmentView.label}
+            </span>
+          ) : null}
+          {readOnly ? (
+            <span
+              className="flex shrink-0 items-center gap-1 rounded-[3px] border border-border bg-panel2 px-1.5 py-[0.5px] text-[8.5px] font-semibold uppercase tracking-[0.06em] text-muted"
+              title="Read-only guardrail is enabled: inline edits are disabled and mutating SQL requires confirmation"
+            >
+              <Icon name="lock" size={8} />
+              Read-only
+            </span>
+          ) : null}
           <span
-            className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
-              connectionBadge.disconnected
-                ? "bg-warn"
-                : connected
-                  ? "bg-success"
-                  : "bg-faint"
+            className={`flex min-w-0 items-center gap-1.5 text-[10px] ${
+              connectionBadge.disconnected ? "text-warn" : "text-muted"
             }`}
-          />
-          <span className="max-w-[140px] truncate">{connectionName}</span>
-        </span>
+            title={
+              connectionBadge.disconnected
+                ? `${connectionName} (disconnected — right-click the tab to reassign)`
+                : connectionName
+            }
+          >
+            <span
+              className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                connectionBadge.disconnected
+                  ? "bg-warn"
+                  : connected
+                    ? "bg-success"
+                    : "bg-faint"
+              }`}
+            />
+            <span className="max-w-[140px] truncate">{connectionName}</span>
+          </span>
+        </div>
       </div>
       <div ref={parentRef} className="min-h-0 flex-1 overflow-hidden" />
     </div>

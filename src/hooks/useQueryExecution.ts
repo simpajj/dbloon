@@ -10,9 +10,42 @@ import { createAppError, normalizeAppError } from "../api/invoke";
 import { queryCancel, queryExecute } from "../api/query";
 import { useConnectionsStore } from "../stores/connections";
 import { useQueriesStore } from "../stores/queries";
+import { useReadOnlyGuardStore } from "../stores/readOnlyGuard";
 import { waitForSchemaOperations } from "../stores/schemaTree";
 import { configuredDatabaseName } from "../utils/databaseSelection";
 import { buildExplainSql, parseExplainResult } from "../utils/explain";
+import {
+  isConnectionReadOnly,
+  requiresReadOnlyConfirmation,
+} from "../utils/readOnlyGuard";
+
+async function confirmReadOnlyStatementIfNeeded(params: {
+  tabId: string;
+  connectionId: string;
+  sql: string;
+}): Promise<boolean> {
+  const connections = useConnectionsStore.getState();
+  const config = connections.configs.find((item) => item.id === params.connectionId);
+  const session = connections.sessions[params.connectionId];
+  if (
+    !requiresReadOnlyConfirmation(
+      isConnectionReadOnly(config, session),
+      params.sql,
+    )
+  ) {
+    return true;
+  }
+  const confirmed = await useReadOnlyGuardStore.getState().requestConfirmation({
+    sql: params.sql,
+    connectionName: config?.name?.trim() || "",
+    environment: config?.environment ?? "none",
+  });
+  if (!confirmed) return false;
+  const currentTab = useQueriesStore
+    .getState()
+    .tabs.find((item) => item.id === params.tabId);
+  return !!currentTab && !currentTab.running;
+}
 
 export async function runQueryExecute(tabId: string, sql: string): Promise<void> {
   const trimmed = sql.trim();
@@ -42,6 +75,15 @@ export async function runQueryExecute(tabId: string, sql: string): Promise<void>
       tabId,
       createAppError("connectionNotFound", `${name} is not connected. Click Connect in the sidebar first.`),
     );
+    return;
+  }
+  if (
+    !(await confirmReadOnlyStatementIfNeeded({
+      tabId,
+      connectionId,
+      sql: trimmed,
+    }))
+  ) {
     return;
   }
   if (tab.connectionId !== connectionId) {
@@ -130,6 +172,16 @@ export async function runQueryExplain(tabId: string, sql: string): Promise<void>
   const config = connections.configs.find((item) => item.id === connectionId);
   const driver: DbDriver = config?.driver ?? "postgres";
   const analyze = driver === "postgres" ? tab.explainAnalyze : false;
+  if (
+    analyze &&
+    !(await confirmReadOnlyStatementIfNeeded({
+      tabId,
+      connectionId,
+      sql: trimmed,
+    }))
+  ) {
+    return;
+  }
   const explainSql = buildExplainSql(driver, trimmed, analyze);
   const started = useQueriesStore.getState().beginExplain(tabId, explainSql);
   if (!started) return;

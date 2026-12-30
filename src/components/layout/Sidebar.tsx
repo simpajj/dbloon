@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AppError, ConnectionConfig, ConnectionTestResult } from "../../bindings";
 import { normalizeAppError } from "../../api/invoke";
 import { Icon } from "../common/Icons";
@@ -13,6 +13,11 @@ import { useQueriesStore } from "../../stores/queries";
 import { useSchemaTreeStore } from "../../stores/schemaTree";
 import type { SchemaTreeNode } from "../../types/ui";
 import { configuredDatabaseName } from "../../utils/databaseSelection";
+import {
+  connectionEnvironment,
+  environmentPresentation,
+  isAlertEnvironment,
+} from "../../utils/environment";
 import { quoteIdentifier } from "../../utils/sql";
 
 export function Sidebar() {
@@ -74,11 +79,34 @@ export function Sidebar() {
   const [testError, setTestError] = useState<AppError | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ConnectionConfig | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [connectionMenuOpen, setConnectionMenuOpen] = useState(false);
+  const connectionMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setTestResult(null);
     setTestError(null);
   }, [activeId]);
+
+  useEffect(() => {
+    if (!connectionMenuOpen) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (
+        connectionMenuRef.current &&
+        !connectionMenuRef.current.contains(event.target as Node)
+      ) {
+        setConnectionMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setConnectionMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [connectionMenuOpen]);
 
   useEffect(() => {
     if (!activeId || !activeConfig || !connected) return;
@@ -252,20 +280,108 @@ export function Sidebar() {
       </div>
 
       <div className="shrink-0 space-y-1.5 border-b border-border p-2">
-        <select
-          className="input h-[24px]"
-          value={activeId ?? ""}
-          onChange={(event) => setActive(event.target.value || null)}
-          disabled={configs.length === 0}
-          aria-label="Connection"
-        >
-          {configs.length === 0 ? <option value="">No saved connections</option> : null}
-          {configs.map((config) => (
-            <option key={config.id} value={config.id}>
-              {config.name || "Untitled"} — {config.driver === "postgres" ? "PostgreSQL" : "SQLite"}
-            </option>
-          ))}
-        </select>
+        <div ref={connectionMenuRef} className="relative">
+          <button
+            type="button"
+            className="input flex h-[24px] w-full items-center gap-1.5 px-1.5 text-left"
+            onClick={() => setConnectionMenuOpen((open) => !open)}
+            disabled={configs.length === 0}
+            aria-label="Connection"
+            aria-haspopup="listbox"
+            aria-expanded={connectionMenuOpen}
+          >
+            {activeConfig ? (
+              (() => {
+                const environment = connectionEnvironment(activeConfig);
+                const presentation = environmentPresentation(environment);
+                return (
+                  <>
+                    {environment !== "none" ? (
+                      <span
+                        className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${presentation.dotClass}`}
+                      />
+                    ) : null}
+                    <span className="min-w-0 flex-1 truncate text-[12px]">
+                      {activeConfig.name || "Untitled"} —{" "}
+                      {activeConfig.driver === "postgres" ? "PostgreSQL" : "SQLite"}
+                    </span>
+                    {isAlertEnvironment(environment) ||
+                    environment === "local" ? (
+                      <span
+                        className={`shrink-0 rounded-[3px] border px-1 py-[0.5px] text-[8.5px] font-semibold uppercase tracking-[0.05em] ${presentation.pillClass}`}
+                      >
+                        {presentation.shortLabel}
+                      </span>
+                    ) : null}
+                    {activeConfig.readOnly ? (
+                      <Icon name="lock" size={9} className="shrink-0 text-faint" />
+                    ) : null}
+                  </>
+                );
+              })()
+            ) : (
+              <span className="min-w-0 flex-1 truncate text-[12px] text-faint">
+                No saved connections
+              </span>
+            )}
+            <Icon name="chevronDown" size={9} className="shrink-0 text-faint" />
+          </button>
+          {connectionMenuOpen ? (
+            <div
+              role="listbox"
+              aria-label="Connections"
+              className="absolute left-0 right-0 top-full z-40 mt-1 max-h-[240px] overflow-auto rounded-[6px] border border-border-strong bg-panel p-1 shadow-[var(--shadow)]"
+            >
+              {configs.map((config) => {
+                const selected = config.id === activeId;
+                const environment = connectionEnvironment(config);
+                const presentation = environmentPresentation(environment);
+                return (
+                  <button
+                    key={config.id}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    className={`flex w-full items-center gap-1.5 rounded-[4px] px-1.5 py-1 text-left text-[11px] ${
+                      selected
+                        ? "bg-[var(--active)] text-fg"
+                        : "text-muted hover:bg-[var(--hover)] hover:text-fg"
+                    }`}
+                    onClick={() => {
+                      setActive(config.id);
+                      setConnectionMenuOpen(false);
+                    }}
+                  >
+                    <span
+                      className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                        environment === "none"
+                          ? "bg-border-strong"
+                          : presentation.dotClass
+                      }`}
+                    />
+                    <span className="min-w-0 flex-1 truncate">
+                      {config.name || "Untitled"} —{" "}
+                      {config.driver === "postgres" ? "PostgreSQL" : "SQLite"}
+                    </span>
+                    {environment !== "none" ? (
+                      <span
+                        className={`shrink-0 rounded-[3px] border px-1 py-[0.5px] text-[8.5px] font-semibold uppercase tracking-[0.05em] ${presentation.pillClass}`}
+                      >
+                        {presentation.label}
+                      </span>
+                    ) : null}
+                    {config.readOnly ? (
+                      <Icon name="lock" size={9} className="shrink-0 text-faint" />
+                    ) : null}
+                    {selected ? (
+                      <Icon name="check" size={9} className="shrink-0 text-accent" />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
 
         {connected ? (
           <button

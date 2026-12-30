@@ -36,6 +36,8 @@ export type EditabilityResult =
   | { editable: true; target: EditabilityTarget }
   | { editable: false; reason: string };
 
+export const READ_ONLY_CONNECTION_REASON = "Connection is marked read-only";
+
 function fail(reason: string): SelectAnalysis {
   return { ok: false, reason };
 }
@@ -583,7 +585,11 @@ export function resolveTableEditability(
   resultColumns: ColumnMeta[],
   relation: RelationInfo,
   driver: DbDriver,
+  connectionReadOnly = false,
 ): EditabilityResult {
+  if (connectionReadOnly) {
+    return notEditable(READ_ONLY_CONNECTION_REASON);
+  }
   if (relation.kind !== "table") {
     return notEditable(
       `'${relation.name}' is a ${relation.kind === "materializedView" ? "materialized view" : relation.kind}; only base tables can be edited inline.`,
@@ -692,10 +698,20 @@ export function resolveEditability(
   resultColumns: ColumnMeta[],
   relation: RelationInfo,
   driver: DbDriver,
+  connectionReadOnly = false,
 ): EditabilityResult {
+  if (connectionReadOnly) {
+    return notEditable(READ_ONLY_CONNECTION_REASON);
+  }
   const analysis = analyzeSelectForEditing(sql);
   if (!analysis.ok) {
     return notEditable(analysis.reason);
   }
-  return resolveTableEditability(analysis.select, resultColumns, relation, driver);
+  return resolveTableEditability(
+    analysis.select,
+    resultColumns,
+    relation,
+    driver,
+    connectionReadOnly,
+  );
 }
