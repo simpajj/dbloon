@@ -20,8 +20,13 @@ import type { EditabilityState } from "../../hooks/useEditability";
 import { useExport } from "../../hooks/useExport";
 import { useTableForeignKeys } from "../../hooks/useForeignKeys";
 import { runQueryExecute } from "../../hooks/useQueryExecution";
-import { useQueriesStore } from "../../stores/queries";
-import type { QueryTab, VirtualColumn } from "../../types/ui";
+import { useQueriesStore, watchBlockedReason } from "../../stores/queries";
+import {
+  WATCH_INTERVALS,
+  type QueryTab,
+  type VirtualColumn,
+  type WatchIntervalMs,
+} from "../../types/ui";
 import { EXPORT_REQUEST_EVENT } from "../../utils/appActions";
 import {
   compareCells,
@@ -88,6 +93,10 @@ function pathBasename(path: string): string {
   const normalized = path.replace(/\\/g, "/");
   const index = normalized.lastIndexOf("/");
   return index >= 0 ? normalized.slice(index + 1) : normalized;
+}
+
+function watchIntervalLabel(intervalMs: number): string {
+  return `${intervalMs / 1000}s`;
 }
 
 type CellPoint = { row: number; col: number };
@@ -326,6 +335,9 @@ export function ResultsGrid({
     | "connectionId"
     | "databaseName"
     | "lastExecutedSql"
+    | "lastQueryParams"
+    | "watch"
+    | "watchHighlights"
     | "exportState"
     | "running"
     | "profileBars"
@@ -346,6 +358,13 @@ export function ResultsGrid({
   const stagedDeletes = tab.stagedDeletes;
   const localFilters = tab.localFilters;
   const profileBars = tab.profileBars;
+  const watch = tab.watch;
+  const watchHighlights = tab.watchHighlights;
+  const highlightVariant = watchHighlights
+    ? watchHighlights.generation % 2 === 0
+      ? "a"
+      : "b"
+    : null;
 
   const stageEdit = useQueriesStore((state) => state.stageEdit);
   const revertEdit = useQueriesStore((state) => state.revertEdit);
@@ -362,6 +381,8 @@ export function ResultsGrid({
   const removeVirtualColumn = useQueriesStore((state) => state.removeVirtualColumn);
   const dismissExport = useQueriesStore((state) => state.dismissExport);
   const setProfileBars = useQueriesStore((state) => state.setProfileBars);
+  const setWatchEnabled = useQueriesStore((state) => state.setWatchEnabled);
+  const setWatchInterval = useQueriesStore((state) => state.setWatchInterval);
   const setLocalFilter = useQueriesStore((state) => state.setLocalFilter);
   const removeLocalFilter = useQueriesStore((state) => state.removeLocalFilter);
   const clearLocalFilters = useQueriesStore((state) => state.clearLocalFilters);
@@ -1574,6 +1595,21 @@ export function ResultsGrid({
     contextMenu?.col !== undefined &&
     contextMenu.col < columns.length &&
     contextDraft.values[contextMenu.col] != null;
+  const watchActive = watch.enabled && !watch.pausedReason;
+  const watchPaused = watch.enabled && !!watch.pausedReason;
+  const watchGuard = watchBlockedReason(tab);
+  const watchDisabled =
+    !watch.enabled && (watchGuard !== null || localResultActive);
+  const watchDisabledReason =
+    localResultActive && !watch.enabled
+      ? "Close Local SQL before enabling Watch for the remote query."
+      : watchGuard;
+  const watchTitle = watch.enabled
+    ? watch.pausedReason
+      ? `Watch paused: ${watch.pausedReason}. Turn Watch off and on again to resume.`
+      : `Watching every ${watchIntervalLabel(watch.intervalMs)} — click to stop.`
+    : (watchDisabledReason ??
+      `Re-run this read-only query every ${watchIntervalLabel(watch.intervalMs)} and highlight changes.`);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -1655,6 +1691,63 @@ export function ResultsGrid({
               Read-only
             </span>
           )}
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              className={`btn h-[19px] px-1.5 text-[10px] ${
+                watchActive
+                  ? "border-success/40 bg-success/10 text-success hover:bg-success/15"
+                  : watchPaused
+                    ? "border-warn/40 bg-warn/10 text-warn hover:bg-warn/15"
+                    : "btn-ghost"
+              }`}
+              disabled={watchDisabled}
+              aria-pressed={watch.enabled}
+              title={watchTitle}
+              onClick={() => setWatchEnabled(tabId, !watch.enabled)}
+            >
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  watchActive
+                    ? "bg-success watch-pulse"
+                    : watchPaused
+                      ? "bg-warn"
+                      : "bg-faint"
+                }`}
+              />
+              {watchActive
+                ? `Watching · ${watchIntervalLabel(watch.intervalMs)}`
+                : watchPaused
+                  ? "Paused"
+                  : "Watch"}
+            </button>
+            <select
+              aria-label="Watch interval"
+              title="Watch refresh interval"
+              className="h-[19px] rounded-[4px] border border-border bg-input px-1 text-[10px] text-muted"
+              value={watch.intervalMs}
+              onChange={(event) =>
+                setWatchInterval(
+                  tabId,
+                  Number(event.target.value) as WatchIntervalMs,
+                )
+              }
+            >
+              {WATCH_INTERVALS.map((interval) => (
+                <option key={interval} value={interval}>
+                  {watchIntervalLabel(interval)}
+                </option>
+              ))}
+            </select>
+            {watchPaused && watch.pausedReason ? (
+              <span
+                className="max-w-[150px] truncate whitespace-nowrap px-1 text-[10px] text-warn"
+                title={watch.pausedReason}
+              >
+                {watch.pausedReason}
+              </span>
+            ) : null}
+          </div>
           <button
             type="button"
             className={`btn h-[19px] px-1.5 text-[10px] ${
@@ -2093,6 +2186,11 @@ export function ResultsGrid({
                     (_column, colIndex) =>
                       tab.edits[editKey(ref.originalRow, colIndex)] !== undefined,
                   );
+                const isWatchAdded =
+                  watchHighlights !== null &&
+                  highlightVariant !== null &&
+                  ref.kind === "base" &&
+                  watchHighlights.addedRows.has(ref.originalRow);
                 const rowKey =
                   ref.kind === "draft"
                     ? `draft-${ref.draftId}`
@@ -2101,7 +2199,9 @@ export function ResultsGrid({
                   ? "grid-row grid-row-deleted"
                   : isDraft
                     ? "grid-row grid-row-draft"
-                    : `grid-row${displayRow % 2 === 1 ? " grid-row-striped" : ""}`;
+                    : isWatchAdded && highlightVariant
+                      ? `grid-row grid-row-watch-added-${highlightVariant}`
+                      : `grid-row${displayRow % 2 === 1 ? " grid-row-striped" : ""}`;
                 const rowClassName = `absolute left-0 top-0 flex border-b border-border/50 ${rowToneClass}`;
                 return (
                   <div
@@ -2262,6 +2362,14 @@ export function ResultsGrid({
                         columnForeignKey !== null && !isNull && !isDeleted;
                       const showAmberEdit =
                         ref.kind === "base" && isEdited && !isDeleted;
+                      const isWatchChanged =
+                        watchHighlights !== null &&
+                        highlightVariant !== null &&
+                        ref.kind === "base" &&
+                        !isWatchAdded &&
+                        watchHighlights.changedCells.has(
+                          editKey(ref.originalRow, colIndex),
+                        );
                       const fullDisplayText = isDefault
                         ? "DEFAULT"
                         : isNull
@@ -2326,6 +2434,9 @@ export function ResultsGrid({
                           : "",
                         !isEditingCell && selected && showAmberEdit
                           ? "ring-1 ring-inset ring-[var(--selection-border)]"
+                          : "",
+                        isWatchChanged && highlightVariant
+                          ? `grid-cell-watch-changed-${highlightVariant}`
                           : "",
                       ]
                         .filter(Boolean)

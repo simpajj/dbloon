@@ -166,6 +166,7 @@ mod tests {
             sql: sql.to_owned(),
             row_cap: None,
             params: None,
+            record_history: None,
         }
     }
 

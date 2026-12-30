@@ -292,6 +292,68 @@ textarea {
   background-color: color-mix(in srgb, #10b981 15%, var(--row-bg));
 }
 
+/* Watch mode: newly added rows flash green and changed cells flash amber for
+   ~1.2s, then the store clears highlight state after the animation ends. */
+.grid-row-watch-added-a {
+  animation: grid-row-watch-added-a 1.2s ease-out;
+}
+.grid-row-watch-added-b {
+  animation: grid-row-watch-added-b 1.2s ease-out;
+}
+.grid-cell-watch-changed-a {
+  animation: grid-cell-watch-changed-a 1.2s ease-out;
+}
+.grid-cell-watch-changed-b {
+  animation: grid-cell-watch-changed-b 1.2s ease-out;
+}
+@keyframes grid-row-watch-added-a {
+  0% {
+    background-color: color-mix(in srgb, var(--success) 20%, var(--row-bg));
+  }
+  100% {
+    background-color: var(--row-bg);
+  }
+}
+@keyframes grid-row-watch-added-b {
+  0% {
+    background-color: color-mix(in srgb, var(--success) 20%, var(--row-bg));
+  }
+  100% {
+    background-color: var(--row-bg);
+  }
+}
+@keyframes grid-cell-watch-changed-a {
+  0% {
+    background-color: color-mix(in srgb, var(--warn) 28%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+@keyframes grid-cell-watch-changed-b {
+  0% {
+    background-color: color-mix(in srgb, var(--warn) 28%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.watch-pulse {
+  animation: watch-pulse 1.4s ease-in-out infinite;
+}
+@keyframes watch-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 45%, transparent);
+  }
+  50% {
+    opacity: 0.55;
+    box-shadow: 0 0 0 2px transparent;
+  }
+}
+
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;

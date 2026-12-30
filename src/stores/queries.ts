@@ -2,13 +2,16 @@ import { create } from "zustand";
 import type {
   AppError,
   CellValue,
+  ColumnMeta,
   ConnectionId,
   ExportFormat,
   LocalQueryResult,
+  QueryBatch,
   QueryEvent,
   QueryExportResult,
   QueryParam,
   QueryRequest,
+  QueryStats,
   WorkspaceTab,
 } from "../bindings";
 import { createAppError, normalizeAppError } from "../api/invoke";
@@ -17,15 +20,21 @@ import {
   resultSnapshotDrop,
   resultSnapshotQuery,
 } from "../api/localResults";
-import type {
-  LocalSqlState,
-  ParameterPromptState,
-  QueryTab,
-  ResultView,
-  StagedInsertRow,
-  VirtualColumn,
+import {
+  WATCH_INTERVALS,
+  type LocalSqlState,
+  type ParameterPromptState,
+  type QueryTab,
+  type ResultView,
+  type StagedInsertRow,
+  type VirtualColumn,
+  type WatchHighlights,
+  type WatchIntervalMs,
+  type WatchState,
 } from "../types/ui";
-import type { ParameterInput } from "../utils/params";
+import { detectParameters, type ParameterInput } from "../utils/params";
+import { diffResultRows } from "../utils/rowDiff";
+import { isReadOnlySql } from "../utils/sql";
 import type { ExplainPlan } from "../utils/explain";
 import { filterValuesEqual, type LocalFilter } from "../utils/columnProfile";
 import { formatJsonPathLabel, type JsonPathSegment } from "../utils/jsonPath";
@@ -43,8 +52,57 @@ import {
 
 let tabSequence = 0;
 let titleSequence = 0;
+let watchHighlightSequence = 0;
 
 export const DEFAULT_LOCAL_SQL = "SELECT * FROM results ";
+
+export function createWatchState(): WatchState {
+  return {
+    enabled: false,
+    intervalMs: 2000,
+    lastTickAt: null,
+    pausedReason: null,
+  };
+}
+
+export function watchBlockedReason(
+  tab: Pick<QueryTab, "lastExecutedSql" | "lastQueryParams">,
+): string | null {
+  if (!tab.lastExecutedSql) {
+    return "Run a read-only query before enabling Watch.";
+  }
+  if (!isReadOnlySql(tab.lastExecutedSql)) {
+    return "Watch only runs read-only SELECT, WITH ... SELECT, and VALUES queries.";
+  }
+  if (
+    detectParameters(tab.lastExecutedSql).length > 0 &&
+    (!tab.lastQueryParams || tab.lastQueryParams.length === 0)
+  ) {
+    return "Run this parameterized query with values before enabling Watch.";
+  }
+  return null;
+}
+
+function columnsEquivalent(
+  prev: readonly ColumnMeta[],
+  next: readonly ColumnMeta[],
+): boolean {
+  if (prev.length !== next.length) return false;
+  for (let index = 0; index < prev.length; index += 1) {
+    const left = prev[index];
+    const right = next[index];
+    if (
+      left.name !== right.name ||
+      left.typeName !== right.typeName ||
+      left.typeOid !== right.typeOid ||
+      left.nullable !== right.nullable ||
+      left.primaryKey !== right.primaryKey
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function createLocalSqlState(): LocalSqlState {
   return {
@@ -111,6 +169,9 @@ function createTabData(
     explainAnalyze: true,
     parameterValues: {},
     parameterPrompt: null,
+    lastQueryParams: null,
+    watch: createWatchState(),
+    watchHighlights: null,
     exportState: null,
   };
 }
@@ -155,6 +216,9 @@ function tabFromWorkspace(saved: WorkspaceTab): QueryTab {
     explainAnalyze: true,
     parameterValues: {},
     parameterPrompt: null,
+    lastQueryParams: null,
+    watch: createWatchState(),
+    watchHighlights: null,
     exportState: null,
   };
 }
@@ -169,6 +233,18 @@ export type AddVirtualColumnInput = {
   sourceColumnName: string;
   path: JsonPathSegment[];
   name?: string;
+};
+
+export type WatchResultApply = {
+  columns: ColumnMeta[];
+  rows: CellValue[][];
+  stats: QueryStats;
+  /** The tab's resultVersion when the watch refresh began. */
+  baseResultVersion: number;
+  /** Result-column indices of the query's primary key, when known. */
+  pkIndices?: readonly number[] | null;
+  queryId?: string | null;
+  completedAt?: number;
 };
 
 export type QueriesState = {
@@ -217,6 +293,15 @@ export type QueriesState = {
   ) => void;
   clearQuickFilter: (tabId: string) => void;
   setProfileBars: (tabId: string, enabled: boolean) => void;
+  setWatchEnabled: (tabId: string, enabled: boolean) => boolean;
+  setWatchInterval: (tabId: string, intervalMs: WatchIntervalMs) => void;
+  pauseWatch: (tabId: string, reason: string) => void;
+  markWatchTick: (tabId: string, at: number) => void;
+  applyWatchResult: (
+    tabId: string,
+    payload: WatchResultApply,
+  ) => WatchHighlights | null;
+  clearWatchHighlights: (tabId: string, generation: number) => void;
   setLocalFilter: (tabId: string, filter: LocalFilter) => void;
   removeLocalFilter: (tabId: string, columnIndex: number) => void;
   clearLocalFilters: (tabId: string) => void;
@@ -496,6 +581,10 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         error,
         running: false,
         canceling: false,
+        watch:
+          tab.watch.enabled && !tab.watch.pausedReason
+            ? { ...tab.watch, pausedReason: error.message }
+            : tab.watch,
       })),
     }));
   },
@@ -544,6 +633,133 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) =>
         tab.profileBars === enabled ? tab : { ...tab, profileBars: enabled },
+      ),
+    }));
+  },
+
+  setWatchEnabled: (tabId, enabled) => {
+    const tab = get().tabs.find((item) => item.id === tabId);
+    if (!tab) return false;
+    if (!enabled) {
+      set((state) => ({
+        tabs: mapTab(state.tabs, tabId, (item) =>
+          !item.watch.enabled && item.watch.pausedReason === null
+            ? item
+            : { ...item, watch: { ...item.watch, enabled: false, pausedReason: null } },
+        ),
+      }));
+      return true;
+    }
+    if (watchBlockedReason(tab)) return false;
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (item) =>
+        item.watch.enabled && item.watch.pausedReason === null
+          ? item
+          : { ...item, watch: { ...item.watch, enabled: true, pausedReason: null } },
+      ),
+    }));
+    return true;
+  },
+
+  setWatchInterval: (tabId, intervalMs) => {
+    if (!WATCH_INTERVALS.includes(intervalMs)) return;
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.watch.intervalMs === intervalMs
+          ? tab
+          : { ...tab, watch: { ...tab.watch, intervalMs } },
+      ),
+    }));
+  },
+
+  pauseWatch: (tabId, reason) => {
+    const pausedReason = reason.trim() || "Watch query failed.";
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (!tab.watch.enabled || tab.watch.pausedReason === pausedReason) return tab;
+        return { ...tab, watch: { ...tab.watch, pausedReason } };
+      }),
+    }));
+  },
+
+  markWatchTick: (tabId, at) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (!tab.watch.enabled || tab.watch.lastTickAt === at) return tab;
+        return { ...tab, watch: { ...tab.watch, lastTickAt: at } };
+      }),
+    }));
+  },
+
+  applyWatchResult: (tabId, payload) => {
+    const current = get().tabs.find((item) => item.id === tabId);
+    if (
+      !current ||
+      !current.watch.enabled ||
+      current.watch.pausedReason ||
+      current.resultVersion !== payload.baseResultVersion
+    ) {
+      return null;
+    }
+    const prevRows = current.batches.flatMap((batch) => batch.rows);
+    const diff = diffResultRows(
+      current.columns,
+      prevRows,
+      payload.columns,
+      payload.rows,
+      payload.pkIndices ?? null,
+    );
+    const sameColumns = columnsEquivalent(current.columns, payload.columns);
+    const columns = sameColumns ? current.columns : payload.columns;
+    const virtualColumns = sameColumns ? current.virtualColumns : [];
+    const batch: QueryBatch = {
+      queryId: current.queryId ?? payload.queryId ?? "watch",
+      batchIndex: 0,
+      rows: payload.rows,
+    };
+    const completedAt = payload.completedAt ?? Date.now();
+    let highlights: WatchHighlights | null = null;
+    if (diff.changedCells.size > 0 || diff.addedRows.size > 0) {
+      watchHighlightSequence += 1;
+      highlights = {
+        changedCells: diff.changedCells,
+        addedRows: diff.addedRows,
+        removedCount: diff.removedCount,
+        generation: watchHighlightSequence,
+      };
+    }
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) => {
+        if (
+          !tab.watch.enabled ||
+          tab.watch.pausedReason ||
+          tab.resultVersion !== payload.baseResultVersion
+        ) {
+          return tab;
+        }
+        return {
+          ...tab,
+          columns,
+          virtualColumns,
+          batches: [batch],
+          rowCount: payload.rows.length,
+          resultVersion: tab.resultVersion + 1,
+          stats: payload.stats,
+          error: null,
+          watch: { ...tab.watch, lastTickAt: completedAt },
+          watchHighlights: highlights,
+        };
+      }),
+    }));
+    return highlights;
+  },
+
+  clearWatchHighlights: (tabId, generation) => {
+    set((state) => ({
+      tabs: mapTab(state.tabs, tabId, (tab) =>
+        tab.watchHighlights?.generation === generation
+          ? { ...tab, watchHighlights: null }
+          : tab,
       ),
     }));
   },
@@ -863,14 +1079,20 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     const tab = state.tabs.find((item) => item.id === tabId);
     if (!tab || tab.running || tab.connectionId === null) return null;
     const queryId = generateUuidV4();
+    const nextParams = params && params.length > 0 ? params : null;
     const request: QueryRequest = {
       queryId,
       connectionId: tab.connectionId,
       databaseName: tab.databaseName,
       sql,
       rowCap: null,
-      params: params ?? null,
+      params: nextParams,
+      recordHistory: null,
     };
+    const watchBlocked = watchBlockedReason({
+      lastExecutedSql: sql,
+      lastQueryParams: nextParams,
+    });
     if (
       tab.localSql.open ||
       tab.localSql.snapshotVersion !== null ||
@@ -894,6 +1116,11 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
         stats: null,
         error: null,
         lastExecutedSql: sql,
+        lastQueryParams: nextParams,
+        watch:
+          item.watch.enabled && watchBlocked && !item.watch.pausedReason
+            ? { ...item.watch, pausedReason: watchBlocked }
+            : item.watch,
         localFilters: [],
         edits: {},
         stagedInserts: [],
@@ -920,6 +1147,7 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
       sql: explainSql,
       rowCap: null,
       params: null,
+      recordHistory: null,
     };
     set((current) => ({
       tabs: mapTab(current.tabs, tabId, (item) => ({
@@ -983,6 +1211,10 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
               canceling: false,
               runKind: null,
               error: event.error,
+              watch:
+                tab.watch.enabled && !tab.watch.pausedReason
+                  ? { ...tab.watch, pausedReason: event.error.message }
+                  : tab.watch,
             };
         }
       }),
@@ -993,7 +1225,17 @@ export const useQueriesStore = create<QueriesState>((set, get) => ({
     set((state) => ({
       tabs: mapTab(state.tabs, tabId, (tab) => {
         if (tab.queryId !== queryId) return tab;
-        return { ...tab, running: false, canceling: false, runKind: null, error };
+        return {
+          ...tab,
+          running: false,
+          canceling: false,
+          runKind: null,
+          error,
+          watch:
+            tab.watch.enabled && !tab.watch.pausedReason
+              ? { ...tab.watch, pausedReason: error.message }
+              : tab.watch,
+        };
       }),
     }));
   },

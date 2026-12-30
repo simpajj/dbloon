@@ -124,6 +124,9 @@ export function ResultsPane() {
         explain: active.explain,
         resultView: active.resultView,
         runKind: active.runKind,
+        lastQueryParams: active.lastQueryParams,
+        watch: active.watch,
+        watchHighlights: active.watchHighlights,
         exportState: active.exportState,
       };
     }),
@@ -210,6 +213,7 @@ export function ResultsPane() {
         edits: {},
         stagedInserts: [],
         stagedDeletes: [],
+        watchHighlights: null,
       }
     : tab;
   const statusTab = localResult

@@ -1737,6 +1737,7 @@ impl ConnectionManager {
         let connection_id = request.connection_id.clone();
         let sql = request.sql.clone();
         let params = request.params.clone();
+        let should_record_history = request.record_history.unwrap_or(true);
         let history_sql = sql.clone();
         let history_connection_name = session.info.name.clone();
         let history_driver = session.info.driver;
@@ -1780,6 +1781,9 @@ impl ConnectionManager {
             let duration_ms = elapsed_ms(started);
             let record_history =
                 |status: HistoryStatus, rows_returned: u64, error_message: Option<&str>| {
+                    if !should_record_history {
+                        return;
+                    }
                     let entry = NewHistoryEntry {
                         connection_id: &connection_id,
                         connection_name: &history_connection_name,
@@ -2826,6 +2830,7 @@ mod tests {
             sql: sql.to_owned(),
             row_cap,
             params: None,
+            record_history: None,
         }
     }
 
@@ -3016,6 +3021,7 @@ mod tests {
                   :big AS repeated -- :ignored\n"
                 .to_owned(),
             row_cap: None,
+            record_history: None,
             params: Some(vec![
                 QueryParam {
                     name: ":big".to_owned(),
@@ -3063,6 +3069,7 @@ mod tests {
             sql: "SELECT :big".to_owned(),
             row_cap: None,
             params: Some(vec![]),
+            record_history: None,
         };
         let error = manager
             .start_query(missing_with_empty)
@@ -4571,6 +4578,24 @@ mod tests {
         assert_eq!(manager.history_list(None, None, None).expect("list").len(), 3);
         assert_eq!(manager.history_clear(Some(&id)).expect("clear"), 3);
         assert!(manager.history_list(None, None, None).expect("list").is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_watch_requests_can_skip_history_recording() {
+        let (_temp, manager, id) = sqlite_query_manager().await;
+        let mut watch_request = request(&id, "SELECT 1", None);
+        watch_request.record_history = Some(false);
+        manager
+            .execute_query_collect(watch_request)
+            .await
+            .expect("watch query");
+        let entries = manager
+            .history_list(None, None, None)
+            .expect("list history");
+        assert!(
+            entries.is_empty(),
+            "record_history=false must not append to history.db"
+        );
     }
 
     #[tokio::test]

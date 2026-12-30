@@ -5,6 +5,7 @@ import { QuickSwitcher } from "./components/common/QuickSwitcher";
 import { ReadOnlyConfirmationModalHost } from "./components/common/ReadOnlyConfirmationModal";
 import { TableExportToasts } from "./components/schema/TableExportToasts";
 import { useQueryExecution } from "./hooks/useQueryExecution";
+import { useWatchMode } from "./hooks/useWatchMode";
 import { useWorkspacePersistence } from "./hooks/useWorkspacePersistence";
 import { useConnectionsStore } from "./stores/connections";
 import { useQueriesStore } from "./stores/queries";
@@ -30,6 +31,7 @@ export function App() {
   const { cancel } = useQueryExecution();
   const actionGate = useMemo(() => createActionGate(), []);
   useWorkspacePersistence();
+  useWatchMode();
 
   useEffect(() => {
     void useConnectionsStore.getState().load();

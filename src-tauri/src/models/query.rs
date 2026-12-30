@@ -49,6 +49,11 @@ pub struct QueryRequest {
     /// full backward compatibility with parameter-free requests.
     #[serde(default)]
     pub params: Option<Vec<QueryParam>>,
+    /// Whether to append this execution to `history.db`. `None` defaults to
+    /// `true`; Watch refreshes pass `Some(false)` so background polling does not
+    /// spam query history.
+    #[serde(default)]
+    pub record_history: Option<bool>,
 }
 
 impl QueryRequest {

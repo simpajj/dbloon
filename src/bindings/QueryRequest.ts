@@ -20,4 +20,10 @@ rowCap: number | null,
  * User-supplied placeholder bindings. `None` leaves SQL untouched for
  * full backward compatibility with parameter-free requests.
  */
-params: Array<QueryParam> | null, };
+params: Array<QueryParam> | null, 
+/**
+ * Whether to append this execution to `history.db`. `None` defaults to
+ * `true`; Watch refreshes pass `Some(false)` so background polling does not
+ * spam query history.
+ */
+recordHistory: boolean | null, };

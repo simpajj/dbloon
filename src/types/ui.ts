@@ -8,6 +8,7 @@ import type {
   LocalQueryResult,
   QueryBatch,
   QueryExportResult,
+  QueryParam,
   QueryStats,
   SchemaNode,
 } from "../bindings";
@@ -19,6 +20,27 @@ import type { DetectedParameter, ParameterInput } from "../utils/params";
 export type ResultView = "results" | "explain";
 
 export type QueryRunKind = "query" | "explain";
+
+export type WatchIntervalMs = 1000 | 2000 | 5000 | 10000;
+
+export const WATCH_INTERVALS: ReadonlyArray<WatchIntervalMs> = [
+  1000, 2000, 5000, 10000,
+];
+
+export type WatchState = {
+  enabled: boolean;
+  intervalMs: WatchIntervalMs;
+  lastTickAt: number | null;
+  pausedReason: string | null;
+};
+
+export type WatchHighlights = {
+  changedCells: Set<string>;
+  addedRows: Set<number>;
+  removedCount: number;
+  /** Monotonic highlight nonce so repeated flashes restart their CSS animation. */
+  generation: number;
+};
 
 export type SchemaTreeChildrenState = "unloaded" | "loading" | "loaded" | "error";
 
@@ -131,6 +153,12 @@ export type QueryTab = {
   parameterValues: Record<string, ParameterInput>;
   /** Pending parameter prompt for this tab, if a run is waiting for values. */
   parameterPrompt: ParameterPromptState | null;
+  /** Bindings from the last executed query (reused by Watch refreshes). */
+  lastQueryParams: QueryParam[] | null;
+  /** Per-tab Watch mode state (in memory; never persisted). */
+  watch: WatchState;
+  /** Current transient Watch highlight markers, cleared after the animation. */
+  watchHighlights: WatchHighlights | null;
   exportState: ExportJobState | null;
 };
 

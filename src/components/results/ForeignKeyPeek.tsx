@@ -181,6 +181,7 @@ export function ForeignKeyPeek({
             sql,
             rowCap: 1,
             params: null,
+            recordHistory: null,
           };
           let columns: ColumnMeta[] = [];
           const rows: CellValue[][] = [];
