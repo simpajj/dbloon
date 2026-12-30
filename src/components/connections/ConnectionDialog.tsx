@@ -406,7 +406,7 @@ function ConnectionDialogForm({
           <div className="rounded-[6px] border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11px] text-danger">
             <div className="font-medium">{error.message}</div>
             {error.sqlState || error.nativeCode !== null ? (
-              <div className="mt-0.5 font-mono text-[10px] opacity-80">
+              <div className="mt-0.5 text-[10px] tabular-nums opacity-80">
                 {error.sqlState ? `SQLSTATE ${error.sqlState}` : ""}
                 {error.sqlState && error.nativeCode !== null ? " · " : ""}
                 {error.nativeCode !== null ? `code ${error.nativeCode}` : ""}

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import type { AppError, ConnectionConfig, ConnectionTestResult } from "../../bindings";
 import { normalizeAppError } from "../../api/invoke";
 import { Icon } from "../common/Icons";
@@ -22,6 +23,7 @@ import {
 import { quoteIdentifier } from "../../utils/sql";
 
 export function Sidebar() {
+  const titlebarOverlay = isTauri();
   const configs = useConnectionsStore((state) => state.configs);
   const activeId = useConnectionsStore((state) => state.activeConnectionId);
   const session = useConnectionsStore((state) =>
@@ -240,14 +242,28 @@ export function Sidebar() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-panel">
-      <div className="flex h-8 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-border px-2.5">
-        <span className="min-w-0 flex-1 truncate whitespace-nowrap text-[10px] font-semibold uppercase tracking-[0.08em] text-muted">
-          Connections
+      <div
+        data-tauri-drag-region
+        className={`@container flex h-10 min-w-0 shrink-0 items-center justify-between gap-1.5 overflow-hidden border-b border-border ${
+          titlebarOverlay ? "pl-[76px] pr-1.5" : "px-2.5"
+        }`}
+      >
+        <span
+          data-tauri-drag-region
+          title="Connections"
+          className="min-w-0 flex-1 truncate whitespace-nowrap text-[10px] font-semibold uppercase tracking-[0.08em] text-muted"
+        >
+          <span
+            data-tauri-drag-region
+            className="hidden @min-[172px]:inline"
+          >
+            Connections
+          </span>
         </span>
-        <div className="flex shrink-0 items-center gap-0.5 overflow-hidden">
+        <div className="flex shrink-0 items-center gap-0 overflow-hidden">
           <button
             type="button"
-            className="btn btn-ghost btn-icon shrink-0"
+            className="btn btn-ghost btn-icon h-6 w-5 shrink-0"
             title="New connection"
             aria-label="New connection"
             onClick={openCreateDialog}
@@ -256,7 +272,7 @@ export function Sidebar() {
           </button>
           <button
             type="button"
-            className="btn btn-ghost btn-icon shrink-0"
+            className="btn btn-ghost btn-icon h-6 w-5 shrink-0"
             title="Edit connection"
             aria-label="Edit connection"
             disabled={!activeConfig}
@@ -266,7 +282,7 @@ export function Sidebar() {
           </button>
           <button
             type="button"
-            className="btn btn-ghost btn-icon shrink-0"
+            className="btn btn-ghost btn-icon h-6 w-5 shrink-0"
             title="Test connection"
             aria-label="Test connection"
             disabled={!activeConfig || testing}
@@ -276,7 +292,7 @@ export function Sidebar() {
           </button>
           <button
             type="button"
-            className="btn btn-ghost btn-icon shrink-0 hover:text-danger"
+            className="btn btn-ghost btn-icon h-6 w-5 shrink-0 hover:text-danger"
             title="Delete connection"
             aria-label="Delete connection"
             disabled={!activeConfig}
@@ -288,10 +304,10 @@ export function Sidebar() {
       </div>
 
       <div className="shrink-0 space-y-1.5 border-b border-border p-2">
-        <div ref={connectionMenuRef} className="relative">
+        <div ref={connectionMenuRef} className="relative flex items-center gap-1">
           <button
             type="button"
-            className="input flex h-[24px] w-full items-center gap-1.5 px-1.5 text-left"
+            className="flex h-[26px] min-w-0 flex-1 items-center gap-1.5 rounded-[5px] bg-[var(--subtle-fill)] px-1.5 text-left hover:bg-[var(--subtle-fill-hover)] disabled:opacity-55"
             onClick={() => setConnectionMenuOpen((open) => !open)}
             disabled={configs.length === 0}
             aria-label="Connection"
@@ -334,6 +350,55 @@ export function Sidebar() {
             )}
             <Icon name="chevronDown" size={9} className="shrink-0 text-faint" />
           </button>
+          {connected ? (
+            <>
+              {activeConfig?.driver === "postgres" ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon shrink-0"
+                  title="Inspect live PostgreSQL sessions and locks"
+                  aria-label="Sessions"
+                  onClick={() => {
+                    setConnectionMenuOpen(false);
+                    setSessionsOpen(true);
+                  }}
+                >
+                  <Icon name="activity" />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon shrink-0 hover:text-danger"
+                title="Disconnect"
+                aria-label="Disconnect"
+                disabled={disconnecting}
+                onClick={() => {
+                  setConnectionMenuOpen(false);
+                  void handleDisconnect();
+                }}
+              >
+                {disconnecting ? <Spinner /> : <Icon name="unplug" />}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary h-[26px] shrink-0 px-2"
+              title="Connect"
+              disabled={!activeConfig || connecting}
+              onClick={() => {
+                setConnectionMenuOpen(false);
+                void handleConnect();
+              }}
+            >
+              {connecting ? (
+                <Spinner className="border-white/40 border-t-white" />
+              ) : (
+                <Icon name="plug" size={10} />
+              )}
+              {connecting ? "Connecting…" : "Connect"}
+            </button>
+          )}
           {connectionMenuOpen ? (
             <div
               role="listbox"
@@ -391,41 +456,6 @@ export function Sidebar() {
           ) : null}
         </div>
 
-        {connected ? (
-          <div className="flex gap-1.5">
-            <button
-              type="button"
-              className="btn min-w-0 flex-1"
-              onClick={() => void handleDisconnect()}
-              disabled={disconnecting}
-            >
-              {disconnecting ? <Spinner /> : <Icon name="unplug" />}
-              Disconnect
-            </button>
-            {activeConfig?.driver === "postgres" ? (
-              <button
-                type="button"
-                className="btn min-w-0 flex-1"
-                title="Inspect live PostgreSQL sessions and locks"
-                onClick={() => setSessionsOpen(true)}
-              >
-                <Icon name="activity" />
-                Sessions
-              </button>
-            ) : null}
-          </div>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-primary w-full"
-            onClick={() => void handleConnect()}
-            disabled={!activeConfig || connecting}
-          >
-            {connecting ? <Spinner className="border-white/40 border-t-white" /> : <Icon name="plug" />}
-            {connecting ? "Connecting…" : "Connect"}
-          </button>
-        )}
-
         {session ? (
           <div
             className="flex min-w-0 items-center gap-1.5 px-0.5 text-[10px] text-muted"
@@ -461,7 +491,7 @@ export function Sidebar() {
               </button>
             </div>
             {operationError.sqlState ? (
-              <div className="mt-0.5 font-mono text-[9.5px] opacity-80">
+              <div className="mt-0.5 text-[9.5px] tabular-nums opacity-80">
                 SQLSTATE {operationError.sqlState}
               </div>
             ) : null}
@@ -472,7 +502,7 @@ export function Sidebar() {
           <div className="flex items-start gap-1 rounded-[5px] border border-success/40 bg-success/10 p-1.5 text-[10.5px] text-success">
             <Icon name="check" size={11} className="mt-0.5 shrink-0" />
             <span className="min-w-0 break-words">
-              {testResult.serverVersion} · {testResult.latencyMs} ms
+              {testResult.serverVersion} · <span className="tabular-nums">{testResult.latencyMs} ms</span>
             </span>
           </div>
         ) : null}
@@ -491,15 +521,15 @@ export function Sidebar() {
         <div
           role="tablist"
           aria-label="Sidebar view"
-          className="flex h-[21px] items-center rounded-[5px] border border-border bg-bg p-0.5"
+          className="flex h-[21px] items-center rounded-[6px] bg-[var(--subtle-fill)] p-0.5"
         >
           <button
             type="button"
             role="tab"
             aria-selected={sidebarView === "schema"}
-            className={`h-full rounded-[3px] px-2 text-[10px] font-medium ${
+            className={`h-full rounded-[4px] px-2 text-[10px] font-medium ${
               sidebarView === "schema"
-                ? "bg-[var(--active)] text-fg"
+                ? "bg-panel text-fg shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
                 : "text-muted hover:text-fg"
             }`}
             onClick={() => setSidebarView("schema")}
@@ -510,9 +540,9 @@ export function Sidebar() {
             type="button"
             role="tab"
             aria-selected={sidebarView === "workbooks"}
-            className={`h-full rounded-[3px] px-2 text-[10px] font-medium ${
+            className={`h-full rounded-[4px] px-2 text-[10px] font-medium ${
               sidebarView === "workbooks"
-                ? "bg-[var(--active)] text-fg"
+                ? "bg-panel text-fg shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
                 : "text-muted hover:text-fg"
             }`}
             onClick={() => setSidebarView("workbooks")}

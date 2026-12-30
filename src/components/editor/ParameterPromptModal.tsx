@@ -149,8 +149,8 @@ export function ParameterPromptModal({
       >
         <p className="mb-3 text-[11px] text-muted">
           Enter values for this statement&rsquo;s parameters. Press{" "}
-          <span className="font-mono text-fg/80">Enter</span> to run or{" "}
-          <span className="font-mono text-fg/80">Esc</span> to cancel.
+          <span className="text-fg/80">Enter</span> to run or{" "}
+          <span className="text-fg/80">Esc</span> to cancel.
         </p>
         <div className="space-y-2">
           {placeholders.map((placeholder, index) => {

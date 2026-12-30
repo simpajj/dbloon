@@ -13,6 +13,7 @@ function countPlanNodes(nodes: ExplainNode[]): number {
 
 export function StatusBar({
   tab,
+  columnCount = 0,
   view = "results",
   plan = null,
   runKind = null,
@@ -21,6 +22,7 @@ export function StatusBar({
     QueryTab,
     "running" | "canceling" | "rowCount" | "stats" | "error" | "lastExecutedSql"
   >;
+  columnCount?: number;
   view?: ResultView;
   plan?: ExplainPlan | null;
   runKind?: QueryRunKind | null;
@@ -35,7 +37,7 @@ export function StatusBar({
   if (view === "explain") {
     const nodeCount = plan ? countPlanNodes(plan.roots) : 0;
     return (
-      <div className="flex h-6 shrink-0 items-center gap-2 overflow-hidden border-t border-border bg-panel px-2.5 text-[10.5px] text-muted">
+      <div className="flex h-6 shrink-0 items-center gap-2 overflow-hidden border-t border-border bg-panel px-2.5 text-[10.5px] tabular-nums text-muted">
         <div className="flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap">
           {tab.running && runKind === "explain" ? (
             <>
@@ -82,7 +84,7 @@ export function StatusBar({
   }
 
   return (
-    <div className="flex h-6 shrink-0 items-center gap-2 overflow-hidden border-t border-border bg-panel px-2.5 text-[10.5px] text-muted">
+    <div className="flex h-6 shrink-0 items-center gap-2 overflow-hidden border-t border-border bg-panel px-2.5 text-[10.5px] tabular-nums text-muted">
       <div className="flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap">
         {tab.running ? (
           <>
@@ -92,6 +94,14 @@ export function StatusBar({
             <span>
               {tab.rowCount} {tab.rowCount === 1 ? "row" : "rows"}
             </span>
+            {columnCount > 0 ? (
+              <>
+                <span>·</span>
+                <span>
+                  {columnCount} {columnCount === 1 ? "col" : "cols"}
+                </span>
+              </>
+            ) : null}
           </>
         ) : stats ? (
           <>
@@ -100,11 +110,19 @@ export function StatusBar({
             <span>
               {stats.rowsReturned} {stats.rowsReturned === 1 ? "row" : "rows"}
             </span>
+            {columnCount > 0 ? (
+              <>
+                <span>·</span>
+                <span>
+                  {columnCount} {columnCount === 1 ? "col" : "cols"}
+                </span>
+              </>
+            ) : null}
             {stats.rowsAffected !== null ? (
               <>
                 <span>·</span>
                 <span>
-                  Rows affected: <span className="font-mono text-fg/90">{stats.rowsAffected}</span>
+                  Rows affected: <span className="text-fg/90">{stats.rowsAffected}</span>
                 </span>
               </>
             ) : null}

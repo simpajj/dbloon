@@ -270,7 +270,7 @@ export function ExplainView({
         <div className="text-[12px] text-muted">No execution plan yet</div>
         <div className="text-[10.5px] text-faint">
           Explain the selection or statement at the cursor with{" "}
-          <span className="font-mono text-fg/80">⌘⇧E</span>
+          <span className="text-fg/80">⌘⇧E</span>
         </div>
       </div>
     );
@@ -454,7 +454,7 @@ export function ExplainView({
           <aside className="flex w-[330px] max-w-[48%] shrink-0 flex-col border-l border-border bg-panel">
             <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border px-2.5">
               <span className="text-[11px] font-semibold text-fg/90">Node inspector</span>
-              <span className="truncate font-mono text-[9.5px] text-faint">
+              <span className="truncate text-[9.5px] tabular-nums text-faint">
                 {selectedNode.nodeType}
               </span>
             </div>

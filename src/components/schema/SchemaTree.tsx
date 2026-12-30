@@ -148,7 +148,7 @@ function TreeRow({
         >
           <Icon name={iconForKind(node.kind)} size={12} />
         </span>
-        <span className="min-w-0 truncate font-mono text-[11.5px]">{node.name}</span>
+        <span className="min-w-0 truncate text-[11.5px]">{node.name}</span>
         {node.detail ? (
           <span className="min-w-0 truncate text-[10px] text-faint">{node.detail}</span>
         ) : null}
@@ -397,7 +397,7 @@ export function SchemaTree({
         <select
           aria-label="Database"
           title={driver === "sqlite" ? "SQLite database" : "Database inspected in the Schema sidebar"}
-          className="input h-[22px] min-w-0 flex-1 py-0 font-mono text-[11px]"
+          className="input h-[22px] min-w-0 flex-1 border-transparent bg-[var(--subtle-fill)] py-0 text-[11px] hover:bg-[var(--subtle-fill-hover)]"
           value={driver === "sqlite" ? "main" : (databaseName ?? "")}
           disabled={
             driver === "sqlite" ||
@@ -448,7 +448,7 @@ export function SchemaTree({
             <Icon name="search" size={11} />
           </span>
           <input
-            className="input h-[22px] pl-6 text-[11px]"
+            className="input h-[22px] border-transparent bg-[var(--subtle-fill)] pl-6 text-[11px] hover:bg-[var(--subtle-fill-hover)]"
             value={search}
             onChange={(event) =>
               setSearch(connectionId, event.target.value, databaseName)

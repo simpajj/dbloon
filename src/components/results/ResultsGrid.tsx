@@ -126,7 +126,7 @@ function CopyMenuItems({
         onClick={run(() => onCopy("tsv"))}
       >
         <span>Copy (TSV)</span>
-        <span className="font-mono text-[9px] text-faint">⌘C</span>
+        <span className="text-[9px] tabular-nums text-faint">⌘C</span>
       </button>
       <button
         type="button"
@@ -1235,25 +1235,22 @@ export function ResultsGrid({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-7 shrink-0 items-center gap-2 border-b border-border bg-panel px-2 text-[10.5px] text-muted">
-        <span className="whitespace-nowrap">
-          {rowCount} {rowCount === 1 ? "row" : "rows"} × {columns.length}{" "}
-          {columns.length === 1 ? "column" : "columns"}
-        </span>
         {activeSortLabel ? (
           <span className="truncate whitespace-nowrap">
-            · sorted by <span className="font-mono text-fg/85">{activeSortLabel}</span>
+            Sorted by <span className="text-fg/85">{activeSortLabel}</span>
           </span>
         ) : null}
         {bounds ? (
-          <span className="whitespace-nowrap">
-            · {selectedCount} {selectedCount === 1 ? "cell" : "cells"} selected
+          <span className="whitespace-nowrap tabular-nums">
+            {activeSortLabel ? "· " : ""}
+            {selectedCount} {selectedCount === 1 ? "cell" : "cells"} selected
           </span>
         ) : null}
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {editability.editable && editability.target ? (
             <button
               type="button"
-              className="btn btn-ghost h-[19px] px-1.5 text-[10px] text-emerald-400 hover:bg-emerald-500/10"
+              className="btn btn-ghost h-[19px] px-1.5 text-[10px] text-success hover:bg-success/10"
               disabled={tab.running}
               title="Add a staged draft row (INSERT; DEFAULT columns are omitted)"
               onClick={handleAddStagedRow}
@@ -1297,7 +1294,7 @@ export function ResultsGrid({
           ) : null}
           {editability.editable ? (
             <span
-              className="hidden whitespace-nowrap px-1 text-[10px] text-faint xl:inline"
+              className="whitespace-nowrap px-1 text-[10px] text-faint"
               title={editability.reason}
             >
               Editable
@@ -1477,7 +1474,7 @@ export function ResultsGrid({
                     }}
                   >
                     <span>{EXPORT_FORMAT_LABELS[format]}</span>
-                    <span className="font-mono text-[9px] text-faint">.{format}</span>
+                    <span className="text-[9px] tabular-nums text-faint">.{format}</span>
                   </button>
                 ))}
               </div>
@@ -1512,7 +1509,7 @@ export function ResultsGrid({
               role="row"
             >
               <div
-                className="flex shrink-0 items-center justify-center border-r border-border text-[10px] text-faint"
+                className="sticky left-0 z-30 flex shrink-0 items-center justify-center border-r border-border bg-panel2 text-[10px] tabular-nums text-muted"
                 style={{ width: ROW_NUM_WIDTH, height: HEADER_HEIGHT }}
               >
                 #
@@ -1539,14 +1536,14 @@ export function ResultsGrid({
                       </span>
                       {isPk ? (
                         <span
-                          className="shrink-0 rounded-[2px] border border-accent/25 bg-accent/10 px-0.5 font-mono text-[8px] font-semibold leading-[12px] text-accent/90"
+                          className="shrink-0 rounded-[2px] bg-accent/10 px-1 text-[8.5px] font-semibold leading-[13px] text-accent"
                           title="Primary key"
                         >
                           PK
                         </span>
                       ) : null}
                       <span
-                        className="max-w-[84px] shrink-0 truncate rounded-[3px] border border-border bg-bg/60 px-1 font-mono text-[9px] leading-[13px] text-muted"
+                        className="max-w-[84px] shrink-0 truncate rounded-[3px] bg-[var(--subtle-fill)] px-1 text-[9.5px] leading-[13px] text-muted"
                         title={`${column.typeName}${isPk ? " · primary key" : ""}${
                           column.nullable === false ? " · not null" : ""
                         }`}
@@ -1602,16 +1599,12 @@ export function ResultsGrid({
                   ref.kind === "draft"
                     ? `draft-${ref.draftId}`
                     : `row-${ref.originalRow}`;
-                const rowClassName = [
-                  "absolute left-0 top-0 flex border-b border-border/50",
-                  isDeleted
-                    ? "bg-danger/10 hover:bg-danger/15"
-                    : isDraft
-                      ? "bg-emerald-500/10 hover:bg-emerald-500/15"
-                      : "hover:bg-[var(--hover)]",
-                ]
-                  .filter(Boolean)
-                  .join(" ");
+                const rowToneClass = isDeleted
+                  ? "grid-row grid-row-deleted"
+                  : isDraft
+                    ? "grid-row grid-row-draft"
+                    : `grid-row${displayRow % 2 === 1 ? " grid-row-striped" : ""}`;
+                const rowClassName = `absolute left-0 top-0 flex border-b border-border/50 ${rowToneClass}`;
                 return (
                   <div
                     key={rowKey}
@@ -1625,14 +1618,14 @@ export function ResultsGrid({
                     role="row"
                   >
                     <div
-                      className={`flex shrink-0 cursor-default select-none items-center gap-1 border-r border-border/60 font-mono text-[10px] ${
+                      className={`sticky left-0 z-10 flex shrink-0 cursor-default select-none items-center gap-1 border-r border-border/60 bg-inherit text-[10px] tabular-nums ${
                         isDraft
-                          ? "justify-between pl-1 text-emerald-400"
+                          ? "justify-between pl-1 text-success"
                           : isDeleted
                             ? "justify-between pl-1 text-danger"
                             : rowHasEdits
                               ? "justify-between pl-1 text-warn"
-                              : "justify-end pr-1.5 text-faint"
+                              : "justify-end pr-1.5 text-muted"
                       }`}
                       style={{ width: ROW_NUM_WIDTH, height: ROW_HEIGHT }}
                       onPointerDown={(event) => handleRowNumberPointerDown(event, displayRow)}
@@ -1651,7 +1644,7 @@ export function ResultsGrid({
                           <span className="font-semibold">+</span>
                           <button
                             type="button"
-                            className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[2px] text-emerald-400/90 hover:bg-emerald-500/20"
+                            className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[2px] text-success hover:bg-success/15"
                             title="Remove draft row"
                             aria-label="Remove draft row"
                             onPointerDown={(event) => event.stopPropagation()}
@@ -1771,15 +1764,18 @@ export function ResultsGrid({
                         fullDisplayText.length > 400
                           ? `${fullDisplayText.slice(0, 400)}…`
                           : fullDisplayText;
+                      const isLikelyClipped =
+                        canInspect &&
+                        (isLarge || fullDisplayText.length * 6.6 > width - 22);
                       const valueTitle = isDefault
                         ? "DEFAULT (column omitted from INSERT)"
                         : isNull
                           ? "NULL"
                           : isEmptyText
                             ? "Empty string"
-                            : fullDisplayText.length <= 200
-                              ? fullDisplayText
-                              : "Double-click to inspect";
+                            : isLikelyClipped
+                              ? "Truncated preview — hover and click the inspect button to view the full value"
+                              : fullDisplayText;
                       const cellTitle = isEditingCell
                         ? undefined
                         : [
@@ -1929,7 +1925,7 @@ export function ResultsGrid({
                               {ref.kind === "draft" && !isDefault ? (
                                 <button
                                   type="button"
-                                  className="ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-emerald-400/80 hover:bg-emerald-500/20 hover:text-emerald-400"
+                                  className="ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-success/80 hover:bg-success/15 hover:text-success"
                                   title="Reset cell to DEFAULT (omit from INSERT)"
                                   aria-label={`Reset ${column.name} to DEFAULT`}
                                   onPointerDown={(event) => event.stopPropagation()}
@@ -1980,15 +1976,15 @@ export function ResultsGrid({
                                   <Icon name="arrowUpRight" size={9} />
                                 </button>
                               ) : null}
-                              {canInspect && (isLarge || selected) ? (
+                              {canInspect ? (
                                 <button
                                   type="button"
-                                  className={`ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-muted hover:bg-[var(--active)] hover:text-fg ${
+                                  className={`ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-muted hover:bg-[var(--subtle-fill-hover)] hover:text-fg focus-visible:opacity-100 ${
                                     selected
                                       ? "opacity-100"
                                       : "opacity-0 group-hover/cell:opacity-100"
                                   }`}
-                                  title="Inspect value"
+                                  title="Inspect full value"
                                   aria-label={`Inspect ${column.name} value`}
                                   onPointerDown={(event) => event.stopPropagation()}
                                   onClick={(event) => {
@@ -2046,7 +2042,7 @@ export function ResultsGrid({
               <button
                 type="button"
                 role="menuitem"
-                className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-emerald-400 hover:bg-emerald-500/10"
+                className="flex w-full items-center gap-1.5 rounded-[4px] px-2 py-1 text-left text-[10.5px] text-success hover:bg-success/10"
                 onClick={handleAddStagedRow}
               >
                 <Icon name="plus" size={10} />
@@ -2121,7 +2117,7 @@ export function ResultsGrid({
                         setContextMenu(null);
                       }}
                     >
-                      <Icon name="refresh" size={10} className="text-emerald-400" />
+                      <Icon name="refresh" size={10} className="text-success" />
                       <span>Set Cell to DEFAULT</span>
                     </button>
                   ) : null}

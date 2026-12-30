@@ -49,10 +49,10 @@ function EmptyResults({
         {tab.stats.rowsAffected !== null ? (
           <span>
             Rows affected:{" "}
-            <span className="font-mono text-fg">{tab.stats.rowsAffected}</span>
+            <span className="tabular-nums text-fg">{tab.stats.rowsAffected}</span>
           </span>
         ) : null}
-        <span className="text-[10.5px] text-faint">
+        <span className="text-[10.5px] tabular-nums text-faint">
           {tab.stats.durationMs} ms · no result set returned
         </span>
       </div>
@@ -64,11 +64,11 @@ function EmptyResults({
       <div className="text-[12px] text-muted">No results yet</div>
       <div className="text-[10.5px] text-faint">
         Run the selection or statement at the cursor with{" "}
-        <span className="font-mono text-fg/80">⌘↵</span>
+        <span className="tabular-nums text-fg/80">⌘↵</span>
       </div>
       <div className="text-[10px] text-faint">
         Double-click a table in the sidebar to run{" "}
-        <span className="font-mono">SELECT * LIMIT 100</span>
+        <span>SELECT * LIMIT 100</span>
       </div>
     </div>
   );
@@ -191,7 +191,7 @@ export function ResultsPane() {
             </span>
           ) : null}
           {tab.explain ? (
-            <span className="ml-auto truncate font-mono text-[9.5px] text-faint">
+            <span className="ml-auto truncate text-[9.5px] tabular-nums text-faint">
               {tab.explain.driver === "sqlite"
                 ? "EXPLAIN QUERY PLAN"
                 : tab.explain.analyzed
@@ -252,6 +252,7 @@ export function ResultsPane() {
 
       <StatusBar
         tab={tab}
+        columnCount={tab.columns.length}
         view={tab.resultView}
         plan={tab.explain}
         runKind={tab.runKind}

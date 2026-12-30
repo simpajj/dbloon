@@ -3,6 +3,7 @@ import { Icon } from "../common/Icons";
 import { Spinner } from "../common/Spinner";
 import { ParameterPromptModal } from "./ParameterPromptModal";
 import { SqlEditor } from "./SqlEditor";
+import { TabOverflowSwitcher } from "./TabOverflowSwitcher";
 import { SaveToWorkbookModal } from "../workbooks/SaveToWorkbookModal";
 import {
   runQueryExecute,
@@ -22,8 +23,13 @@ import {
   isAlertEnvironment,
 } from "../../utils/environment";
 import { saveLinkedWorkbookTab } from "../../utils/workbookSave";
+import type { TabSwitcherItem } from "../../utils/tabSwitcher";
 
-export function QueryWorkspace() {
+export function QueryWorkspace({
+  titlebarInsetLeft = false,
+}: {
+  titlebarInsetLeft?: boolean;
+}) {
   const tabs = useQueriesStore((state) => state.tabs);
   const activeTabId = useQueriesStore((state) => state.activeTabId);
   const createTab = useQueriesStore((state) => state.createTab);
@@ -55,6 +61,9 @@ export function QueryWorkspace() {
   } | null>(null);
   const [saveTargetTabId, setSaveTargetTabId] = useState<string | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const tabScrollRef = useRef<HTMLDivElement>(null);
+  const tabRefs = useRef(new Map<string, HTMLDivElement>());
+  const scrollHideTimerRef = useRef<number | null>(null);
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null;
 
@@ -89,6 +98,48 @@ export function QueryWorkspace() {
       setRenamingTabId(null);
     }
   }, [renamingTabId, tabs]);
+
+  useEffect(() => {
+    if (!activeTabId) return;
+    const frame = window.requestAnimationFrame(() => {
+      tabRefs.current
+        .get(activeTabId)
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeTabId, tabs.length]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollHideTimerRef.current !== null) {
+        window.clearTimeout(scrollHideTimerRef.current);
+      }
+    };
+  }, []);
+
+  const scrollTabIntoView = (tabId: string) => {
+    tabRefs.current
+      .get(tabId)
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  };
+
+  const handleTabScroll = () => {
+    const element = tabScrollRef.current;
+    if (!element) return;
+    element.dataset.scrolling = "true";
+    if (scrollHideTimerRef.current !== null) {
+      window.clearTimeout(scrollHideTimerRef.current);
+    }
+    scrollHideTimerRef.current = window.setTimeout(() => {
+      if (tabScrollRef.current) delete tabScrollRef.current.dataset.scrolling;
+      scrollHideTimerRef.current = null;
+    }, 700);
+  };
+
+  const handleSwitcherSelect = (tabId: string) => {
+    setActiveTab(tabId);
+    window.requestAnimationFrame(() => scrollTabIntoView(tabId));
+  };
 
   const handleNewTab = () => {
     const connectionId =
@@ -141,188 +192,274 @@ export function QueryWorkspace() {
     ? tabs.find((tab) => tab.id === contextMenu.tabId) ?? null
     : null;
 
+  const switcherItems: TabSwitcherItem[] = tabs.map((tab) => {
+    const config = tab.connectionId
+      ? configs.find((item) => item.id === tab.connectionId)
+      : undefined;
+    const connected = tab.connectionId ? !!sessions[tab.connectionId] : false;
+    const badge = tabConnectionBadge(
+      tab.connectionId,
+      config?.name ?? null,
+      connected,
+    );
+    const databaseName =
+      tab.databaseName ??
+      (config
+        ? config.driver === "sqlite"
+          ? "main"
+          : config.database.trim().length > 0
+            ? config.database
+            : null
+        : null);
+    return {
+      id: tab.id,
+      title: tabDisplayTitle(tab),
+      connectionLabel: badge.label,
+      connectionStatus: badge.kind,
+      databaseName,
+    };
+  });
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex h-8 shrink-0 items-stretch border-b border-border bg-panel2">
+      <div
+        className="relative flex h-10 shrink-0 items-stretch bg-panel2"
+        data-tauri-drag-region
+      >
         <div
-          className="flex min-w-0 flex-1 items-stretch overflow-x-auto"
-          role="tablist"
+          aria-hidden
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-0 h-px bg-border"
+        />
+        {titlebarInsetLeft ? (
+          <div
+            data-tauri-drag-region
+            aria-hidden
+            className="h-full w-[76px] shrink-0"
+          />
+        ) : null}
+        <div
+          ref={tabScrollRef}
+          data-tauri-drag-region
+          className="tab-scroll relative z-10 flex min-w-0 flex-1 items-center self-stretch overflow-x-auto overflow-y-hidden py-1.5"
+          onScroll={handleTabScroll}
         >
-          {tabs.map((tab, index) => {
-            const active = tab.id === activeTabId;
-            const config = tab.connectionId
-              ? configs.find((item) => item.id === tab.connectionId)
-              : undefined;
-            const connected = tab.connectionId
-              ? !!sessions[tab.connectionId]
-              : false;
-            const badge = tabConnectionBadge(
-              tab.connectionId,
-              config?.name ?? null,
-              connected,
-            );
-            const environment = connectionEnvironment(config);
-            const environmentView = environmentPresentation(environment);
-            const alertEnvironment = isAlertEnvironment(environment);
-            const linked = !!(tab.workbookId && tab.workbookQueryId);
-            const workbookDirty =
-              linked &&
-              (tab.workbookSavedSql === null || tab.workbookSavedSql !== tab.sql);
-            const displayTitle = tabDisplayTitle(tab);
-            const isRenaming = renamingTabId === tab.id;
+          <div
+            role="tablist"
+            aria-label="Query tabs"
+            data-tauri-drag-region
+            className="flex h-full min-w-max items-center gap-1 px-1.5"
+          >
+            {tabs.map((tab, index) => {
+              const active = tab.id === activeTabId;
+              const config = tab.connectionId
+                ? configs.find((item) => item.id === tab.connectionId)
+                : undefined;
+              const connected = tab.connectionId
+                ? !!sessions[tab.connectionId]
+                : false;
+              const badge = tabConnectionBadge(
+                tab.connectionId,
+                config?.name ?? null,
+                connected,
+              );
+              const environment = connectionEnvironment(config);
+              const environmentView = environmentPresentation(environment);
+              const alertEnvironment = isAlertEnvironment(environment);
+              const linked = !!(tab.workbookId && tab.workbookQueryId);
+              const workbookDirty =
+                linked &&
+                (tab.workbookSavedSql === null || tab.workbookSavedSql !== tab.sql);
+              const displayTitle = tabDisplayTitle(tab);
+              const isRenaming = renamingTabId === tab.id;
 
-            return (
-              <div
-                key={tab.id}
-                role="tab"
-                aria-selected={active}
-                tabIndex={0}
-                draggable={!isRenaming}
-                className={`group flex h-8 min-w-[130px] max-w-[260px] cursor-default select-none items-center gap-1.5 border-r border-border px-2.5 text-[11.5px] ${
-                  active
-                    ? alertEnvironment
-                      ? `bg-bg text-fg ${environmentView.tabTopBorderClass}`
-                      : "bg-bg text-fg shadow-[inset_0_2px_0_var(--accent)]"
-                    : "text-muted hover:bg-[var(--hover)] hover:text-fg"
-                }`}
-                title={`${displayTitle} · ${badge.label}${
-                  environment !== "none" ? ` · ${environmentView.label}` : ""
-                }${config?.readOnly ? " · read-only" : ""}${
-                  badge.disconnected ? " (disconnected)" : ""
-                }`}
-                onClick={() => setActiveTab(tab.id)}
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  openContextMenu(tab, event.clientX, event.clientY);
-                }}
-                onDragStart={(event) => {
-                  event.dataTransfer.setData("text/plain", tab.id);
-                  event.dataTransfer.effectAllowed = "move";
-                }}
-                onDragOver={(event) => {
-                  event.preventDefault();
-                  event.dataTransfer.dropEffect = "move";
-                }}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  const draggedId = event.dataTransfer.getData("text/plain");
-                  if (draggedId && draggedId !== tab.id) {
-                    moveTab(draggedId, index);
-                  }
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    setActiveTab(tab.id);
-                  }
-                }}
-              >
-                {tab.running ? <Spinner /> : null}
-                {isRenaming ? (
-                  <input
-                    autoFocus
-                    className="h-[20px] min-w-0 flex-1 rounded-[3px] border border-accent/60 bg-input px-1 text-[11.5px] text-fg outline-none"
-                    value={renameDraft}
-                    aria-label="Tab name"
-                    onFocus={(event) => event.currentTarget.select()}
-                    onClick={(event) => event.stopPropagation()}
-                    onDoubleClick={(event) => event.stopPropagation()}
-                    onChange={(event) => setRenameDraft(event.target.value)}
-                    onBlur={() => commitRename(tab)}
-                    onKeyDown={(event) => {
-                      event.stopPropagation();
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                        commitRename(tab);
-                      } else if (event.key === "Escape") {
-                        event.preventDefault();
-                        setRenamingTabId(null);
-                      }
-                    }}
-                  />
-                ) : (
-                  <span
-                    className="min-w-0 flex-1 truncate"
-                    onDoubleClick={(event) => {
-                      event.stopPropagation();
-                      beginRename(tab);
-                    }}
-                  >
-                    {displayTitle}
-                  </span>
-                )}
-                {alertEnvironment ? (
-                  <span
-                    className={`shrink-0 rounded-[3px] border px-1 py-[0.5px] text-[8px] font-semibold uppercase tracking-[0.06em] ${environmentView.pillClass}`}
-                    title={`${environmentView.label} environment`}
-                  >
-                    {environmentView.shortLabel ?? environmentView.label}
-                  </span>
-                ) : null}
-                {linked ? (
-                  <span
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      workbookDirty ? "bg-warn" : "bg-success"
-                    }`}
-                    title={
-                      workbookDirty
-                        ? "Unsaved workbook query changes (⌘S to save)"
-                        : "Saved in workbook"
-                    }
-                    aria-label={workbookDirty ? "Unsaved workbook changes" : "Saved in workbook"}
-                  />
-                ) : null}
-                <span
-                  className={`flex max-w-[92px] shrink-0 items-center gap-1 rounded-[3px] px-1 py-[1px] text-[9px] ${
-                    badge.disconnected
-                      ? "text-warn"
-                      : badge.kind === "unbound"
-                        ? "text-faint"
-                        : "text-muted"
-                  }`}
-                  title={
-                    badge.disconnected
-                      ? "Connection is disconnected or deleted — right-click the tab to reassign it"
-                      : `Connection: ${badge.label}`
-                  }
-                >
-                  {badge.kind === "connected" ? (
-                    <span className="inline-block h-1 w-1 shrink-0 rounded-full bg-success" />
-                  ) : badge.disconnected ? (
-                    <span className="inline-block h-1 w-1 shrink-0 rounded-full bg-warn" />
-                  ) : null}
-                  <span className="truncate">{badge.label}</span>
-                </span>
-                <button
-                  type="button"
-                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] hover:bg-[var(--active)] ${
+              return (
+                <div
+                  key={tab.id}
+                  role="tab"
+                  aria-selected={active}
+                  tabIndex={active ? 0 : -1}
+                  data-tab-id={tab.id}
+                  ref={(element) => {
+                    if (element) tabRefs.current.set(tab.id, element);
+                    else tabRefs.current.delete(tab.id);
+                  }}
+                  draggable={!isRenaming}
+                  className={`group relative flex h-[28px] min-w-[130px] max-w-[220px] shrink-0 cursor-default select-none items-center gap-1.5 rounded-[7px] border px-3 text-[11.5px] ${
                     active
-                      ? "opacity-70 hover:opacity-100"
-                      : "opacity-0 group-hover:opacity-80"
+                      ? "tab-active z-10 border-[var(--tab-edge)] text-fg"
+                      : "border-transparent text-muted hover:bg-[var(--tab-hover)] hover:text-fg"
                   }`}
-                  title="Close tab (⌘W)"
-                  aria-label={`Close ${displayTitle}`}
-                  onClick={(event) => {
+                  title={`${displayTitle} · ${badge.label}${
+                    environment !== "none" ? ` · ${environmentView.label}` : ""
+                  }${config?.readOnly ? " · read-only" : ""}${
+                    badge.disconnected ? " (disconnected)" : ""
+                  }`}
+                  onClick={() => setActiveTab(tab.id)}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      handleCloseTab(tab.id);
+                    }
+                  }}
+                  onMouseDown={(event) => {
+                    if (event.button === 1) event.preventDefault();
+                  }}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
                     event.stopPropagation();
-                    handleCloseTab(tab.id);
+                    openContextMenu(tab, event.clientX, event.clientY);
+                  }}
+                  onDragStart={(event) => {
+                    event.dataTransfer.setData("text/plain", tab.id);
+                    event.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const draggedId = event.dataTransfer.getData("text/plain");
+                    if (draggedId && draggedId !== tab.id) {
+                      moveTab(draggedId, index);
+                    }
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      setActiveTab(tab.id);
+                    }
                   }}
                 >
-                  <Icon name="x" size={10} />
-                </button>
-              </div>
-            );
-          })}
+                  {active ? (
+                    <span
+                      aria-hidden
+                      className={`pointer-events-none absolute inset-0 rounded-[7px] ${
+                        alertEnvironment
+                          ? environmentView.tabTopBorderClass
+                          : "shadow-[inset_0_2px_0_var(--accent)]"
+                      }`}
+                    />
+                  ) : null}
+                  {tab.running ? <Spinner /> : null}
+                  {isRenaming ? (
+                    <input
+                      autoFocus
+                      className="relative z-10 h-[20px] min-w-0 flex-1 rounded-[3px] border border-accent/60 bg-input px-1 text-[11.5px] text-fg outline-none"
+                      value={renameDraft}
+                      aria-label="Tab name"
+                      onFocus={(event) => event.currentTarget.select()}
+                      onClick={(event) => event.stopPropagation()}
+                      onDoubleClick={(event) => event.stopPropagation()}
+                      onChange={(event) => setRenameDraft(event.target.value)}
+                      onBlur={() => commitRename(tab)}
+                      onKeyDown={(event) => {
+                        event.stopPropagation();
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          commitRename(tab);
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          setRenamingTabId(null);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <span
+                      className={`relative z-10 min-w-0 flex-1 truncate ${
+                        active ? "font-medium" : ""
+                      }`}
+                      onDoubleClick={(event) => {
+                        event.stopPropagation();
+                        beginRename(tab);
+                      }}
+                    >
+                      {displayTitle}
+                    </span>
+                  )}
+                  {alertEnvironment ? (
+                    <span
+                      className={`relative z-10 shrink-0 rounded-[3px] border px-1 py-[0.5px] text-[8px] font-semibold uppercase tracking-[0.06em] ${environmentView.pillClass}`}
+                      title={`${environmentView.label} environment`}
+                    >
+                      {environmentView.shortLabel ?? environmentView.label}
+                    </span>
+                  ) : null}
+                  {linked ? (
+                    <span
+                      className={`relative z-10 h-1.5 w-1.5 shrink-0 rounded-full ${
+                        workbookDirty ? "bg-warn" : "bg-success"
+                      }`}
+                      title={
+                        workbookDirty
+                          ? "Unsaved workbook query changes (⌘S to save)"
+                          : "Saved in workbook"
+                      }
+                      aria-label={workbookDirty ? "Unsaved workbook changes" : "Saved in workbook"}
+                    />
+                  ) : null}
+                  <span
+                    className={`relative z-10 flex max-w-[78px] shrink-0 items-center gap-1 rounded-[3px] px-1 py-[1px] text-[9px] ${
+                      badge.disconnected
+                        ? "text-warn"
+                        : badge.kind === "unbound"
+                          ? "text-faint"
+                          : "text-muted"
+                    }`}
+                    title={
+                      badge.disconnected
+                        ? "Connection is disconnected or deleted — right-click the tab to reassign it"
+                        : `Connection: ${badge.label}`
+                    }
+                  >
+                    {badge.kind === "connected" ? (
+                      <span className="inline-block h-1 w-1 shrink-0 rounded-full bg-success" />
+                    ) : badge.disconnected ? (
+                      <span className="inline-block h-1 w-1 shrink-0 rounded-full bg-warn" />
+                    ) : null}
+                    <span className="truncate">{badge.label}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className={`relative z-10 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] transition-opacity hover:bg-[var(--subtle-fill-hover)] ${
+                      active
+                        ? "opacity-100"
+                        : "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
+                    }`}
+                    title="Close tab (⌘W)"
+                    aria-label={`Close ${displayTitle}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      handleCloseTab(tab.id);
+                    }}
+                  >
+                    <Icon name="x" size={10} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
         </div>
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon m-1 shrink-0"
-          title="New query tab (⌘T)"
-          aria-label="New query tab"
-          onClick={handleNewTab}
+        <div
+          data-tauri-drag-region
+          className="relative z-20 flex h-full shrink-0 items-center gap-0.5 px-1.5"
         >
-          <Icon name="plus" />
-        </button>
+          <TabOverflowSwitcher
+            items={switcherItems}
+            activeTabId={activeTabId}
+            onSelect={handleSwitcherSelect}
+          />
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon shrink-0"
+            title="New query tab (⌘T)"
+            aria-label="New query tab"
+            onClick={handleNewTab}
+          >
+            <Icon name="plus" />
+          </button>
+        </div>
       </div>
 
       <div className="min-h-0 flex-1">

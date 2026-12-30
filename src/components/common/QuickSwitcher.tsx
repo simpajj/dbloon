@@ -542,7 +542,7 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
             spellCheck={false}
             autoComplete="off"
           />
-          <span className="rounded-[4px] border border-border bg-bg/60 px-1.5 py-[1px] font-mono text-[9.5px] text-faint">
+          <span className="rounded-[4px] bg-[var(--subtle-fill)] px-1.5 py-[1px] text-[9.5px] text-faint">
             esc
           </span>
         </div>
@@ -599,7 +599,7 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
                         <span className="shrink-0 text-accent">
                           <Icon name={relationIcon(item.relation.kind)} size={12} />
                         </span>
-                        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg">
+                        <span className="min-w-0 flex-1 truncate text-[11.5px] text-fg">
                           {item.relation.displayName ?? item.relation.qualifiedName}
                         </span>
                         {item.relation.detail ? (
@@ -650,7 +650,7 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
                         <span className="shrink-0 text-[9.5px] uppercase tracking-wide text-muted">
                           {driverLabel(item.config)}
                         </span>
-                        <span className="min-w-0 flex-1 truncate text-right font-mono text-[10px] text-faint">
+                        <span className="min-w-0 flex-1 truncate text-right text-[10px] text-faint">
                           {connectionSubtitle(item.config)}
                         </span>
                         <span className="shrink-0 text-[9.5px] text-muted">
@@ -715,10 +715,10 @@ export function QuickSwitcher({ onClose }: { onClose: () => void }) {
 
         <div className="flex h-7 shrink-0 items-center justify-between border-t border-border bg-panel2 px-3 text-[9.5px] text-faint">
           <span>
-            <span className="font-mono text-muted">↑↓</span> navigate ·{" "}
-            <span className="font-mono text-muted">↵</span> open ·{" "}
-            <span className="font-mono text-muted">⌥↵</span> paste ·{" "}
-            <span className="font-mono text-muted">esc</span> close
+            <span className="text-muted">↑↓</span> navigate ·{" "}
+            <span className="text-muted">↵</span> open ·{" "}
+            <span className="text-muted">⌥↵</span> paste ·{" "}
+            <span className="text-muted">esc</span> close
           </span>
           <span>{flatItems.length} results</span>
         </div>

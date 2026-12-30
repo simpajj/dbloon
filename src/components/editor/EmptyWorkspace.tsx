@@ -18,7 +18,12 @@ export function EmptyWorkspace() {
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col items-center justify-center bg-bg px-6">
+    <div className="relative flex h-full min-h-0 flex-1 flex-col items-center justify-center bg-bg px-6">
+      <div
+        data-tauri-drag-region
+        aria-hidden
+        className="absolute inset-x-0 top-0 h-10"
+      />
       <div className="flex max-w-[340px] flex-col items-center text-center">
         <div className="flex h-11 w-11 items-center justify-center rounded-[11px] border border-border bg-panel text-muted shadow-[var(--shadow)]">
           <Icon name="edit" size={20} />
@@ -37,7 +42,7 @@ export function EmptyWorkspace() {
             onClick={handleNewQuery}
           >
             <span>New Query</span>
-            <kbd className="ml-1 font-mono text-[9.5px] opacity-70">⌘T</kbd>
+            <kbd className="ml-1 text-[9.5px] tabular-nums opacity-70">⌘T</kbd>
           </button>
           <button
             type="button"
@@ -46,7 +51,7 @@ export function EmptyWorkspace() {
           >
             <Icon name="search" size={11} />
             <span>Quick Switcher</span>
-            <kbd className="ml-1 font-mono text-[9.5px] text-faint">⌘K</kbd>
+            <kbd className="ml-1 text-[9.5px] tabular-nums text-faint">⌘K</kbd>
           </button>
         </div>
       </div>

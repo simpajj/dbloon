@@ -13,7 +13,7 @@ export function ErrorBanner({
       <Icon name="alert" className="mt-0.5 shrink-0 text-danger" />
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="rounded-[3px] bg-danger/15 px-1.5 py-[1px] font-mono text-[9.5px] font-semibold uppercase tracking-wide text-danger">
+          <span className="rounded-[3px] bg-danger/15 px-1.5 py-[1px] text-[9.5px] font-semibold uppercase tracking-wide text-danger">
             {error.code}
           </span>
           <span className="min-w-0 break-words font-medium text-danger">{error.message}</span>
@@ -22,17 +22,17 @@ export function ErrorBanner({
           <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-muted">
             {error.sqlState !== null ? (
               <span>
-                SQLSTATE <span className="font-mono text-fg">{error.sqlState}</span>
+                SQLSTATE <span className="tabular-nums text-fg">{error.sqlState}</span>
               </span>
             ) : null}
             {error.nativeCode !== null ? (
               <span>
-                Native code <span className="font-mono text-fg">{error.nativeCode}</span>
+                Native code <span className="tabular-nums text-fg">{error.nativeCode}</span>
               </span>
             ) : null}
             {error.position !== null ? (
               <span>
-                Position <span className="font-mono text-fg">{error.position}</span>
+                Position <span className="tabular-nums text-fg">{error.position}</span>
               </span>
             ) : null}
           </div>

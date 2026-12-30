@@ -42,8 +42,8 @@ export function CellInspector({
     <aside className="absolute inset-y-0 right-0 z-30 flex w-[360px] max-w-[78%] flex-col border-l border-border-strong bg-panel shadow-[-10px_0_28px_rgba(0,0,0,0.28)]">
       <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border px-2.5">
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate font-mono text-[11.5px] font-semibold">{column.name}</span>
-          <span className="shrink-0 rounded-[3px] border border-border px-1 py-[1px] font-mono text-[9.5px] text-muted">
+          <span className="truncate text-[11.5px] font-semibold">{column.name}</span>
+          <span className="shrink-0 rounded-[3px] bg-[var(--subtle-fill)] px-1.5 py-[1px] text-[9.5px] text-muted">
             {column.typeName}
           </span>
         </div>
@@ -59,14 +59,14 @@ export function CellInspector({
       </div>
 
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-2.5 py-1.5 text-[10px] text-muted">
-        <span className="rounded-[3px] bg-[var(--active)] px-1.5 py-[1px] font-mono text-[9.5px] uppercase text-fg/80">
+        <span className="rounded-[3px] bg-[var(--subtle-fill)] px-1.5 py-[1px] text-[9.5px] uppercase text-fg/80">
           {cell.type}
         </span>
         {cell.type === "bytes" ? (
-          <span>{base64DecodedLength(cell.value)} bytes (base64)</span>
+          <span className="tabular-nums">{base64DecodedLength(cell.value)} bytes (base64)</span>
         ) : null}
         {(cell.type === "text" || cell.type === "json" || cell.type === "bytes") ? (
-          <span>{cell.value.length} chars</span>
+          <span className="tabular-nums">{cell.value.length} chars</span>
         ) : null}
         {column.nullable !== null ? (
           <span>{column.nullable ? "nullable" : "not null"}</span>

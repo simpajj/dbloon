@@ -52,8 +52,8 @@ const STATEMENT_KIND_META: Record<
 > = {
   insert: {
     label: "INSERT",
-    badgeClass: "border-emerald-500/50 bg-emerald-500/10 text-emerald-400",
-    cardClass: "border-emerald-500/30",
+    badgeClass: "bg-success/10 text-success",
+    cardClass: "border-success/30",
   },
   update: {
     label: "UPDATE",
@@ -186,11 +186,11 @@ export function CommitReviewModal({
     >
       <div className="space-y-3 text-[11px]">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] text-muted">
-          <span className="rounded-[3px] border border-border bg-bg/60 px-1.5 py-[1px] font-mono text-fg/90">
+          <span className="rounded-[3px] bg-[var(--subtle-fill)] px-1.5 py-[1px] text-fg/90">
             {targetLabel}
           </span>
           {insertCount > 0 ? (
-            <span className="font-medium text-emerald-400">
+            <span className="font-medium text-success">
               +{insertCount} {insertCount === 1 ? "insert" : "inserts"}
             </span>
           ) : null}
@@ -248,7 +248,7 @@ export function CommitReviewModal({
                   <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-muted">
                     <span className="flex items-center gap-1.5">
                       <span
-                        className={`rounded-[3px] border px-1 py-[0.5px] font-mono text-[9px] font-semibold leading-[13px] ${meta.badgeClass}`}
+                        className={`rounded-[3px] px-1 py-[0.5px] text-[9px] font-semibold leading-[13px] ${meta.badgeClass}`}
                       >
                         {meta.label}
                       </span>
@@ -329,12 +329,12 @@ export function CommitReviewModal({
                   </div>
                 ) : null}
                 {commitError.sqlState ? (
-                  <div className="mt-0.5 font-mono text-[10px] opacity-80">
+                  <div className="mt-0.5 text-[10px] tabular-nums opacity-80">
                     SQLSTATE {commitError.sqlState}
                   </div>
                 ) : null}
                 {commitError.nativeCode !== null ? (
-                  <div className="mt-0.5 font-mono text-[10px] opacity-80">
+                  <div className="mt-0.5 text-[10px] tabular-nums opacity-80">
                     Native code {commitError.nativeCode}
                   </div>
                 ) : null}

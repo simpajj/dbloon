@@ -144,7 +144,7 @@ function TableExportToast({
         <Icon name="alert" size={12} className="mt-0.5 shrink-0 text-danger" />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="rounded-[3px] bg-danger/15 px-1 py-[1px] font-mono text-[8.5px] font-semibold uppercase tracking-wide text-danger">
+            <span className="rounded-[3px] bg-danger/15 px-1 py-[1px] text-[8.5px] font-semibold uppercase tracking-wide text-danger">
               {error.code}
             </span>
             <span className="min-w-0 break-words text-[11px] font-medium text-danger">
@@ -157,7 +157,7 @@ function TableExportToast({
           {error.sqlState !== null ||
           error.nativeCode !== null ||
           error.position !== null ? (
-            <div className="mt-0.5 flex flex-wrap gap-x-2 font-mono text-[9px] text-muted">
+            <div className="mt-0.5 flex flex-wrap gap-x-2 text-[9px] tabular-nums text-muted">
               {error.sqlState !== null ? (
                 <span>SQLSTATE {error.sqlState}</span>
               ) : null}

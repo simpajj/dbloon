@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { Sidebar } from "./Sidebar";
 import { QueryWorkspace } from "../editor/QueryWorkspace";
 import { EmptyWorkspace } from "../editor/EmptyWorkspace";
@@ -17,6 +18,7 @@ export function AppShell() {
   const [editorHeight, setEditorHeight] = useState(260);
   const mainRef = useRef<HTMLElement>(null);
   const hasOpenTabs = useQueriesStore((state) => state.tabs.length > 0);
+  const titlebarInsetLeft = isTauri() && !sidebarOpen;
 
   useEffect(() => {
     const onToggleSidebar = () => setSidebarOpen((open) => !open);
@@ -115,7 +117,7 @@ export function AppShell() {
                 className="flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden"
                 style={{ height: editorHeight }}
               >
-                <QueryWorkspace />
+                <QueryWorkspace titlebarInsetLeft={titlebarInsetLeft} />
               </section>
               <div
                 role="separator"

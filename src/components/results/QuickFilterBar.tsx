@@ -232,7 +232,7 @@ export function QuickFilterBar({
         <Icon name="filter" size={11} />
       </button>
       <span
-        className="shrink-0 font-mono text-[9px] font-semibold uppercase tracking-[0.08em] text-faint"
+        className="shrink-0 text-[9px] font-semibold uppercase tracking-[0.08em] text-faint"
         aria-hidden
       >
         WHERE

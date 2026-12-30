@@ -347,13 +347,20 @@ export function SqlEditor({
           onClick={handleRunClick}
           disabled={tab.running}
         >
-          {tab.running ? <Spinner className="border-white/40 border-t-white" /> : <Icon name="play" size={10} />}
+          {tab.running ? (
+            <Spinner className="border-white/40 border-t-white" />
+          ) : (
+            <Icon name="play" size={10} />
+          )}
           Run
+          <kbd className="ml-0.5 rounded-[3px] bg-white/15 px-1 py-[1px] text-[9px] leading-none tabular-nums text-white/85">
+            ⌘↵
+          </kbd>
         </button>
         {tab.running ? (
           <button
             type="button"
-            className="btn"
+            className="btn btn-subtle text-danger"
             title="Cancel running query (⌘.)"
             onClick={onCancel}
             disabled={tab.canceling}
@@ -364,7 +371,7 @@ export function SqlEditor({
         ) : null}
         <button
           type="button"
-          className="btn"
+          className="btn btn-subtle"
           title="Explain selected SQL or statement at cursor (⌘⇧E)"
           onClick={handleExplainClick}
           disabled={tab.running}
@@ -374,7 +381,7 @@ export function SqlEditor({
         </button>
         <button
           type="button"
-          className="btn"
+          className="btn btn-subtle"
           title="Format selection or entire SQL (⌘⇧F)"
           onClick={handleFormatClick}
         >
@@ -397,43 +404,14 @@ export function SqlEditor({
               disabled={tab.running}
               onChange={(event) => onExplainAnalyzeChange(event.target.checked)}
             />
-            <span className={tab.explainAnalyze ? "text-fg/80" : undefined}>ANALYZE</span>
+            <span className={tab.explainAnalyze ? "text-fg/80" : undefined}>
+              ANALYZE
+            </span>
           </label>
         ) : null}
-        <label
-          className="ml-1 flex items-center gap-1 text-[10px] text-faint"
-          title={
-            databasesError
-              ? `Could not load databases: ${databasesError.message}`
-              : "Database for this tab"
-          }
-        >
-          <span>DB</span>
-          <select
-            aria-label="Database"
-            className="input h-[22px] w-auto max-w-[150px] py-0 text-[10px]"
-            value={effectiveDatabase ?? ""}
-            disabled={
-              driver === "sqlite" ||
-              !connectionId ||
-              !connected ||
-              (databasesLoading && databases.length === 0)
-            }
-            onChange={(event) => onDatabaseChange(event.target.value)}
-          >
-            {effectiveDatabase === null ? (
-              <option value="">Default</option>
-            ) : null}
-            {databases.map((database) => (
-              <option key={database} value={database}>
-                {database}
-              </option>
-            ))}
-          </select>
-        </label>
         <button
           type="button"
-          className="btn h-[22px] px-1.5 text-[10px]"
+          className="btn btn-subtle h-[22px] px-2 text-[10px]"
           title="Save this tab's SQL to a workbook (linked queries save with ⌘S)"
           onClick={onSaveToWorkbook}
         >
@@ -442,7 +420,7 @@ export function SqlEditor({
         {workbookLinked ? (
           <button
             type="button"
-            className="btn h-[22px] px-1.5 text-[10px]"
+            className="btn btn-ghost h-[22px] px-1.5 text-[10px]"
             title={
               workbookDirty
                 ? "Save changes to the linked workbook query (⌘S)"
@@ -458,9 +436,6 @@ export function SqlEditor({
             {workbookDirty ? "Unsaved" : "Saved"}
           </button>
         ) : null}
-        <span className="ml-1 hidden min-w-0 truncate text-[10px] text-faint @5xl:block">
-          ⌘↵ run · ⌘⇧E explain · ⌘⇧F format · ⌘. cancel · ⌘S save · ⌘K switch · ⌘T new tab
-        </span>
         <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1.5">
           {alertEnvironment ? (
             <span
@@ -472,21 +447,21 @@ export function SqlEditor({
           ) : null}
           {readOnly ? (
             <span
-              className="flex shrink-0 items-center gap-1 rounded-[3px] border border-border bg-panel2 px-1.5 py-[0.5px] text-[8.5px] font-semibold uppercase tracking-[0.06em] text-muted"
+              className="flex shrink-0 items-center gap-1 rounded-[4px] bg-[var(--subtle-fill)] px-1.5 py-[1px] text-[8.5px] font-semibold uppercase tracking-[0.06em] text-muted"
               title="Read-only guardrail is enabled: inline edits are disabled and mutating SQL requires confirmation"
             >
               <Icon name="lock" size={8} />
               Read-only
             </span>
           ) : null}
-          <span
-            className={`flex min-w-0 items-center gap-1.5 text-[10px] ${
-              connectionBadge.disconnected ? "text-warn" : "text-muted"
-            }`}
+          <div
+            className="flex h-[24px] min-w-0 items-center gap-1 rounded-[6px] bg-[var(--subtle-fill)] px-2 text-[10.5px]"
             title={
-              connectionBadge.disconnected
-                ? `${connectionName} (disconnected — right-click the tab to reassign)`
-                : connectionName
+              databasesError
+                ? `Could not load databases: ${databasesError.message}`
+                : connectionBadge.disconnected
+                  ? `${connectionName} (disconnected — right-click the tab to reassign)`
+                  : `${connectionName} · database for this tab`
             }
           >
             <span
@@ -498,8 +473,50 @@ export function SqlEditor({
                     : "bg-faint"
               }`}
             />
-            <span className="max-w-[140px] truncate">{connectionName}</span>
-          </span>
+            <span
+              className={`max-w-[110px] truncate ${
+                connectionBadge.disconnected ? "text-warn" : "text-muted"
+              }`}
+            >
+              {connectionName}
+            </span>
+            <span className="shrink-0 text-faint" aria-hidden>
+              /
+            </span>
+            <label className="relative flex min-w-0 items-center">
+              <select
+                aria-label="Database"
+                title={
+                  databasesError
+                    ? `Could not load databases: ${databasesError.message}`
+                    : "Database for this tab"
+                }
+                className="h-[20px] max-w-[128px] cursor-pointer appearance-none truncate rounded-[4px] bg-transparent py-0 pl-0 pr-3.5 text-[10.5px] text-fg outline-none hover:text-accent focus-visible:outline-2 focus-visible:outline-[var(--selection-border)] disabled:cursor-default disabled:opacity-70"
+                value={effectiveDatabase ?? ""}
+                disabled={
+                  driver === "sqlite" ||
+                  !connectionId ||
+                  !connected ||
+                  (databasesLoading && databases.length === 0)
+                }
+                onChange={(event) => onDatabaseChange(event.target.value)}
+              >
+                {effectiveDatabase === null ? (
+                  <option value="">Default</option>
+                ) : null}
+                {databases.map((database) => (
+                  <option key={database} value={database}>
+                    {database}
+                  </option>
+                ))}
+              </select>
+              <Icon
+                name="chevronDown"
+                size={8}
+                className="pointer-events-none absolute right-0 text-faint"
+              />
+            </label>
+          </div>
         </div>
       </div>
       {formatError ? (
