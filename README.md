@@ -5,7 +5,7 @@
   <p>
     <img src="https://img.shields.io/badge/platform-macOS%2011%2B-000000?logo=apple&logoColor=white" alt="macOS 11+" />
     <img src="https://img.shields.io/badge/tauri-v2-24C8D8?logo=tauri&logoColor=white" alt="Tauri v2" />
-    <img src="https://img.shields.io/badge/rust-1.92%2B-000000?logo=rust&logoColor=white" alt="Rust 1.92+" />
+    <img src="https://img.shields.io/badge/rust-1.99%2B-000000?logo=rust&logoColor=white" alt="Rust 1.99+" />
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" />
   </p>
 </div>
@@ -22,14 +22,18 @@ Built with Tauri v2, Rust, and React/TypeScript, **dbloon** is designed for fast
 
 ## Features
 
-- **Lossless value transport** — 64-bit integers, exact `NUMERIC` decimals, and raw `JSON`/`JSONB` values cross the Rust/TypeScript boundary as tagged cell values without ever passing through JavaScript `Number()`.
+- **Lossless value transport** — 64-bit integers, exact `NUMERIC` decimals, `JSON`/`JSONB`, and binary values cross the Rust/TypeScript boundary as tagged cell values without ever passing through JavaScript `Number()`.
 - **Streaming queries & cancellation** — Results arrive in bounded batches over a Tauri channel; cancel in-flight queries from the toolbar or with `Cmd+.`.
-- **Keychain-backed credentials** — Connection metadata is stored locally as JSON while PostgreSQL passwords live securely in the macOS Keychain.
-- **Schema browser & multi-database switching** — Lazy schema introspection for tables, views, materialized views, columns, indexes, and triggers, with per-database schema trees and sidebar database selection for PostgreSQL.
-- **Safe inline cell editing** — Edit simple single-table `SELECT` results with a primary key, review the exact parameterized `UPDATE` statements, and commit the batch atomically in a single transaction.
+- **Keychain-backed credentials & SSH tunneling** — Connection metadata is stored locally as JSON while PostgreSQL passwords and SSH secrets live securely in the macOS Keychain. PostgreSQL connections support native SSH tunnels with agent, private-key, or password authentication.
+- **Environment badges & read-only guardrails** — Tag connections as production, staging, or local; read-only connections enforce driver/session read-only mode and require explicit confirmation before any write statement.
+- **Schema browser, DDL & object inspector** — Lazy schema introspection for tables, views, materialized views, columns, indexes, and triggers, with per-database schema trees and sidebar database selection for PostgreSQL, a DDL viewer, and foreign-key jump/peek navigation.
+- **Safe inline editing with staged row changes** — Edit simple single-table `SELECT` results with a primary key, stage row inserts and deletes, review the exact parameterized `UPDATE`/`INSERT`/`DELETE` statements, and commit the batch atomically in a single transaction.
 - **EXPLAIN plan viewer** — Visualize PostgreSQL `EXPLAIN ANALYZE` JSON plans and SQLite `EXPLAIN QUERY PLAN` output as a collapsible tree with scan, slow-node, and row-estimate warning badges.
-- **Full-table streaming export** — Export tables, views, and materialized views as CSV, JSON, or JSON Lines directly from the schema tree, with column subsets, optional `WHERE`/`ORDER BY`/`LIMIT` clauses, and no frontend row cap.
+- **Table import & full-table export** — Import CSV/JSON/JSONL with preview, column mapping, and rollback/skip error handling (PostgreSQL fast `COPY ... FROM STDIN` or transactional inserts). Export tables, views, and materialized views as CSV, JSON, or JSON Lines with column subsets, optional `WHERE`/`ORDER BY`/`LIMIT` clauses, and no frontend row cap.
 - **Copy-as SQL & clipboard formats** — Copy result selections as TSV, CSV, JSON, or dialect-aware SQL `INSERT`, multi-row `INSERT`, `UPDATE`, `WHERE`, and `IN (...)` statements while preserving exact values.
+- **Parameters & SQL formatter** — Prompt for typed `:name` / `$1` bindings with lossless values, and format PostgreSQL or SQLite SQL with `Cmd+Shift+F`.
+- **Result exploration** — Column quick filters, opt-in column profiling with click-to-filter local chips, virtual columns promoted from JSON/JSONB paths, in-memory SQLite **Local SQL** over loaded results, and **Watch** mode (`tail -f`-style refresh with live change highlighting).
+- **Live session & lock viewer** — Inspect `pg_stat_activity` for PostgreSQL, including blocking PIDs and waits, and cancel or terminate sessions with production/read-only warnings.
 - **Query history & `Cmd+K` quick switcher** — Search local query history (`<app-config-dir>/history.db`), jump to loaded relations, switch connections, or reopen recent queries from the keyboard.
 - **Persistent tabs & workbooks** — Workspace tabs, per-tab database selection, and connection-independent workbooks with saved queries are restored on launch.
 - **Native macOS polish** — Menu bar actions, persisted window geometry, and graceful shutdown that cancels active work.
@@ -44,9 +48,13 @@ Built with Tauri v2, Rust, and React/TypeScript, **dbloon** is designed for fast
 | Cancel active query | `Cmd+.` |
 | Quick switcher | `Cmd+K` |
 | Explain query | `Cmd+Shift+E` |
+| Format SQL | `Cmd+Shift+F` |
 | Review & commit edits / save workbook query | `Cmd+S` |
+| Focus quick filter | `Cmd+Option+F` |
 | New query tab | `Cmd+T` |
 | Close query tab | `Cmd+W` |
+| New connection | `Cmd+N` |
+| Toggle sidebar | `Cmd+B` |
 | Copy selection (TSV) | `Cmd+C` |
 
 ---
@@ -55,7 +63,7 @@ Built with Tauri v2, Rust, and React/TypeScript, **dbloon** is designed for fast
 
 - **macOS 11+** (Apple Silicon or Intel)
 - **Xcode Command Line Tools** (`xcode-select --install`)
-- **Rust 1.92+** (this repository pins `rust 1.99.0` in `.mise.toml`)
+- **Rust 1.99+** (pinned to `rust 1.99.0` in `.mise.toml` and release CI)
 - **Node.js** (CI uses Node 22) and npm
 
 ---
@@ -114,12 +122,12 @@ CONTRIBUTING.md Local setup, checks, and pull request guidelines
 
 dbloon is intentionally **macOS-only** and focused on single-statement SQL workflows:
 
-- One in-flight query, export, or update is allowed per connection; exports and updates are mutually exclusive with running queries on the same session.
-- Inline editing only supports simple single-table `SELECT` statements against base tables with a primary key. Row insert/delete and binary-cell editing are not supported.
-- The editor executes one statement at a time; multi-statement scripts and user-supplied parameter binding are not supported.
+- One in-flight query, export, import, or update is allowed per connection; exports, imports, and updates are mutually exclusive with running queries on the same session. Watch refreshes skip while any operation is active on the connection and never append to query history.
+- Inline editing only supports simple single-table `SELECT` statements against base tables with a primary key. Staged row inserts, edits, and deletes are reviewed and committed atomically in one transaction; binary (`bytea`/`BLOB`) cells remain read-only in the inline editor.
+- The editor executes one statement at a time; multi-statement scripts are not supported. Single-statement parameter binding (`:name` / `$N`) is supported through the parameter prompt.
 - SQLite attached databases and WAL checkpoint management are not exposed.
-- Query history and workbooks are local-only; there is no sync, Keychain migration/export, or automatic update.
-- Export is client-side CSV/JSON/JSONL streaming; server-side `COPY` and resumable exports are not implemented.
+- Query history, workspace tabs, workbooks, Local SQL snapshots, column profiles, virtual columns, and local filters are local-only and in-memory; there is no sync, Keychain migration/export, or automatic update.
+- Table export is client-side CSV/JSON/JSONL streaming with no frontend row cap, and resumable exports are not implemented. Table import uses server-side PostgreSQL `COPY ... FROM STDIN` (CSV, rollback mode) or parameterized `INSERT`s (skip mode, JSON/JSONL, SQLite); server-side `COPY TO` export is not implemented.
 - Cross-platform packaging and auto-update infrastructure are out of scope.
 
 ---

@@ -1,10 +1,10 @@
 [package]
 name = "dbloon"
-version = "0.1.0"
+version = "0.1.1"
 description = "A lightweight native SQL client for PostgreSQL and SQLite"
 authors = ["dbloon"]
 edition = "2021"
-rust-version = "1.92"
+rust-version = "1.99"
 
 [lib]
 name = "dbloon_lib"

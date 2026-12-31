@@ -11,7 +11,7 @@ notarization, and Gatekeeper troubleshooting.
 | Setting | Value |
 |---|---|
 | Product name | `dbloon` |
-| Version | `0.1.0` |
+| Version | `0.1.1` |
 | Bundle identifier | `com.dbloon.app` |
 | Minimum macOS | `11.0` (`LSMinimumSystemVersion`) |
 | Category | `public.app-category.developer-tools` (`LSApplicationCategoryType`) |
@@ -46,7 +46,7 @@ Notes:
   targets: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`).
 - Xcode Command Line Tools (`xcode-select --install`) for `codesign`,
   `hdiutil`, `xcrun`, and `iconutil`.
-- Rust toolchain per `.mise.toml` (`rust 1.99.0`, minimum supported 1.92).
+- Rust toolchain per `.mise.toml` (`rust 1.99.0`, minimum supported 1.99).
 - Node.js + npm; run `npm install` once.
 
 ## Building the app and DMG
@@ -75,11 +75,11 @@ Artifacts are written under the Cargo target directory:
 ```text
 # Release
 src-tauri/target/release/bundle/macos/dbloon.app
-src-tauri/target/release/bundle/dmg/dbloon_0.1.0_<arch>.dmg
+src-tauri/target/release/bundle/dmg/dbloon_0.1.1_<arch>.dmg
 
 # Debug
 src-tauri/target/debug/bundle/macos/dbloon.app
-src-tauri/target/debug/bundle/dmg/dbloon_0.1.0_<arch>.dmg
+src-tauri/target/debug/bundle/dmg/dbloon_0.1.1_<arch>.dmg
 ```
 
 `npx tauri build` runs `npm run build` (`tsc --noEmit && vite build`) first,
@@ -105,12 +105,12 @@ also works for local CI):
 
 ```text
 $ npx tauri build --debug
-npm notice run dbloon@0.1.0 npx
+npm notice run dbloon@0.1.1 npx
 npm notice run 'tauri' build --debug
         Info Looking up installed tauri packages to check mismatched versions...
         Warn The bundle identifier "com.dbloon.app" set in `"tauri.conf.json" identifier` ends with `.app`. This is not recommended because it conflicts with the application bundle extension on macOS.
      Running beforeBuildCommand `npm run build`
-npm notice run dbloon@0.1.0 build
+npm notice run dbloon@0.1.1 build
 npm notice run tsc --noEmit && vite build
 vite v8.4.6 building client environment for production...
 transforming...
@@ -153,15 +153,15 @@ dist/assets/index-C0rGv0ia.js   773.50 kB │ gzip: 243.62 kB
    Compiling tauri v2.13.1
    Compiling tauri-plugin-fs v2.8.0
    Compiling tauri-plugin-dialog v2.9.0
-   Compiling dbloon v0.1.0 (/path/to/dbloon/src-tauri)
+   Compiling dbloon v0.1.1 (/path/to/dbloon/src-tauri)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 18.97s
        Built application at: /path/to/dbloon/src-tauri/target/debug/dbloon
     Bundling dbloon.app (/path/to/dbloon/src-tauri/target/debug/bundle/macos/dbloon.app)
-    Bundling dbloon_0.1.0_aarch64.dmg (/path/to/dbloon/src-tauri/target/debug/bundle/dmg/dbloon_0.1.0_aarch64.dmg)
+    Bundling dbloon_0.1.1_aarch64.dmg (/path/to/dbloon/src-tauri/target/debug/bundle/dmg/dbloon_0.1.1_aarch64.dmg)
      Running bundle_dmg.sh
     Finished 2 bundles at:
         /path/to/dbloon/src-tauri/target/debug/bundle/macos/dbloon.app (48.97 MiB)
-        /path/to/dbloon/src-tauri/target/debug/bundle/dmg/dbloon_0.1.0_aarch64.dmg (14.36 MiB)
+        /path/to/dbloon/src-tauri/target/debug/bundle/dmg/dbloon_0.1.1_aarch64.dmg (14.36 MiB)
 ```
 
 A release build with `npx tauri build` produces the same bundle
@@ -281,8 +281,8 @@ xcrun notarytool submit dbloon-notarize.zip \
 # Staple the ticket to the app and DMG
 xcrun stapler staple dbloon.app
 xcrun stapler validate dbloon.app
-xcrun stapler staple dbloon_0.1.0_<arch>.dmg
-xcrun stapler validate dbloon_0.1.0_<arch>.dmg
+xcrun stapler staple dbloon_0.1.1_<arch>.dmg
+xcrun stapler validate dbloon_0.1.1_<arch>.dmg
 ```
 
 Verify Gatekeeper acceptance on a clean machine/account:

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag (for example v0.1.0). Defaults to v<package.json version>."
+        description: "Release tag (for example v0.1.1). Defaults to v<package.json version>."
         required: false
         type: string
       prerelease:
@@ -102,10 +102,12 @@ jobs:
             if [[ "$tag_version" == "$pkg_version" ]]; then
               echo "Release tag $tag matches project version $pkg_version."
             else
-              echo "::warning::Release tag $tag does not match project version $pkg_version (package.json, tauri.conf.json, Cargo.toml)."
+              echo "::error::Release tag $tag does not match project version $pkg_version (package.json, tauri.conf.json, Cargo.toml)."
+              exit 1
             fi
           else
-            echo "::warning::Release tag '$tag' does not start with 'v'; skipping tag/version match check."
+            echo "::error::Release tag '$tag' must start with 'v'."
+            exit 1
           fi
 
           echo "tag=$tag" >> "$GITHUB_OUTPUT"

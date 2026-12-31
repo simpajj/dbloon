@@ -6,7 +6,7 @@ Rust backend in `src-tauri/` and a React + TypeScript frontend in `src/`.
 ## Local setup
 
 1. Install the prerequisites from [README.md](README.md): macOS 11+, Xcode
-   Command Line Tools, Rust (1.92+, matching `.mise.toml` when using `mise`),
+   Command Line Tools, Rust 1.99+ (pinned to `1.99.0` in `.mise.toml` and release CI),
    Node.js, and npm.
 2. Install frontend dependencies:
 
@@ -85,5 +85,5 @@ bindings and commit the resulting changes.
 
 ## Reporting security issues
 
-Please do not report security vulnerabilities in public issues. Use the
-repository's private security advisory feature instead.
+Please do not report security vulnerabilities in public issues. See
+[SECURITY.md](SECURITY.md) for how to report them privately.
